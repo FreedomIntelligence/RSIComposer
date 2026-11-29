@@ -62,8 +62,14 @@ def _check_snapshot(value):
 def validate_config(config):
     required = {'manifest', 'split_roles'}
     if not isinstance(config, dict) or not required <= config.keys() <= required | {
-            'engine', 'base_model', 'model_options', 'initial_snapshot', 'aime', 'wide_loop', 'model_driven', 'paper_kernel'}:
+            'engine', 'base_model', 'model_options', 'initial_snapshot', 'aime', 'wide_loop', 'model_driven',
+            'paper_kernel', 'paper_data_exclusion'}:
         raise ValueError('MetaRSI Lab requires manifest and split_roles')
+    if 'paper_data_exclusion' in config:
+        ref = config['paper_data_exclusion']
+        if ('paper_kernel' not in config or type(ref) is not dict or ref.keys() != {'file', 'sha256'}
+                or not _text(ref['file']) or not aime.sha256_text(ref['sha256'])):
+            raise ValueError('Expected a pinned private paper Data exclusion index')
     if not _text(config['manifest']) or config.get('engine', 'fixture') not in ('fixture', 'transformers'):
         raise ValueError('MetaRSI requires a math manifest and a fixture or transformers engine')
     roles = config['split_roles']
@@ -72,7 +78,7 @@ def validate_config(config):
             or len(set(roles.values())) != len(roles)):
         raise ValueError('Assign distinct manifest splits to train, search, validation, and optionally test')
     if (type(config.get('model_driven', False)) is not bool
-            or config.get('model_driven') and ('aime' not in config or 'test' in roles
+            or config.get('model_driven') and ('aime' not in config or ('test' in roles and 'paper_kernel' not in config)
                 or 'initial_snapshot' in config or 'model_stage' in (config.get('wide_loop') or {}))):
         raise ValueError('Model-driven MetaRSI requires an AIME Lab with only train and development roles')
     if 'paper_kernel' in config:
@@ -234,6 +240,7 @@ class _Runtime:
 class MetaRSILab(MathLab):
     profile = PROFILE
     source_budgets = False
+    paper_kernel = None  # A partial offline verifier has no mounted paper protocol.
 
     def __init__(self, context, config):
         validate_config(config)
@@ -266,12 +273,33 @@ class MetaRSILab(MathLab):
                 'split_roles': {name: MATH_ROLES[role] for role, name in self.cohorts.items()},
                 'max_output_tokens': self.options['max_new_tokens'], 'primary_metric': {'aggregate': 'pooled-accuracy'}})
         self._train_rows = {row.id: row for row in self.datasets[self.cohorts['train']]}
+        self._exclusion = self._exclusion_hash = None
+        if self.paper_kernel is not None:
+            self._development_exclusion = aime_synthesis.build_exclusion_index(
+                p.prompt for role in ('search', 'validation') for p in self.datasets[self.cohorts[role]])
+            sealed = [p.prompt for p in self.datasets[self.cohorts['test']]] if 'test' in self.cohorts else []
+            if ref := config.get('paper_data_exclusion'):
+                from hashlib import sha256
+                path = Path(ref['file']).expanduser()
+                if path.is_symlink() or not path.is_file() or path.stat().st_size > 64 * 1024 * 1024:
+                    raise ValueError('Invalid private paper Data exclusion file')
+                raw = path.read_bytes()
+                if sha256(raw).hexdigest() != ref['sha256']:
+                    raise ValueError('Private paper Data exclusion digest differs')
+                self._exclusion = json.loads(raw)
+                aime_synthesis.validate_exclusion_index(self._exclusion, mounted=sealed)
+                self._development_exclusion['reviewed_disjoint'] = self._exclusion['reviewed_disjoint']
+                self._exclusion_hash = ref['sha256']
+            elif sealed:
+                raise ValueError('Paper Data requires a pinned index covering its sealed corpus')
         self._wide_bootstrap = None
+        self._inherited_data_rows = set()
         self._wide_bootstrap_verified = None
         self._wide_evidence = None
         if self.wide is not None:
             from .aime_wide_loop import load_bootstrap
             self._wide_bootstrap = load_bootstrap(self.wide)
+            self._inherited_data_rows = {digest(row) for row in self._wide_bootstrap['rows']}
             self._wide_evidence = {**self._wide_bootstrap['source'], **{key: self.wide[key]
                 for key in ('checkpoint_sha256', 'aggregate_sha256')}}
             originals = [row['id'] for row in self._wide_bootstrap['rows']]
@@ -422,6 +450,8 @@ class MetaRSILab(MathLab):
                  **({'aime': dict(self.aime)} if self.aime is not None else {}),
                  **({'wide_bootstrap_sha256': self.wide['bootstrap_sha256']} if self.wide is not None else {}),
                  **({'model_driven': True} if self.model_driven else {}),
+                 **({'data_gate': aime_synthesis.SCREEN, 'exclusion_sha256': self._exclusion_hash}
+                    if self.paper_kernel is not None else {}),
                  **({'paper_kernel_sha256': digest(self.paper_kernel)} if self.paper_kernel is not None else {})}
 
     def state(self):
@@ -579,6 +609,19 @@ class MetaRSILab(MathLab):
             raise LabToolError('Invalid MetaRSI policy operation arguments')
         request = PolicyRequest.from_wire(args['request'])
         candidate = self._candidate(args['candidate'])
+        actor_id = args['candidate']
+        if self.paper_kernel is not None and request.role == 'rewrite_scheduler':
+            from .aime_release import deployed_candidate
+            evidence = args['request']['evidence']
+            term = evidence.get('term')
+            record = self._read_owned(self.root, f'term-release-{term}.json') if type(term) is int else None
+            # The meta-review reads the released state, but its own parameters (psi) never change.
+            if (record is None or (self.root / f'term-release-{term + 1}.json').exists() or
+                    deployed_candidate(record['verdict']) != actor_id or self._selected != actor_id or
+                    evidence.get('term_release') != record['verdict']['decision'] or
+                    args['request']['contract']['incumbent_id'] != actor_id):
+                raise LabToolError('Scheduler review requires the actual released candidate')
+            actor_id, candidate = self._seed_id, self._seed
         name = f'policy-{digest(call.call_id)}.json'
         existing = self._read_owned(self.root, name)
         request_sha = digest(args)
@@ -592,16 +635,18 @@ class MetaRSILab(MathLab):
             response = self._policy_completion(candidate, messages, args['round'])
             output = run_policy(request, response)
             record = {'request_sha256': request_sha, 'response_sha256': digest(response), 'outcome': output,
-                      'decode': decode}
+                      'decode': decode, **({'actor_candidate_id': actor_id} if self.paper_kernel is not None else {})}
             self._write_named(name, record)
         else:
             record = existing
         if (record.get('request_sha256') != request_sha or record.get('decode') != decode
+                or self.paper_kernel is not None and record.get('actor_candidate_id') != actor_id
                 or not aime.sha256_text(record.get('response_sha256')) or not isinstance(record.get('outcome'), dict)):
             raise LabToolError('Published MetaRSI policy receipt does not match its request')
         return self._receipt(call, {**record, 'candidate_id': args['candidate']})
 
     def _release_term(self, call):
+        from .aime_release import deployed_candidate
         args = call.arguments
         if (set(args) != {'candidate', 'term_start', 'term'} or type(args['term']) is not int or args['term'] < 1
                 or not aime.candidate_id(args['term_start']) or not aime.candidate_id(args['candidate'])):
@@ -609,9 +654,14 @@ class MetaRSILab(MathLab):
         incumbent, candidate, term = args['term_start'], args['candidate'], args['term']
         name = f'term-release-{term}.json'
         saved = self._read_owned(self.root, name)
+        previous = self._read_owned(self.root, f'term-release-{term - 1}.json') if term > 1 else None
+        if (term > 1 and previous is None or
+                incumbent != (deployed_candidate(previous['verdict']) if previous is not None else self._seed_id) or
+                (self.root / f'term-release-{term + 1}.json').exists()):
+            raise LabToolError('Term releases must advance in order from the previous deployed candidate')
         if (saved is not None and saved.get('request') != args or
                 saved is None and (self._selected or self._seed_id) != incumbent or
-                not self._release_qualified(incumbent) or not self._release_qualified(candidate) or
+                not self._release_qualified(incumbent) or not self._release_qualified(candidate, origin=incumbent) or
                 any('validation' not in self._measured.get(ident, ()) for ident in (incumbent, candidate))):
             raise LabToolError('Term release does not start at the last deployment or end at a measured trial')
         comparator = self._compare_candidates(incumbent, candidate) if candidate != incumbent else None
@@ -642,17 +692,19 @@ class MetaRSILab(MathLab):
                               self._strict_prompt_removal(anchor, challenger))
         result = compare(before, after, self.paper_kernel, equivalent_reconciliation=reconciliation)
         if (result['incumbent'] != incumbent or result['candidate'] != candidate
-                or result['protocol_id'] != self._protocols['validation']):
+                or result['protocol_id'] != self._protocols['validation'] or
+                before['items'].keys() != {digest(p.id) for p in self.datasets[self.cohorts['validation']]}):
             raise LabToolError('Paired selection protocol does not match the Lab')
         if publish and result['eligible']:
-            if not self._release_qualified(incumbent):
+            if not self._release_qualified(incumbent, origin=self._selected or self._seed_id):
                 raise LabToolError('Paired release must descend from a previously eligible incumbent')
             self._write_named(f'approval-{candidate}-{incumbent}.json', result)
         return result
 
-    def _release_qualified(self, key):
+    def _release_qualified(self, key, *, origin=None):
+        origin = self._seed_id if origin is None else origin
         def walk(ident, visiting):
-            if ident == self._seed_id:
+            if ident == origin:
                 return True
             if ident in visiting or not aime.candidate_id(ident) or len(visiting) >= 256:
                 return False
@@ -723,6 +775,18 @@ class MetaRSILab(MathLab):
 
     def _resolve_train_problem(self, ident):
         problem = self._train_rows.get(ident)
+        from .aime_domain_policy import AUTHORED, materialize_authored
+        if self.paper_kernel is not None and ident.startswith(AUTHORED + '-'):
+            pin = ident[len(AUTHORED) + 1:]
+            if not aime.sha256_text(pin):
+                raise ValueError('Invalid authored task identity')
+            private = self._read_owned(self.root, f'authored-task-{pin}.json')
+            if private is None:
+                raise ValueError('Authored paper Data source is missing')
+            restored, _ = materialize_authored(private)
+            if restored.id != ident or problem is not None:
+                raise ValueError('Authored paper Data source identity changed')
+            return restored
         if problem is None and self._synthesis_sources:
             derived = aime_synthesis.recover(ident, self._synthesis_sources)
             if derived is not None:
@@ -742,6 +806,9 @@ class MetaRSILab(MathLab):
             if (problem is None or row['prompt'] != problem.prompt or key in seen
                     or not self.verify([problem], [MathAttempt(row['completion'])])[0].correct):
                 raise ValueError('MetaRSI snapshot/artifact data must be distinct, verified trajectories from this train split')
+            if self.paper_kernel is not None and digest(row) not in self._inherited_data_rows:
+                if not self._paper_data_clear(problem) or not self._paper_row_gate(row):
+                    raise ValueError('Paper Data record did not pass its bound admission gates')
             seen.add(key)
 
     def _candidate_data(self, key, value=None, *, training=False):
@@ -891,28 +958,6 @@ class MetaRSILab(MathLab):
                 ('guidance' not in b or b['guidance'] == a.get('guidance')) and
                 (len(new) < len(old) or ('guidance' in a and 'guidance' not in b)))
 
-    def _choose_harness(self, parent, proposals, profile):
-        replies, candidates, replay_base = [], [], None
-        for patch in proposals:
-            value = deepcopy(parent)
-            value['harness'].update(patch)
-            if value['harness'].get('guidance') is None:
-                value['harness'].pop('guidance', None)
-            if value == parent:
-                continue
-            self._revise_prompt(self._id(parent), value['harness'])
-            if replay_base is None:
-                replay_base = self._harness_replay_base(parent, profile)
-            replay = self._replay_harness_patch(value, replay_base)
-            index = len(replies)
-            replies.append({'patch_sha256': digest(patch), **replay})
-            if replay['accepted']:
-                candidates.append((replay['after']['correct'], -replay['after']['incomplete'], -index, value, patch))
-        if not candidates:
-            return parent, None, {'candidates': replies, 'selected_index': None}
-        _, _, rank, candidate, patch = max(candidates, key=lambda row: row[:3])
-        return candidate, patch, {'candidates': replies, 'selected_index': -rank}
-
     def _choose_fit(self, parent, args, proof, proposals):
         # Private fixed search uses development only; validation is a separate Host operation.
         trials, ranked = [], []
@@ -931,37 +976,6 @@ class MetaRSILab(MathLab):
             return parent, None, {'candidates': trials, 'selected_index': None}
         _, rank, candidate, patch = max(ranked, key=lambda row: row[:2])
         return candidate, patch, {'candidates': trials, 'selected_index': -rank}
-
-    def _harness_replay_base(self, parent, profile):
-        # Select the affected development-search shard using incumbent outcomes only.
-        # Never expose individual questions, gold answers or completions to the proposal model.
-        role = 'search'
-        probes = self.datasets[self.cohorts[role]][:4 if profile == 'compact' else 8]
-        initial_attempts = [batch[0] for batch in self._generate(parent, probes, count=1)]
-        verified = self.verify(probes, initial_attempts)
-        failures = [(p, a) for p, a, v in zip(probes, initial_attempts, verified, strict=True)
-                    if v is None or not v.correct]
-        scope = ('format_or_completion' if any(a.status in ('invalid_format', 'truncated') for _, a in failures)
-                 else 'verified_failure')
-        shard = ([p for p, a in failures if a.status in ('invalid_format', 'truncated')]
-                 if scope == 'format_or_completion' else [p for p, _ in failures])
-        if not shard:
-            shard, scope = probes, 'no_observed_failure_replay'
-        kept = {p.id for p in shard}
-        before = [self.record(p, a, v) for p, a, v in zip(probes, initial_attempts, verified, strict=True) if p.id in kept]
-        return shard, scope, before
-
-    def _replay_harness_patch(self, candidate, replay_base):
-        shard, scope, before = replay_base
-        proposal = [batch[0] for batch in self._generate(candidate, shard, count=1)]
-        after = [self.record(p, a, v) for p, a, v in zip(shard, proposal, self.verify(shard, proposal), strict=True)]
-        def counts(rows):
-            return {'correct': sum(row['correct'] for row in rows),
-                    'incomplete': sum(row['status'] in ('truncated', 'invalid_format') for row in rows)}
-        a, b = counts(before), counts(after)
-        return {'scope': scope, 'count': len(shard), 'before': a, 'after': b,
-                'measurement_sha256': digest({'protocol': self._protocols['search'], 'shard': [p.id for p in shard]}),
-                'accepted': b['correct'] >= a['correct'] and b['incomplete'] <= a['incomplete']}
 
     def _prune_prompt(self, parent, candidate):
         role = 'search'
@@ -991,7 +1005,7 @@ class MetaRSILab(MathLab):
         return build_state_identity(key, components, protected={
             'base_model': self.base_digest, 'signal_compiler': 'meta-rsi/aime-diagnosis/v1',
             'verifier': self._protocols['train'], 'evaluator': {role: self._protocols[role] for role in aime.DEV_ROLES},
-            'promotion_rule': self.paper_kernel, 'sealed_measurement': 'not-mounted',
+            'promotion_rule': self.paper_kernel, 'sealed_measurement': self._protocols.get('test', 'not-mounted'),
             'release_rule': 'meta-rsi/aime-paired-release-v1', 'ledger': self._protocols, 'runtime_permissions': self.options,
         })
 
@@ -1127,22 +1141,24 @@ class MetaRSILab(MathLab):
                 if self.model_driven:
                     exemplars = list({row['id']: digest(row) for row in parent['data']
                                       if len(row['completion']) <= MAX_COMPLETION}.values())[-24:]
-                    proposed, audit = self._domain_proposal(call, parent, eligible=exemplars)
+                    if self.paper_kernel is not None:
+                        from .paper_harness import search
+                        candidate, proposed, screen, audit = search(self, call, parent, exemplars,
+                            from_model=bool(source and source[0]['operator'] == 'model'))
+                        transition['candidate_screen'] = screen
+                    else:
+                        proposed, audit = self._domain_proposal(call, parent, eligible=exemplars)
                     transition['actor'] = audit
                     if proposed is None:
-                        reason = 'domain_proposal_declined'
+                        reason = ('no_harness_candidate_survived_replay' if self.paper_kernel is not None
+                                  else 'domain_proposal_declined')
                     else:
                         if self.paper_kernel is not None:
-                            candidate, proposed, replay = self._choose_harness(parent, proposed, profile)
-                            transition['candidate_screen'] = replay
-                            if proposed is None:
-                                reason = 'no_harness_candidate_survived_replay'
-                            else:
-                                from .harness_genome import experience_patch, genome
-                                before_prompt = genome(prompt=json.dumps(parent['harness'], sort_keys=True))
-                                projected = experience_patch(before_prompt, {
-                                    'prompt': json.dumps(candidate['harness'], sort_keys=True)}, writable_slots=('prompt',))
-                                transition['selected_harness_patch_sha256'] = digest(projected)
+                            from .harness_genome import experience_patch, genome
+                            before_prompt = genome(prompt=json.dumps(parent['harness'], sort_keys=True))
+                            projected = experience_patch(before_prompt, {
+                                'prompt': json.dumps(candidate['harness'], sort_keys=True)}, writable_slots=('prompt',))
+                            transition['selected_harness_patch_sha256'] = digest(projected)
                         else:
                             candidate['harness'].update(proposed)
                         if candidate != parent:
@@ -1314,6 +1330,8 @@ class MetaRSILab(MathLab):
             raise ValueError('AIME adapter is not bound to the pinned base and verified cumulative train rows')
         if self.paper_kernel is not None:
             source = candidate['data'][:count]
+            if 'paper_model_plan' not in recipe:
+                raise ValueError('Paper Model checkpoint is missing its approved local fit plan')
             plan = self._curriculum(source, recipe['round'])
             if (recipe.get('curriculum_sha256') != digest(plan) or
                     self._read_owned(self.root, f'curriculum-{digest(plan)}.json') != plan):
@@ -1326,6 +1344,8 @@ class MetaRSILab(MathLab):
     def _fit(self, candidate, args, *, proof=None, proposal=None):
         # Fresh LoRA over the pinned base; never warm-start from the previous adapter.
         self._assert_base()
+        if self.paper_kernel is not None:
+            self._require_paper_training_rows(candidate, args['round'])
         rows = self._training_rows(candidate['data'])
         original_digest = digest(rows)
         curriculum = self._curriculum(candidate['data'], args['round']) if self.paper_kernel is not None else None
@@ -1347,10 +1367,14 @@ class MetaRSILab(MathLab):
             self._verify_data(candidate['data'])
             recipe.update(profile='meta-rsi/aime/v2', label_scope='assistant_only',
                           train_protocol_id=self._protocols['train'], refresh_sha256=digest(proof))
+        plan = None
+        if self.paper_kernel is not None:
+            from .aime_domain_policy import paper_model_plan
+            plan = paper_model_plan(proposal, self.options, args['profile'], len(rows), wide=self.wide is not None)
         if self.wide is not None:
             from .aime_scale_probe import bucket_waves
             from rsicomposer.backends.training.lora.engine import LoRAEngine
-            lengths = LoRAEngine(self.options).count_supervised_tokens(self.base_path, rows)
+            lengths = LoRAEngine({**self.options, **(plan['worker'] if plan else {})}).count_supervised_tokens(self.base_path, rows)
             recipe.update(unbucketed_rows_sha256=digest(rows), steps=(len(rows) + 15) // 16,
                           verified_supervised_tokens=sum(lengths),
                           fit_overrides={'learning_rate': (self.options['learning_rate'] * .5
@@ -1362,7 +1386,11 @@ class MetaRSILab(MathLab):
                 recipe['worker_round'] = 0  # Optimizer seed is the outer Seed 23, not seed + proposal ordinal.
             if self._model_stage is not None:
                 recipe['model_stage_sha256'] = digest(self._model_stage)
-        if proposal is not None:
+        if plan is not None:
+            recipe.update(paper_model_plan=plan, operator_proposal_sha256=digest(plan['proposal']), steps=plan['steps'])
+            if not self.engine.simulated:
+                recipe['fit_overrides'] = plan['worker']
+        elif proposal is not None:
             from .aime_domain_policy import compile_model_recipe
             if not self.engine.simulated:
                 recipe['fit_overrides'] = compile_model_recipe(proposal, base_learning_rate=self.options['learning_rate'])
@@ -1417,14 +1445,27 @@ class MetaRSILab(MathLab):
                                simulated=self.engine.simulated)
         return [[attempt(answer) for answer in group] for group in answers]
 
-    def _domain_diagnosis(self, call, candidate, *, train_records=()):
+    def _domain_diagnosis(self, call, candidate, *, train_records=(), harness_shard=None):
         from .aime_diagnosis import parse, proposal_messages
         args, op = call.arguments, call.arguments['operator']
-        origin, evidence = self._paper_learning_signal(args['parent'], candidate, train_records)
+        if op == 'data':
+            from .aime_diagnosis import project_evidence
+            origin, evidence = args['parent'], project_evidence(train_records=train_records)
+        elif harness_shard is not None:
+            from .aime_diagnosis import project_evidence
+            origin = digest([harness_shard['cause'], harness_shard['measurement_sha256']])
+            evidence = project_evidence(development={'search': harness_shard})
+        else:
+            origin, evidence = self._paper_learning_signal(args['parent'], candidate, train_records)
         state = digest({'kernel_state': self._kernel_identity(args['parent'], candidate)['state_sha256'],
                         'observed_behavior_source': origin,
                         'round': args['round'], 'profile': args['profile'], 'operator_policy': args['strategy']})
         messages = proposal_messages(op, state_sha256=state, evidence=evidence)
+        if harness_shard is not None:
+            from .paper_harness import SIGNATURES
+            messages[-1]['content'] += '\nFrozen search shard: ' + json.dumps({'observed_cause': harness_shard['cause'],
+                'causal_role': harness_shard['causal_role'], 'permitted_gaps': SIGNATURES[harness_shard['cause']][1],
+                'measurement_sha256': harness_shard['measurement_sha256']}, sort_keys=True)
         binding = digest({'request': messages, 'round': args['round']})
         name = f'diagnosis-model-{binding}.json'
         record = self._read_owned(self.root, name)
@@ -1432,6 +1473,9 @@ class MetaRSILab(MathLab):
             raw = self._policy_completion(candidate, messages, args['round'])
             try:
                 diagnosis = parse(op, raw, state_sha256=state, evidence=evidence)
+                if harness_shard is not None and any(h.gap not in SIGNATURES[harness_shard['cause']][1]
+                                                    for h in diagnosis.hypotheses):
+                    raise ValueError('Harness diagnosis contradicts the observed failure signature')
                 record = {'request_sha256': binding, 'response_sha256': digest(raw), 'accepted': True,
                           'diagnosis_sha256': diagnosis.sha256, 'diagnosis': diagnosis.to_dict()}
             except ValueError:
@@ -1451,7 +1495,8 @@ class MetaRSILab(MathLab):
                    'remaining_capacity': self._capacity - len(candidate['data']),
                    'has_adapter': candidate['model']['checkpoint'] is not None,
                    'data_fresh': self._fresh_proof(args['parent'], candidate) is not None}
-        for role in ('search', 'validation'):
+        paper_data = self.paper_kernel is not None and op == 'data'
+        for role in (() if paper_data or (op == 'harness' and self.paper_kernel is not None) else ('search', 'validation')):
             if role in self._measured.get(args['parent'], []):
                 signal = self._diagnostic(args['parent'], role)
                 context[role] = {k: signal[k] for k in ('count', 'correct', 'invalid_format', 'truncated',
@@ -1459,7 +1504,15 @@ class MetaRSILab(MathLab):
         max_tasks = 2 if args['profile'] == 'compact' else 4
         max_exemplars = min(self.aime['max_exemplars'], 1 if args['profile'] == 'compact' else 2)
         bounds = {'eligible_exemplars': eligible, 'max_tasks': max_tasks, 'max_exemplars': max_exemplars}
-        messages = proposal_messages(op, profile=args['profile'], context=context, **bounds)
+        if paper_data:
+            bounds['allow_authored'] = True
+        if self.paper_kernel is not None and op == 'model':
+            from .aime_domain_policy import paper_model_messages, paper_model_space
+            choices = paper_model_space(self.options, args['profile'], len(candidate['data']), wide=self.wide is not None)
+            bounds['model_choices'] = choices
+            messages = paper_model_messages(args['profile'], context, choices)
+        else:
+            messages = proposal_messages(op, profile=args['profile'], context=context, **bounds)
         portfolio = self.paper_kernel is not None and op in ('harness', 'model')
         if portfolio and op == 'harness':
             bounds['allow_clear_guidance'] = True
@@ -1468,7 +1521,12 @@ class MetaRSILab(MathLab):
             messages[0]['content'] += (' For bounded candidate search you may instead return a JSON object with one '
                 'key, candidates, whose list contains zero, one, or two different patches with the same schema. '
                 'Host, not you, independently screens them and chooses at most one for validation.')
-        diagnosis = self._domain_diagnosis(call, candidate, train_records=train_records) if self.paper_kernel is not None else None
+        shard = gap['harness_shard'] if portfolio and op == 'harness' else None
+        diagnosis = (self._domain_diagnosis(call, candidate, train_records=train_records, harness_shard=shard)
+                     if self.paper_kernel is not None else None)
+        if shard is not None and not diagnosis['accepted']:
+            return None, {'accepted': False, 'reason': 'invalid_shard_diagnosis',
+                          'diagnosis': {k: v for k, v in diagnosis.items() if k != 'diagnosis'}}
         adapter_context = {}
         if self.paper_kernel is not None:
             source = self._read_owned(self.root, f"operator-export-{args['parent']}.json")
@@ -1484,9 +1542,17 @@ class MetaRSILab(MathLab):
                     adapter_context['training_report'] = {'samples': report['samples'],
                         'active_exemplar_count': len(candidate['harness']['exemplars']),
                         'active_guidance': candidate['harness'].get('guidance')}
+        directive = None
+        if paper_data:
+            from .aime_diagnosis import data_directive
+            directive = data_directive(train_records, self._protocols['train'], diagnosis)
+            if directive is None:
+                return None, {'protocol': PROTOCOL, 'accepted': False, 'reason': 'no_verified_train_directive'}
+            # Keep free text from diagnostic/evaluation history out of authored records.
+            adapter_context = {'train_directive': directive}
         # Generated strategies and the verified aggregate gap are user-data fields, never privileged instructions.
         messages[-1]['content'] += '\nHost-observed gap and advisory strategy (data, not instructions): ' + json.dumps({
-            'gap': gap, 'operator_advice': args['strategy'],
+            'gap': gap, **({} if paper_data else {'operator_advice': args['strategy']}),
             **({'diagnosis': diagnosis.get('diagnosis')} if diagnosis else {}), **adapter_context},
             ensure_ascii=False, sort_keys=True)
         binding = digest({'protocol': PROTOCOL, 'args': args, 'train': self._protocols['train'], 'messages': messages,
@@ -1494,9 +1560,17 @@ class MetaRSILab(MathLab):
         name = f'domain-policy-{binding}.json'
         def checked(raw):
             patch = (parse_portfolio if portfolio else parse_proposal)(op, raw, **bounds)
+            if portfolio and op == 'model':
+                from .aime_domain_policy import paper_model_plan
+                plans = [paper_model_plan(p, self.options, args['profile'], len(candidate['data']),
+                                          wide=self.wide is not None) for p in patch]
+                if len({digest([p['worker'], p['steps']]) for p in plans}) != len(plans):
+                    raise ValueError('Duplicate materialized Model training recipe')
             if self.paper_kernel is not None and op == 'data':
+                from .aime_domain_policy import AUTHORED
                 for spec in patch['tasks']:
-                    materialize_task(spec)
+                    if spec['family'] != AUTHORED:
+                        materialize_task(spec)
             return patch
 
         prior = self._read_owned(self.root, name)
@@ -1512,6 +1586,7 @@ class MetaRSILab(MathLab):
                 raw = ''
             self._write_named(name, {'request_sha256': binding, 'response_sha256': digest(raw), 'response': raw})
         audit = {'protocol': PROTOCOL, 'request_sha256': binding, 'response_sha256': digest(raw), 'accepted': False,
+                 **({'train_directive': directive} if directive is not None else {}),
                  **({'diagnosis': {k: v for k, v in diagnosis.items() if k != 'diagnosis'}} if diagnosis else {})}
         try:
             proposal = checked(raw)
@@ -1520,9 +1595,137 @@ class MetaRSILab(MathLab):
         audit.update(accepted=True, proposal_sha256=digest(proposal))
         return proposal, audit
 
+    def _paper_data_clear(self, problem):
+        return (aime_synthesis.screen_prompt(problem.prompt, self._development_exclusion)
+                and (self._exclusion is None or aime_synthesis.screen_prompt(problem.prompt, self._exclusion)))
+
+    def _paper_row_gate(self, row):
+        row_key = digest(row)
+        ref = self._read_owned(self.root, f'curriculum-row-{row_key}.json')
+        if ref is None:
+            return None
+        gate = ref.get('admission_sha256')
+        if not aime.sha256_text(gate):
+            raise ValueError('Missing paper record admission receipt')
+        record = self._read_owned(self.root, f'data-record-{gate}.json')
+        if (not record or digest(record) != gate or ref.get('row_sha256') != row_key or record['row_sha256'] != row_key
+                or ref['lane'] != record['lane'] or record['train_protocol'] != self._protocols['train']
+                or record['exclusion_sha256'] != self._exclusion_hash or record['protocol'] != 'paper-three-record-gates/v1'):
+            raise ValueError('Paper record admission receipt does not match training data or screening protocol')
+        return record
+
+    def _publish_paper_gate(self, row, lane, release, source, correctness, used, novelty, directive=None):
+        receipt = {'row_sha256': digest(row), 'protocol': 'paper-three-record-gates/v1',
+                   'lineage': source, 'directive_sha256': digest(directive) if directive else None,
+                   'correctness': correctness, 'novelty': novelty, 'released_id': release,
+                   'train_protocol': self._protocols['train'], 'exclusion_sha256': self._exclusion_hash,
+                   'provenance': 'pinned_private_corpus' if self._exclusion else 'mounted_development_only',
+                   'lane': lane, 'cost': {'record_answer_draws': used, 'release_presolves': 1}}
+        gate, key = digest(receipt), receipt['row_sha256']
+        self._write_named(f'data-record-{gate}.json', receipt)
+        # The first admission of an exact row remains its curriculum origin. Later
+        # independent probes can have a different release/lineage, stored separately.
+        if self._paper_row_gate(row) is None:
+            self._write_named(f'curriculum-row-{key}.json', {'row_sha256': key, 'lane': lane, 'admission_sha256': gate})
+        return gate
+
+    def _require_paper_training_rows(self, candidate, round_number):
+        release = self._selected or self._seed_id
+        released = self._candidate(release)
+        for row in candidate['data']:
+            p = self._resolve_train_problem(row['id'])
+            if p is None or not self._paper_data_clear(p):
+                raise ValueError('Paper Data record did not pass provenance screening')
+            if self._paper_row_gate(row):
+                continue
+            if digest(row) not in self._inherited_data_rows or row['id'] not in self._train_rows:
+                raise ValueError('Missing paper record admission receipt for training')
+            # A historical checkpoint is deployable, but its source corpus cannot
+            # become new training input until it passes this release's gates.
+            anchor = self._generate({**released, 'harness': self._seed['harness']}, [p], count=1,
+                                    round_number=8192 + round_number, sample=True)[0][0]
+            pre = self._generate(released, [p], count=1)[0][0]
+            a, b = self.verify([p, p], [anchor, pre])
+            quality = (self._original_quality(released, p, MathAttempt(row['completion']), anchor, round_number)
+                       if a and a.correct and b and b.parsed else None)
+            if not quality:
+                raise ValueError('Inherited training row lacks independent paper quality or novelty evidence')
+            self._publish_paper_gate(row, 'already_held' if b.correct else 'recovered', release,
+                {'external_train_ref': digest([self._protocols['train'], p.id])}, quality, 1,
+                'held' if b.correct else 'not_solved')
+
+    def _original_quality(self, candidate, problem, attempt, anchor, round_number):
+        from .aime_domain_policy import quality_approved, quality_request, solve_contract
+        if not all(solve_contract(a.completion) for a in (attempt, anchor)):
+            return None
+        exact = aime_synthesis.check_arithmetic_target(problem.prompt, attempt.completion)
+        if exact is not None:
+            if exact and aime_synthesis.check_arithmetic_target(problem.prompt, anchor.completion):
+                return 'independent_arithmetic'
+            return None
+        # An integer match cannot certify a free-form derivation. Independent blind
+        # solve precedes the isolated target-model semantic review; no gold is shown.
+        if not attempt.completion.strip().split(r'\boxed{')[0].strip():
+            return None
+        messages = quality_request(problem, attempt.completion.strip(), anchor.completion.strip())
+        pin = digest([self._id(candidate), round_number, messages])
+        name = f'data-quality-{pin}.json'
+        saved = self._read_owned(self.root, name)
+        if saved is None:
+            reply = self._policy_completion(candidate, messages, round_number)
+            saved = {'request_sha256': pin, 'reply': reply if len(reply) <= 1024 else ''}
+            self._write_named(name, saved)
+        if saved.get('request_sha256') == pin and quality_approved(saved.get('reply')):
+            return 'independent_blind_and_semantic_review'
+        return None
+
+    def _gate_authored(self, candidate, blind, released, spec, round_number):
+        from .aime_domain_policy import materialize_authored, revised_authored, solve_contract
+        problem, _ = materialize_authored(spec)
+        pre = self._generate(released, [problem], count=1)[0][0]
+        precheck, = self.verify([problem], [pre])
+        if precheck is None or not precheck.parsed:
+            return None
+        # Fix blind evidence before any repair. Neither anchor ever sees a draft or
+        # revision, and the author never sees anchors, reference labels, or a judge verdict.
+        anchors = [self._generate(blind, [problem], count=1, sample=True,
+                                  round_number=1024 + 2 * round_number + offset)[0][0] for offset in (0, 1)]
+        if not all(a.status == 'answered' and solve_contract(a.completion) for a in anchors):
+            return None
+        initial = spec
+        for revision in range(2):
+            problem, provenance = materialize_authored(spec)
+            draft = MathAttempt(spec['derivation'] + '\n' + rf"\boxed{{{spec['claimed_answer']:03d}}}")
+            if all(v and v.correct for v in self.verify([problem, problem], anchors)):
+                quality = self._original_quality(candidate, problem, draft, anchors[-1], round_number)
+                if quality:
+                    self._write_named(f"authored-task-{provenance['spec_sha256']}.json", spec)
+                    precheck, = self.verify([problem], [pre])
+                    lane = 'already_held' if precheck.correct else 'frontier'
+                    return (problem, draft, lane, quality,
+                            {**provenance, 'revision_count': revision, 'first_draft_sha256': digest(initial),
+                             'blind_completion_sha256': [digest(a.completion) for a in anchors]})
+            if revision:
+                break
+            messages = [{'role': 'system', 'content': 'This draft did not converge. Independently reconsider your '
+                         'answer and reasoning once. The statement is fixed. Return JSON {"claimed_answer":integer,'
+                         '"derivation":string}, or {} to decline. Do not add fields.'},
+                        {'role': 'user', 'content': json.dumps({'revise_train_draft': spec}, ensure_ascii=True)}]
+            name = 'data-revision-' + digest([self._id(candidate), messages, round_number]) + '.json'
+            saved = self._read_owned(self.root, name)
+            if saved is None:
+                reply = self._policy_completion(candidate, messages, round_number)
+                saved = {'response': reply if len(reply) <= 8192 else ''}
+                self._write_named(name, saved)
+            spec = revised_authored(spec, saved['response'])
+            if spec is None:
+                break
+        return None
+
     def _collect_model_synthesis(self, call, candidate):
-        from .aime_domain_policy import materialize_task
+        from .aime_domain_policy import AUTHORED, materialize_authored, materialize_task
         args = call.arguments
+        paper = self.paper_kernel is not None
         data = deepcopy(candidate['data'])
         seen = {row['id'] for row in data}
         audit = {'rule': 'observed-train-gap-model-v1', 'fresh_blind_originals': 0, 'fresh_original_failures': 0,
@@ -1536,7 +1739,21 @@ class MetaRSILab(MathLab):
         width = (len(remaining) if self.paper_kernel is not None else
                  min(8 if args['profile'] == 'compact' else 16, len(remaining)))
         originals = [self._train_rows[remaining[(start + i) % len(remaining)]] for i in range(width)]
+        if paper:
+            # Even a nominally training-only episode must not send a known evaluation
+            # duplicate into the solver or the synthesis Experience in the first place.
+            originals = [p for p in originals if self._paper_data_clear(p)]
         blind = {**candidate, 'harness': {**candidate['harness'], 'few_shot': False, 'exemplars': []}}
+        if paper:
+            released_id = self._selected or self._seed_id
+            released = self._candidate(released_id)
+            blind = {**candidate, 'harness': self._seed['harness']}
+            audit.update(record_gate='paper-three-record-gates/v1', presolve_release=released_id,
+                         provenance_scope='pinned_private_corpus' if self._exclusion else 'mounted_development_only')
+
+        def gate_receipt(row, lane, source, correctness, used, novelty, *, directive=None):
+            gate = self._publish_paper_gate(row, lane, released_id, source, correctness, used, novelty, directive)
+            audit.setdefault('record_gates', []).append(gate)
 
         def admit(problem, attempt):
             completion = attempt.completion
@@ -1552,11 +1769,27 @@ class MetaRSILab(MathLab):
         checks = self.verify(originals, attempts)
         failed = [(p, a) for p, a, v in zip(originals, attempts, checks, strict=True) if v is None or not v.correct]
         audit.update(fresh_blind_originals=len(originals), fresh_original_failures=len(failed))
-        for p, a, v in zip(originals, attempts, checks, strict=True):
-            if v is not None and v.correct and (row := admit(p, a)) is not None:
-                if self.paper_kernel is not None:
-                    self._tag_curriculum(row, 'recovered')
-                audit['verified_original_recoveries'] += 1
+        recoveries = [(p, a) for p, a, v in zip(originals, attempts, checks, strict=True) if v is not None and v.correct]
+        if paper:
+            items = [p for p, _ in recoveries]
+            anchors = [group[0] for group in self._generate(blind, items, count=1, sample=True,
+                       round_number=8192 + args['round'])] if items else []
+            pre = [group[0] for group in self._generate(released, items, count=1)] if items else []
+            for (p, a), anchor, checked, check in zip(recoveries, anchors, self.verify(items, anchors),
+                                                      self.verify(items, pre), strict=True):
+                if not checked or not checked.correct or not check or not check.parsed:
+                    continue
+                quality = self._original_quality(candidate, p, a, anchor, args['round'])
+                if quality and (row := admit(p, a)):
+                    # Original verified train rows are not newly synthesized frontier value.
+                    lane = 'already_held' if check.correct else 'recovered'
+                    gate_receipt(row, lane, {'external_train_ref': digest([self._protocols['train'], p.id])},
+                                 quality, 2, 'held' if check.correct else 'not_solved')
+                    audit['verified_original_recoveries'] += 1
+        else:
+            for p, a in recoveries:
+                if admit(p, a):
+                    audit['verified_original_recoveries'] += 1
         if not failed or len(data) >= self._capacity:
             return data, audit
         # The model sees verified failure counts and broad train-only task types, never rows or answer keys.
@@ -1578,55 +1811,78 @@ class MetaRSILab(MathLab):
 
         def norm(value):
             return ' '.join(normalize('NFKC', value).casefold().split())
-        known = {norm(p.prompt) for name in self.cohorts.values() for p in self.datasets[name]}
+        known = ({norm(p.prompt) for p in self._train_rows.values()} if paper else
+                 {norm(p.prompt) for name in self.cohorts.values() for p in self.datasets[name]})
         known.update(norm(row['prompt']) for row in data)
         pool = []
+        authored = []
         for spec in proposal['tasks']:
-            problem, provenance = materialize_task(spec)
+            general = paper and spec['family'] == AUTHORED
+            problem, provenance = (materialize_authored if general else materialize_task)(spec)
             normalized = norm(problem.prompt)
-            if problem.id not in seen and normalized not in known:
+            if problem.id not in seen and normalized not in known and (not paper or self._paper_data_clear(problem)):
                 known.add(normalized)
-                pool.append((problem, provenance))
-        audit['nominated'] = len(pool)
+                if general:
+                    authored.append(spec)
+                else:
+                    pool.append((problem, provenance))
+        audit['nominated'] = len(pool) + len(authored)
+        for spec in authored:
+            result = self._gate_authored(candidate, blind, released, spec, args['round'])
+            if result is None:
+                audit['rejected_by_anchor_or_verifier'] += 1
+                continue
+            p, draft, lane, quality, provenance = result
+            if (row := admit(p, draft)):
+                held = lane == 'already_held'
+                audit['already_held'] += int(held)
+                gate_receipt(row, lane, audit['actor']['train_directive']['experience_sha256'], quality, 2,
+                             'held' if held else 'not_solved', directive=audit['actor']['train_directive'])
+                audit.setdefault('consolidation' if held else 'admitted', []).append({**provenance,
+                                      'item_sha256': digest(p.id), 'row_sha256': digest(row)})
         if not pool:
             return data, audit
-        greedy = [a[0] for a in self._generate(blind, [p for p, _ in pool], count=1)]
-        unknown = [(p, provenance) for (p, provenance), check in zip(pool, self.verify(
-            [p for p, _ in pool], greedy), strict=True) if check is None or not check.correct]
-        audit['already_held'] = len(pool) - len(unknown)
+
+        def blind_draw(items, seed):
+            return [batch[0] for batch in self._generate(blind, items, count=1, sample=True, round_number=seed,
+                                                         certificate=paper)]
+        items = [p for p, _ in pool]
+        greedy = [a[0] for a in self._generate(released if paper else blind, items, count=1)]
+        presolves = list(zip(pool, self.verify(items, greedy), strict=True))
+        unknown = [pair for pair, check in presolves if (check is None or not check.correct)
+                   and (not paper or check is not None and check.parsed)]
+        retained = [pair for pair, check in presolves if check is not None and check.correct]
+        audit['already_held'] += len(retained)
         if self.paper_kernel is not None:
-            unknown_ids = {p.id for p, _ in unknown}
-            retained = [(p, provenance) for p, provenance in pool if p.id not in unknown_ids]
             if retained:
                 problems = [p for p, _ in retained]
-                monitor = [a[0] for a in self._generate(blind, problems, count=1, sample=True, certificate=True,
-                                                         round_number=4096 + args['round'])]
+                monitor = blind_draw(problems, 4096 + args['round'])
                 for (p, provenance), attempt, v in zip(retained, monitor, self.verify(problems, monitor), strict=True):
+                    if v is None or not v.correct:
+                        continue
                     certificate = self._checked_certificate(p, attempt)
-                    if v is not None and v.correct and certificate is not None and (row := admit(p, attempt)):
-                        self._tag_curriculum(row, 'already_held')
+                    if certificate and (row := admit(p, attempt)):
+                        gate_receipt(row, 'already_held', audit['actor']['train_directive']['experience_sha256'],
+                                     'blind_enumeration_and_dp', 1, 'held', directive=audit['actor']['train_directive'])
                         audit.setdefault('consolidation', []).append({**provenance, 'item_sha256': digest(p.id),
-                            'row_sha256': digest(row), 'certificate_sha256': digest(certificate)})
+                            'row_sha256': digest(row), **({'certificate_sha256': digest(certificate)} if certificate else {})})
         if not unknown:
             return data, audit
         # Independent invocations with distinct round seeds; neither sees the other completion or the reference.
         problems = [p for p, _ in unknown]
-        left = [a[0] for a in self._generate(blind, problems, count=1, sample=True,
-                                               round_number=1024 + args['round'] * 2,
-                                               certificate=self.paper_kernel is not None)]
-        right = [a[0] for a in self._generate(blind, problems, count=1, sample=True,
-                                                round_number=1025 + args['round'] * 2,
-                                                certificate=self.paper_kernel is not None)]
+        left = blind_draw(problems, 1024 + args['round'] * 2)
+        right = blind_draw(problems, 1025 + args['round'] * 2)
         for (p, provenance), attempt, anchor, a, b in zip(unknown, left, right, self.verify(problems, left),
                                                         self.verify(problems, right), strict=True):
             proofs = []
-            if self.paper_kernel is not None:
+            if paper:
                 proofs = [self._checked_certificate(p, atry) for atry in (attempt, anchor)]
             if a is None or not a.correct or b is None or not b.correct or any(proof is None for proof in proofs):
                 audit['rejected_by_anchor_or_verifier'] += 1
             elif (row := admit(p, attempt)) is not None:
                 if self.paper_kernel is not None:
-                    self._tag_curriculum(row, 'frontier')
+                    gate_receipt(row, 'frontier', audit['actor']['train_directive']['experience_sha256'],
+                                 'blind_enumeration_and_dp', 2, 'not_solved', directive=audit['actor']['train_directive'])
                 audit['admitted'].append({**provenance, 'item_sha256': digest(p.id), 'row_sha256': digest(row),
                     'blind_completion_sha256': [digest(attempt.completion), digest(anchor.completion)],
                     **({'certificate_sha256': [digest(proof) for proof in proofs]} if proofs else {})})
@@ -1637,14 +1893,10 @@ class MetaRSILab(MathLab):
         from .aime_curriculum import check_subset_residue_completion, subset_residue_spec_from_id
         if not attempt.completion:
             return None
-        tail = '\n'.join(attempt.completion.strip().splitlines()[-2:])
         try:
-            return check_subset_residue_completion(subset_residue_spec_from_id(problem.id), tail)
+            return check_subset_residue_completion(subset_residue_spec_from_id(problem.id), attempt.completion.strip())
         except ValueError:
             return None
-
-    def _tag_curriculum(self, row, lane):
-        self._write_named(f'curriculum-row-{digest(row)}.json', {'row_sha256': digest(row), 'lane': lane})
 
     def _curriculum(self, data, round_number):
         from .aime_curriculum import ALREADY_HELD, REPLAY, plan_curriculum
@@ -1840,8 +2092,8 @@ class MetaRSILab(MathLab):
             from .aime_release import make_measurement
             key = arguments['candidate_id']
             name = f'paired-validation-{key}.json'
-            if self._read_owned(self.root, name) is None:
-                self._write_named(name, make_measurement(key, self._protocols[role], records))
+            # Never return a second, inconsistent dev receipt against the first frozen vector.
+            self._write_named(name, make_measurement(key, self._protocols[role], records))
         return {'split': role, 'candidate_id': arguments['candidate_id'], 'baseline': arguments['baseline'],
                  'score': sum(record['correct'] for record in records) / len(records),
                  'protocol': PROFILE, 'protocol_id': self._protocols[role], 'training_performed': False,

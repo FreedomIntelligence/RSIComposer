@@ -14,7 +14,8 @@ def _meta_comparison(item):
     trials = item.get('trials', [])
     row = {key: item[key] for key in ('term', 'stage', 'target', 'decision')}
     row['reason'] = item.get('reason')
-    row['surface'] = (item.get('policy_diff') or {}).get('surface')
+    diff = item.get('policy_diff')
+    row['surface'] = 'scheduler' if isinstance(diff, list) else (diff or {}).get('surface')
     row['arms'] = [{**{key: t[key] for key in ('start_id', 'baseline', 'selected_score', 'delta',
                     'count', 'attempts', 'allocated_budget', 'parent_observed_wall_seconds') if key in t},
                      'usable': 'error' not in t} for t in trials]
@@ -42,7 +43,8 @@ def _controller_evidence(report):
             'terms': [{k: t[k] for k in ('term', 'start_id', 'released_id', 'start_score', 'released_score',
                 'operator_budget', 'operator_calls', 'trained_candidates', 'term_elapsed_seconds')}
                 for t in report['terms']],
-            'adopted': [{k: item[k] for k in ('term', 'stage', 'target', 'change')}
+            'adopted': [{**{k: item[k] for k in ('term', 'stage', 'target')},
+                         'change': item['change'] if 'change' in item else item['policy_diff']}
                         for item in report['meta'] if item['decision'] == 'adopted'],
             'task_changes': [_task_change(item) for item in report['attempts']],
             'meta_comparisons': [_meta_comparison(item) for item in report['meta']],

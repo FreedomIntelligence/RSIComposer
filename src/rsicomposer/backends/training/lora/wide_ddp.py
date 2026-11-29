@@ -13,7 +13,7 @@ from pathlib import Path
 import sys
 import time
 
-from .engine import LoRAEngine, _QWEN35_MOE_TARGETS
+from .engine import LoRAEngine, adapter_options
 
 
 WORLD_SIZE = 4
@@ -118,8 +118,7 @@ def _fit(request, expected_steps, rank, device, torch, dist):
     # Keep device='cuda' for BF16 and pass the rank for unambiguous weight placement.
     model, tokenizer = engine._load(request['ref'], train=True, cuda_index=rank)
     dataset = list(_encode_rank_rows(engine, tokenizer, rows, rank))
-    model = get_peft_model(model, LoraConfig(r=8, lora_alpha=16, lora_dropout=0.0,
-                                           target_modules=_QWEN35_MOE_TARGETS, task_type='CAUSAL_LM'))
+    model = get_peft_model(model, LoraConfig(**adapter_options(config)))
     model.config.use_cache = False
     model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={'use_reentrant': False})
     model.train()

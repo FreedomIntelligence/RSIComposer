@@ -10,15 +10,45 @@ from .lab import validate_config as validate_lab
 
 
 ARMS = ('adaptive', 'frozen', 'reference', 'data', 'prompt', 'model-after-data', 'fixed-order',
-        'uniform-admissible', 'diagnostic-router')
+         'uniform-admissible', 'diagnostic-router')
+
+
+def model_driven_config(config, *, paper_kernel=False, steps=4):
+    """Use the same target-driven controller from a clean base or a qualified wide-loop checkpoint."""
+    from .model_controller import NAME, validate_model_config
+    from .model_policy import seed_scheduler
+
+    config = deepcopy(config)
+    if Path(config['data_dir']).exists():
+        raise ValueError('Model-driven validation requires a new run directory')
+    method = config['framework']['method']
+    method['name'] = NAME
+    options = method['config']
+    old, lab = options['controller'], options['labs']['math']
+    config['max_decision_steps'] = (max(100, old['campaign']['terms'] * (12 * steps + 16))
+                                    if 'test' in lab['split_roles'] else 100)
+    lab['model_driven'] = True
+    options['controller'] = {'warmup': 0, 'steps': steps, 'campaign': old['campaign'], 'scheduler': seed_scheduler(
+        old['order'], operator_budget=steps, evidence='ledger',
+        diagnostics=('candidate_validation' if paper_kernel else
+                     'Probe observed training gaps. Prefer testing an eligible fresh Data→Model chain before spending the last slots.'),
+        prefer_axis='balanced', original=paper_kernel)}
+    if paper_kernel:
+        lab['paper_kernel'] = {}
+        options['controller']['paper_kernel'] = True
+    validate_lab(lab)
+    validate_model_config(options['controller'])
+    return config
 
 
 def build_config(*, bundle, model, run, arm='adaptive', terms=None, steps=None, seed=23,
                  device='cpu', gpu_index=None, model_kind=None, thinking=False, generation_tokens=None, max_length=2048,
                  generation_batch_size=None, rollout_backend=None, scheduler_only=False, data_policy='rollout',
-                 max_completion_chars=None, controller_harness=False):
+                 max_completion_chars=None, controller_harness=False, paper_kernel=False):
     if arm not in ARMS or type(seed) is not int or not 0 <= seed <= 2**32 - 1:
         raise ValueError('Choose a known AIME arm and an unsigned 32-bit seed')
+    if paper_kernel and (arm != 'adaptive' or scheduler_only or controller_harness or data_policy != 'rollout'):
+        raise ValueError('The paper kernel runs its own adaptive scheduler and target-authored Data policy')
     if steps is not None and (type(steps) is not int or not 1 <= steps <= 24):
         raise ValueError('Set an integer proposal horizon between 1 and 24')
     if type(max_length) is not int or not 64 <= max_length <= 65536:
@@ -43,9 +73,12 @@ def build_config(*, bundle, model, run, arm='adaptive', terms=None, steps=None, 
     if not (base / 'config.json').is_file() or not any((base / name).is_file() for name in (
             'model.safetensors', 'model.safetensors.index.json')):
         raise ValueError('Model directory must contain local Transformers config and safetensors')
-    if not (data / 'manifest.json').is_file() or not (data / 'meta-manifest.json').is_file():
-        raise ValueError('AIME bundle must contain both prepared manifests')
-    for options, manifest in ((lab, 'manifest.json'), (policy['trial_lab'], 'meta-manifest.json')):
+    mounts = [(lab, 'manifest.json')]
+    if not paper_kernel:
+        mounts.append((policy['trial_lab'], 'meta-manifest.json'))
+    for options, manifest in mounts:
+        if not (data / manifest).is_file():
+            raise ValueError(f'AIME bundle lacks the prepared manifest {manifest}')
         options['base_model'] = str(base)
         options['manifest'] = str(data / manifest)
         options['model_options'].update(seed=seed, device=device, max_length=max_length)
@@ -92,6 +125,22 @@ def build_config(*, bundle, model, run, arm='adaptive', terms=None, steps=None, 
     elif arm == 'uniform-admissible':
         campaign['routing'] = 'uniform'
     config['data_dir'] = str(Path(run).expanduser().resolve())
+    if paper_kernel:
+        from .engine import file_hash
+        index = data / 'paper-data-exclusion.json'
+        source = data / 'provenance.json'
+        if not source.is_file() or source.is_symlink():
+            raise ValueError('AIME paper kernel requires provenance from prepare_aime')
+        provenance = json.loads(source.read_bytes())
+        manifest = data / 'manifest.json'
+        if manifest.is_symlink() or file_hash(manifest) != provenance.get('manifests', {}).get(manifest.name):
+            raise ValueError('AIME paper kernel requires the pinned parent manifest from prepare_aime')
+        pin = provenance.get('paper_data_exclusion_sha256')
+        if not pin or index.is_symlink() or not index.is_file() or file_hash(index) != pin:
+            raise ValueError('AIME paper kernel requires the pinned exclusion index from prepare_aime')
+        lab['paper_data_exclusion'] = {'file': str(index), 'sha256': pin}
+        config['objective'] = f'MetaRSI paper method on AIME from a clean base / seed {seed}'
+        return model_driven_config(config, paper_kernel=True, steps=policy['steps'])
     config['objective'] += f' / {arm} / seed {seed}'
     validate_config(policy)
     validate_lab(lab)
@@ -106,6 +155,8 @@ def main(argv=None):
     parser.add_argument('--model', type=Path, required=True, help='Pinned local Transformers files')
     parser.add_argument('--run', type=Path, required=True, help='Fresh RSIComposer run directory')
     parser.add_argument('--arm', choices=ARMS, default='adaptive')
+    parser.add_argument('--paper-kernel', action='store_true',
+                        help='Run the target-authored method from a clean local base, with Host-only final AIME scoring')
     parser.add_argument('--terms', type=int)
     parser.add_argument('--steps', type=int, help='Maximum operator proposals per term')
     parser.add_argument('--seed', type=int, default=23)
@@ -136,7 +187,7 @@ def main(argv=None):
                               generation_batch_size=args.generation_batch_size, rollout_backend=args.rollout_backend,
                               scheduler_only=args.scheduler_only,
                               data_policy=args.data_policy, max_completion_chars=args.max_completion_chars,
-                              controller_harness=args.controller_harness)
+                               controller_harness=args.controller_harness, paper_kernel=args.paper_kernel)
     except (OSError, ValueError) as error:
         parser.exit(2, f'AIME configuration failed: {error}\n')
     print(json.dumps(config, indent=2, ensure_ascii=False))

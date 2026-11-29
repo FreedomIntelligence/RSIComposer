@@ -129,36 +129,6 @@ def model_stage_config(config, source_run):
     return config
 
 
-def model_driven_config(config, *, paper_kernel=False):
-    """Construct a new, development-only model-driven campaign; not a legacy resume."""
-    from copy import deepcopy
-    from .lab import validate_config as validate_lab
-    from .model_controller import NAME, validate_model_config
-    from .model_policy import seed_scheduler
-
-    config = deepcopy(config)
-    if Path(config['data_dir']).exists():
-        raise ValueError('Model-driven validation requires a new run directory')
-    config['objective'] = 'Validate target-driven MetaRSI mechanisms on historical development only'
-    config['max_decision_steps'] = 100
-    method = config['framework']['method']
-    method['name'] = NAME
-    options = method['config']
-    old = options['controller']
-    options['labs']['math']['model_driven'] = True
-    options['controller'] = {'warmup': 0, 'steps': 4, 'campaign': old['campaign'], 'scheduler': seed_scheduler(
-        old['order'], operator_budget=4, evidence='ledger',
-        diagnostics=('candidate_validation' if paper_kernel else
-                     'Probe observed training gaps. Prefer testing an eligible fresh Data→Model chain before spending the last slots.'),
-        prefer_axis='balanced', original=paper_kernel)}
-    if paper_kernel:
-        options['labs']['math']['paper_kernel'] = {}
-        options['controller']['paper_kernel'] = True
-    validate_lab(options['labs']['math'])
-    validate_model_config(options['controller'])
-    return config
-
-
 def main():
     import argparse
     parser = argparse.ArgumentParser(description=__doc__)
@@ -176,6 +146,8 @@ def main():
     if stage is not None:
         config = model_stage_config(config, stage)
     elif model_driven or paper_kernel:
+        from .aime_run_config import model_driven_config
+        config['objective'] = 'Validate target-driven MetaRSI mechanisms on historical development only'
         config = model_driven_config(config, paper_kernel=paper_kernel)
     print(json.dumps(config, indent=2))
 

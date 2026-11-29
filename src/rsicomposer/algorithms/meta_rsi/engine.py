@@ -206,18 +206,61 @@ class TransformersEngine:
         backend = self.backend
         if overrides is not None:
             rate = overrides.get('learning_rate') if isinstance(overrides, dict) else None
-            if (not isinstance(overrides, dict) or set(overrides) != {'learning_rate'}
+            paper = {'learning_rate', 'adapter_rank', 'adapter_alpha', 'attention_targets', 'max_length', 'train_batch_size'}
+            if (not isinstance(overrides, dict) or set(overrides) not in ({'learning_rate'}, paper)
                     or type(rate) not in (float, int) or not math.isfinite(rate) or rate <= 0):
-                raise ValueError('MetaRSI fit overrides must specify only a finite, positive learning_rate')
-            backend = HostedLoRAEngine(dict(self.backend.config, learning_rate=rate))
+                raise ValueError('MetaRSI fit requires only a finite, positive learning_rate or a bounded paper Model recipe')
+            if set(overrides) == paper:
+                from rsicomposer.backends.training.lora.engine import adapter_options
+                adapter_options(overrides)
+                length = backend.config.get('max_length', 2048)
+                batch = backend.config.get('train_batch_size', 1)
+                allowed = {'max_length': (length, max(1, length // 2)), 'train_batch_size': (batch, 1)}
+                for key, values in allowed.items():
+                    if type(overrides[key]) is not int or overrides[key] not in values:
+                        raise ValueError(f'Paper Model fit exceeds its Host {key} budget')
+                base_rate = backend.config.get('learning_rate', 2e-4)
+                if rate not in (base_rate, base_rate * .5):
+                    raise ValueError('Unsupported paper Model learning rate')
+            backend = HostedLoRAEngine({**self.backend.config, **overrides})
             backend.resources, backend.executor = self.backend.resources, self.backend.executor
         backend.train(self.base, rows, output, round_number, steps=steps)
         training = json.loads((output / 'training.json').read_bytes())
-        if (type(training.get('steps')) is not int or training['steps'] < 1
+        if (type(training.get('steps')) is not int or training['steps'] < 1 or type(training.get('samples')) is not int
                 or training.get('samples') != len(rows)):
             raise RuntimeError('MetaRSI model training did not report completed optimizer steps')
         # Keep elapsed time out of the identity of the published checkpoint.
         return {key: training[key] for key in ('steps', 'samples')}
+
+
+def _check_paper_fit(recipe, count, simulated):
+    from .aime_domain_policy import paper_model_plan
+    plan = recipe['paper_model_plan']
+    if type(plan) is not dict or not {'profile', 'proposal'} <= plan.keys():
+        raise ValueError('Malformed paper Model fit plan')
+    options = recipe['options']
+    compiled = paper_model_plan(plan['proposal'], options, plan['profile'], count,
+                                wide=options.get('training_world_size', 1) == 4)
+    valid_override = ('fit_overrides' not in recipe if simulated else
+                      digest(recipe.get('fit_overrides')) == digest(compiled['worker']))
+    if (digest(plan) != digest(compiled) or recipe.get('operator_proposal_sha256') != digest(compiled['proposal'])
+            or type(recipe['steps']) is not int or recipe['steps'] != compiled['steps'] or not valid_override):
+        raise ValueError('Paper Model fit differs from its materialized proposal')
+
+
+def _check_saved_paper_adapter(path, payload):
+    from rsicomposer.backends.training.lora.engine import adapter_options
+    recipe = payload['recipe']
+    if payload['steps'] != recipe['steps']:
+        raise ValueError('Paper Model worker completed a different number of optimizer steps')
+    expected = adapter_options({**recipe['options'], **recipe['fit_overrides']})
+    saved = json.loads((path / 'adapter' / 'adapter_config.json').read_bytes())
+    for key, value in expected.items():
+        got = saved.get(key)
+        if key == 'target_modules' and isinstance(value, list) and isinstance(got, list):
+            value, got = sorted(value), sorted(got)
+        if got != value or (key in ('r', 'lora_alpha') and type(got) is not int):
+            raise ValueError(f'Saved PEFT adapter differs from the paper Model fit: {key}')
 
 
 def _checkpoint_files(path, simulated):
@@ -246,6 +289,10 @@ def read_checkpoint(root, key, *, simulated):
             or type(payload.get('steps')) is not int or not (payload['steps'] == 0 if simulated else payload['steps'] > 0)
             or type(payload.get('samples')) is not int or payload['samples'] < 1):
         raise ValueError('Published MetaRSI checkpoint does not match its recipe or adapter files')
+    if 'paper_model_plan' in payload['recipe']:
+        _check_paper_fit(payload['recipe'], payload['samples'], simulated)
+        if not simulated:
+            _check_saved_paper_adapter(path, payload)
     return payload
 
 
@@ -280,6 +327,10 @@ def inherit_checkpoint(source, target, model, *, simulated, validate):
 
 def fit_checkpoint(root, engine, recipe, rows):
     """Train in a private staging tree, then publish by recipe identity in one rename."""
+    if 'paper_model_plan' in recipe:
+        _check_paper_fit(recipe, len(rows), engine.simulated)
+        if digest(rows) != recipe['training_rows_sha256']:
+            raise ValueError('Paper Model training rows differ from the approved fit')
     key = digest(recipe)
     target = root / key
     if root.is_symlink() or root.parent.is_symlink() or target.is_symlink():
@@ -293,7 +344,9 @@ def fit_checkpoint(root, engine, recipe, rows):
             metrics = engine.fit(rows, output=stage, round_number=recipe.get('worker_round', recipe['round']),
                                  steps=recipe['steps'], **overrides)
             payload = {'recipe': recipe, 'simulated': engine.simulated, 'training_performed': not engine.simulated,
-                       **metrics, 'adapter_files': _checkpoint_files(stage, engine.simulated)}
+                        **metrics, 'adapter_files': _checkpoint_files(stage, engine.simulated)}
+            if 'paper_model_plan' in recipe and not engine.simulated:
+                _check_saved_paper_adapter(stage, payload)
             atomic_write(stage / 'checkpoint.json', json_bytes(payload))
             sync_tree(stage)
             stage.rename(target)

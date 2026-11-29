@@ -347,9 +347,31 @@ def project_evidence(evidence=None, *, original=False):
     if original:
         result.update(select(evidence, {
             'training_trials': count, 'screening_items': count, 'vertical_rewrites': count,
-            'resource_spent': count, 'working_end_score': score,
+            'resource_spent': count, 'working_end_score': score, 'vertical_calls': count, 'vertical_remaining': count,
+            'vertical_seconds': lambda v: _number(v, 0, _MAX_COUNT),
             'term_release': lambda v: _enum(v, ('retained', 'released')),
         }))
+        changes = evidence.get('vertical_changes')
+        if type(changes) is list:
+            result['vertical_changes'] = []
+            for row in changes[-MAX_STEPS:]:
+                if (type(row) is not dict or not _enum(row.get('operator'), OPERATORS)
+                        or not _integer(row.get('round'), 0, 256) or type(row.get('diff')) is not list
+                        or not 1 <= len(row['diff']) <= len(_OPERATOR_FIELDS)):
+                    continue
+                op, delta = row['operator'], []
+                for d in row['diff']:
+                    if type(d) is not dict or d.keys() != {'path', 'before', 'after'}:
+                        break
+                    path = d['path']
+                    if path == f'operators.{op}.profile' and all(_enum(d[k], PROFILES) for k in ('before', 'after')):
+                        delta.append(dict(d))
+                    elif path == f'operators.{op}.instruction' and all(_text(d[k], MAX_INSTRUCTION_BYTES) for k in ('before', 'after')):
+                        delta.append(dict(d))
+                    else:
+                        break
+                if len(delta) == len(row['diff']):
+                    result['vertical_changes'].append({'round': row['round'], 'operator': op, 'diff': delta})
     signal = evidence.get('diagnosis')
     if basis(signal):
         result['diagnosis'] = signal
@@ -366,6 +388,7 @@ def project_evidence(evidence=None, *, original=False):
             'gain': gain, 'search_score': score, 'validation_score': score, 'diagnosis': basis,
         }
         if original:
+            checks['round'] = lambda v: _integer(v, 0, 256)
             checks.update({key: count for key in ('candidate_trials', 'training_trials', 'screening_items',
                                                   'frontier', 'recovered', 'consolidation')})
             checks['stage_disposition'] = lambda v: _enum(v, _STAGE_DISPOSITIONS)

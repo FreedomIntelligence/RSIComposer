@@ -40,7 +40,7 @@ def compare(before, after, options, *, equivalent_reconciliation=False):
     won = sum(after['items'][key] and not value for key, value in before['items'].items())
     lost = sum(value and not after['items'][key] for key, value in before['items'].items())
     delta = (won - lost) / count
-    same_accuracy_simplification = (equivalent_reconciliation is True and delta == 0. and options['min_gain'] == 0.)
+    same_accuracy_simplification = (equivalent_reconciliation is True and won == lost == 0 and options['min_gain'] == 0.)
     reject = ('regression_limit' if lost / count > options['max_regression_fraction'] else
               'no_strict_development_gain' if delta <= options['min_gain'] and not same_accuracy_simplification else None)
     return {'protocol': PROTOCOL, 'protocol_id': before['protocol_id'],
@@ -48,4 +48,26 @@ def compare(before, after, options, *, equivalent_reconciliation=False):
             'before_sha256': digest(before), 'after_sha256': digest(after), 'contract_sha256': digest(options),
             'count': count, 'gained': won, 'regressed': lost, 'delta': delta,
             'eligible': reject is None, 'reason': reject,
-            **({'basis': 'equivalent_reconciliation'} if same_accuracy_simplification else {})}
+             **({'basis': 'equivalent_reconciliation'} if same_accuracy_simplification else {})}
+
+
+def deployed_candidate(verdict):
+    """Decode the single deployment authorized by a protected term verdict, not a policy's choice."""
+    if (not isinstance(verdict, dict) or set(verdict) != {'start', 'working_end', 'term', 'decision', 'comparison'}
+            or type(verdict['term']) is not int or verdict['term'] < 1
+            or not all(aime.candidate_id(verdict[k]) for k in ('start', 'working_end'))):
+        raise ValueError('Invalid term release verdict')
+    start, end, paired = verdict['start'], verdict['working_end'], verdict['comparison']
+    if start == end:
+        if paired is not None:
+            raise ValueError('Unchanged deployment cannot have a paired comparison')
+        eligible = False
+    else:
+        if (not isinstance(paired, dict) or paired.get('protocol') != PROTOCOL or
+                (paired.get('incumbent'), paired.get('candidate')) != (start, end) or
+                type(paired.get('eligible')) is not bool or not aime.sha256_text(paired.get('protocol_id'))):
+            raise ValueError('Term release comparison is not bound to the evaluated pair')
+        eligible = paired['eligible']
+    if verdict['decision'] != ('released' if eligible else 'retained'):
+        raise ValueError('Term release decision contradicts its paired comparison')
+    return end if eligible else start

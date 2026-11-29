@@ -6,7 +6,7 @@ RSIComposer discovers this built-in algorithm through the package’s `register(
 
 The Math Lab and Controller must agree at mount on the operation mode. The rule-based Controller proposes a `parent`, `operator`, `round` and `profile`; a model-driven Lab also requires `strategy`. The paper kernel additionally requires the typed program step, transition guidance and capability epoch, and uses a different release operation signature. These configurations are not interchangeable even when the operation names match.
 
-For the prompt-only, multi-term AIME experiment, see the [AIME protocol and run instructions](<AIME.md>).
+For the paper method on **one domain (AIME)** use the [cold-start protocol and mechanism checklist](AIME.md#paper-method-on-aime). It selects `meta_rsi_model` with `--paper-kernel`. The default `meta_rsi` CPU fixture below tests the rule-based reference, not the paper scheduler. These public definitions are v3; use the original framework revision to resume a previous run.
 
 ## Run the CPU fixture
 
