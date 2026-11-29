@@ -1,0 +1,10 @@
+{
+  "schema_version": 1,
+  "benchmarks": {
+    "aime2025": {
+      "file": "aime2025.jsonl",
+      "count": 30,
+      "sha256": "f57b3891912e66e585970e04d8f87ce13acd1670c0cbadbbb1ac8552b5358d10"
+    }
+  }
+}

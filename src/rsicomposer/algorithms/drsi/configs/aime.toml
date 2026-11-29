@@ -1,0 +1,24 @@
+objective = "Measure the frozen DRSI solver on AIME 2024 and AIME 2025"
+data_dir = "../../../../../runs/drsi-aime"
+rounds = 1
+max_decision_steps = 4
+
+[budget]
+seconds = 7200
+model_calls = 64
+
+[backends.solver]
+kind = "mock"
+
+[roles.actor]
+backend_id = "solver"
+model_id = "drsi-smoke"
+revision = "fixture-v1"
+
+[framework.method]
+name = "drsi"
+
+[framework.method.config.labs.math]
+manifest = ".local/drsi-aime/manifest.json"
+split_roles = { dev = "dev", test = "sealed" }
+max_output_tokens = 32768

@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "splits": {
+    "dev": {
+      "file": "aime2024.jsonl",
+      "sha256": "44756dae31cbe01ed1ab6dfa930fcf45d0030bccefa07bce94e7f136aec56fac",
+      "count": 30,
+      "benchmark": "aime2024",
+      "verifier": {"name": "competition_integer", "maximum": 999}
+    },
+    "test": {
+      "benchmarks_manifest": "benchmarks.json",
+      "sha256": "894585176a786105b4a60ed198f50c352031071236ab561f65c7cce17c248897",
+      "benchmarks": ["aime2025"]
+    }
+  }
+}

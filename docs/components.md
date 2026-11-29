@@ -16,6 +16,7 @@ require; check the preset before running it.
 
 | Method | Presets | Needs | Guide |
 | --- | --- | --- | --- |
+| `drsi` | [AIME](../src/rsicomposer/algorithms/drsi/configs/aime.toml) | Prepared AIME 2024 and 2025 files. The default mock needs no model service. | [README](../src/rsicomposer/algorithms/drsi/README.md) |
 | `rest_em`¹ | [`cpu/rest_em`](../src/rsicomposer/algorithms/rest_em/configs/cpu/rest_em.json), [`gsm8k`](../src/rsicomposer/algorithms/rest_em/configs/gsm8k.json), [`math`](../src/rsicomposer/algorithms/rest_em/configs/math.json), [`gsm8k-8gpu`](../src/rsicomposer/algorithms/rest_em/configs/gsm8k-8gpu.json), [`math-8gpu`](../src/rsicomposer/algorithms/rest_em/configs/math-8gpu.json) | `cpu/rest_em`: nothing. Others: CUDA and a local base model; 1 GPU, or 8 GPUs with vLLM | [README](../src/rsicomposer/algorithms/rest_em/README.md) |
 | `star`¹ | [`gsm8k`](../src/rsicomposer/algorithms/star/configs/gsm8k.json) | 4 GPUs, local base model, a math dataset manifest with `train`, `dev` and `test` splits | — |
 | `ttrl` | [`8gpu`](../src/rsicomposer/algorithms/ttrl/configs/8gpu.json) | 8 GPUs, local base model | — |
