@@ -187,12 +187,13 @@ const isSealed = row => ['heldout', 'test'].includes(row.split) || /^test_(initi
 const armOf = row => row.label === 'test_initial' || (isSealed(row) && row.label === 'initial') ? 'initial'
   : row.label === 'test_selected' || (isSealed(row) && row.label === 'selected') ? 'selected' : '';
 
-function qualityByEvaluation(run) {
+function qualityByEvaluation(run, archived = []) {
   const index = new Map();
-  for (const event of rowsOf(run.observation_events)) {
+  for (const event of [...archived, ...rowsOf(run.observation_events)]) {
     if (event.kind !== 'host.evaluated' || !event.call_id) continue;
     if (!index.has(event.call_id)) index.set(event.call_id, new Map());
-    index.get(event.call_id).set(event.fields?.benchmark || '', event.fields || {});
+    const byBenchmark = index.get(event.call_id), benchmark = event.fields?.benchmark || '';
+    byBenchmark.set(benchmark, {...byBenchmark.get(benchmark), ...event.fields});
   }
   return row => index.get(row.call_id)?.get(row.benchmark || '') || {};
 }
@@ -218,6 +219,39 @@ function evaluationScores(run, row, fact) {
 
 const scoreKey = score => JSON.stringify([score.split, score.benchmark, score.metric,
   score.protocol, score.scorer, score.dataset, score.evaluator, score.count]);
+
+const isValidation = row => row.verified !== false && !isSealed(row) && ['dev', 'validation', 'development'].includes(row.split);
+export const qualityReceiptKey = (callId, benchmark) => JSON.stringify([callId, benchmark || '']);
+
+export function missingValidationFacts(run, archived = []) {
+  if (!rowsOf(run.observation_events).some(event => event.kind === 'host.evaluated')) return [];
+  const facts = qualityByEvaluation(run, archived);
+  return [...new Set(rowsOf(run.evaluations).filter(row => {
+    if (!row.call_id || !isValidation(row)) return false;
+    const {protocol, scorer} = facts(row);
+    return !protocol && !scorer;
+  }).map(row => qualityReceiptKey(row.call_id, row.benchmark)))];
+}
+
+/** Plot recorded validation receipts, not held-out comparisons or changing search minibatches. */
+export function validationTrends(run, archived = []) {
+  const groups = new Map();
+  const facts = qualityByEvaluation(run, archived);
+  for (const row of evaluationRows(run)) {
+    if (!isValidation(row)) continue;
+    for (const score of evaluationScores(run, row, facts(row))) {
+      if (!score.benchmark || !Number.isFinite(score.value) || !Number.isSafeInteger(score.count) || score.count < 1) continue;
+      const key = JSON.stringify([scoreKey(score), row.evaluation_protocol, row.model || '']);
+      if (!groups.has(key)) groups.set(key, {...score, key, points: [], model: row.model});
+      groups.get(key).points.push({y: score.value, round: row.round, count: score.count, correct: score.correct});
+    }
+  }
+  return [...groups.values()].filter(group => group.points.length >= 3).map(group => {
+    const byRound = group.points.every((point, index, points) => Number.isSafeInteger(point.round) && point.round >= 0
+      && (!index || point.round > points[index - 1].round));
+    return {...group, byRound, points: group.points.map((point, index) => ({...point, x: byRound ? point.round : index + 1}))};
+  }).sort((a, b) => b.points.length - a.points.length);
+}
 
 /** Join the selected version to its evaluation references. Other candidate scores do not qualify. */
 export function selectedPerformance(run) {

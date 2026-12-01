@@ -1,14 +1,8 @@
 <template>
   <details v-if="content" class="version-content" :open="Boolean(version.parent_ids?.length)">
     <summary>{{ t(version.parent_ids?.length ? '版本改动' : '版本内容') }}</summary>
-    <label v-if="content.parents.length > 1" class="parent-picker">
-      {{ t('父版本') }}
-      <select v-model="parentIndex">
-        <option v-for="(item, index) in content.parents" :key="item.version_id" :value="index">
-          {{ labels.get(item.version_id) || item.version_id.slice(0, 8) }}
-        </option>
-      </select>
-    </label>
+    <ChoiceSelect v-if="content.parents.length > 1" v-model="parentIndex" class="parent-picker"
+      :label="t('父版本')" :options="parentOptions" show-label />
     <p v-if="parent && !comparable" class="muted">{{ t('父版本未发布内容') }}</p>
     <p v-else-if="comparable && !changes.length" class="muted">{{ t('与父版本内容相同') }}</p>
     <section v-for="change in changes" :key="change.name" class="component-change">
@@ -30,10 +24,14 @@
 
 <script setup>
 import {computed, ref, watch} from 'vue';
+import ChoiceSelect from './ChoiceSelect.vue';
 import {t} from '../app/i18n.js';
 
 const props = defineProps({runId: String, version: Object, labels: Map});
 const content = ref(null), parentIndex = ref(0), failed = ref(false);
+const parentOptions = computed(() => (content.value?.parents || []).map((item, value) => ({
+  value, label: props.labels.get(item.version_id) || item.version_id.slice(0, 8),
+})));
 const parent = computed(() => content.value?.parents[parentIndex.value]);
 const comparable = computed(() => Boolean(Object.keys(parent.value?.components || {}).length));
 const changes = computed(() => {
@@ -62,8 +60,7 @@ watch(() => JSON.stringify([props.runId, props.version.version_id, props.version
 <style scoped>
 .version-content { flex: 0 0 100%; min-width: 0; }
 summary { cursor: pointer; font-weight: 600; }
-.parent-picker { display: flex; align-items: center; gap: 8px; margin-top: 10px; }
-.parent-picker select { max-width: 100%; color: inherit; background: var(--surface, #fff); }
+.parent-picker { max-width: 18rem; margin-top: 10px; }
 .component-change { margin-top: 12px; }
 .component-change h3, .component-change h4 { margin: 0 0 6px; font-size: .85rem; }
 .change-text { display: grid; gap: 12px; }
