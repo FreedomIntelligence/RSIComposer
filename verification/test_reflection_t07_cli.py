@@ -13,7 +13,7 @@ from verification import test_reflection_ten_cli as ten
 
 class ReflectionTemperatureCLITest(unittest.TestCase):
     def run_experiment(self, preset, rounds, temperature):
-        with (ten.ROOT / preset).open('rb') as stream:
+        with (ten.PRESETS / preset).open('rb') as stream:
             config = tomllib.load(stream)
         options = config['framework']['controller']['config']
         for lab in (options['trial_lab'], config['framework']['labs']['math']['config']):

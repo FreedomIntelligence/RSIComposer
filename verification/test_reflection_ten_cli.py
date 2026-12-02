@@ -15,7 +15,7 @@ import unittest
 
 from rsicomposer.algorithms.drsi.proposer import SEED_RULE
 from rsicomposer.runtime.storage.codec import decode
-from verification.test_reflection_pair_cli import PLUGIN, ROOT, fixture_items, load
+from verification.test_reflection_pair_cli import PLUGIN, PRESETS, ROOT, fixture_items, load
 
 
 LOCAL_MANIFEST = Path('/tmp/rsicomposer-native-reflection.tnJLZaKz/cli-test-data/manifest-dev-2024-2025.json')
@@ -138,7 +138,7 @@ def raw_attempts(directory):
 
 class ReflectionTenCLITest(unittest.TestCase):
     def run_cli(self, rounds):
-        with (ROOT / 'aime_reflection10.toml').open('rb') as stream:
+        with (PRESETS / 'aime_reflection10.toml').open('rb') as stream:
             config = tomllib.load(stream)
         options = config['framework']['controller']['config']
         self.assertEqual(options['rounds'], 10)

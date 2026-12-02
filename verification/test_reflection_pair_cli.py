@@ -14,7 +14,9 @@ import tomllib
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-PLUGIN = ROOT / 'reflection_plugin.py'
+DRSI = ROOT / 'src' / 'rsicomposer' / 'algorithms' / 'drsi'
+PLUGIN = DRSI / 'reflection_plugin.py'
+PRESETS = DRSI / 'configs'
 OLD = 'Verify the arithmetic in the fixture.'
 NEW = 'Check each arithmetic result in the fixture.'
 RULE = 'Add a second arithmetic check to the solver instruction.'
@@ -41,7 +43,7 @@ def fixture_items(manifest):
 
 class ReflectionPairCLITest(unittest.TestCase):
     def run_pair(self, *, new_correct):
-        with (ROOT / 'aime_reflection_pair.toml').open('rb') as config_file:
+        with (PRESETS / 'aime_reflection_pair.toml').open('rb') as config_file:
             config = tomllib.load(config_file)
         options = config['framework']['controller']['config']
         seed = options['initial_instruction']

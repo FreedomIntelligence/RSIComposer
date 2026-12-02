@@ -135,7 +135,7 @@ def source_rows(manifest):
 
 class ReflectionB8CLITest(unittest.TestCase):
     def run_fixture(self, preset, rounds, concurrency):
-        with (ten.ROOT / preset).open('rb') as stream:
+        with (ten.PRESETS / preset).open('rb') as stream:
             config = tomllib.load(stream)
         options = config['framework']['controller']['config']
         labs = (config['framework']['labs']['math']['config'], options['trial_lab'])
