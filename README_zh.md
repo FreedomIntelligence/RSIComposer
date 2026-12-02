@@ -22,7 +22,7 @@ RSIComposer 把递归自改进（RSI）实验组织成一个闭环：Controller 
 
 ## 最新动态
 
-- **[2026 年 11 月]** RSIComposer 开源，内置 16 个已注册的方法，支持可恢复运行。
+- **[2026 年 11 月]** RSIComposer 开源，内置 18 个方法，支持可恢复运行。
 
 ## 亮点
 
@@ -103,9 +103,12 @@ rsimonitor --runs-dir runs    # 启动后打开 http://127.0.0.1:8765/
 | Harness 搜索 | [RRSI](https://arxiv.org/abs/2609.24972) · Meta-Agent · [Coding Meta-Agent](src/rsicomposer/algorithms/coding_meta_agent/README.md) | 模型提出 harness 修改 | agent 用候选 harness 解题 | Agent harness |
 | 反思 | [Reflexion](https://arxiv.org/abs/2303.11366) | 决定何时重试 | 同一个 agent 写代码、跑测试并反思失败 | 自身的反思（统一） |
 | 研究型 agent | [AIDE](https://github.com/WecoAI/aideml) · [FT-Agent](https://github.com/microsoft/RD-Agent) | 上游 agent 起草、调试并选择方案 | 运行候选程序和微调任务 | 解决方案与微调模型 |
-| 自我反思 | [Self-Reflection Lab](src/rsicomposer/labs/self_reflection/lab.py)（是一个 Lab，需搭配 Controller 使用） | 当前 Controller | 候选 Controller 在嵌套实验中运行 | Controller 自身 |
+| 算子调度 | [MetaRSI](src/rsicomposer/algorithms/meta_rsi/README.md) | 用规则或模型调度算子实验 | 评测领域 agent 的改动，并在嵌套实验中测试候选 Controller | 数据、harness、模型权重和 Controller |
+| 渐进式提示词搜索 | [DRSI](src/rsicomposer/algorithms/drsi/README.md) | 提出解题提示词，并根据开发集证据试改提案规则 | 在 AIME 2024 比较候选，最后用选中的求解器评测封存的 AIME 2025 | 解题提示词与提案规则 |
 
-运行 `rsicomposer catalog` 查看已注册的方法。各方法的预设配置、硬件和依赖见 [Components](docs/components.md#methods)。目前只有 ReST^EM、GEPA 和 Coding Meta-Agent 有使用指南，其他方法只有预设配置。预设配置只是起点，不代表已经复现论文结果。
+Controller 可以搭配 [Self-Reflection Lab](src/rsicomposer/labs/self_reflection/lab.py)，在嵌套实验中评测候选 Controller。
+
+运行 `rsicomposer catalog` 查看已注册的方法。各方法的预设配置、硬件、依赖和已有指南见 [Components](docs/components.md#methods)。预设配置只是起点，不代表已经复现论文结果。
 
 ## 参与贡献
 

@@ -1,0 +1,31 @@
+objective = "Measure the fixed solver on AIME 2024 development and AIME 2025 sealed questions"
+data_dir = "../../../../../runs/drsi-aime-static-chat"
+rounds = 1
+max_decision_steps = 4
+
+[budget]
+seconds = 86400  # Allow a full 60-question run on a single local actor.
+model_calls = 64
+
+[backends.solver]
+kind = "chat_completions"
+endpoint = "http://127.0.0.1:8000/v1"
+json_mode = false
+timeout_seconds = 3600
+# credential_env = "DRSI_API_KEY"
+
+[roles.actor]
+backend_id = "solver"
+model_id = "Qwen/Qwen3.5-9B"
+revision = "c202236235762e1c871ad0ccb60c8ee5ba337b9a"
+
+[framework.method]
+name = "drsi"
+
+[framework.method.config.controller]
+mode = "static"
+
+[framework.method.config.labs.math]
+manifest = ".local/drsi-aime/manifest.json"
+split_roles = { dev = "dev", test = "sealed" }
+max_output_tokens = 32768

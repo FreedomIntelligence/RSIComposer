@@ -1,0 +1,40 @@
+objective = "Evaluate one round of solver-instruction proposals on AIME 2024 and measure the selected solver on AIME 2025"
+data_dir = "../../../../../runs/drsi-aime-prompt-only"
+max_decision_steps = 12
+
+# Two proposals. The seed, both new candidates and the sealed selection can each cost 30 actor calls.
+[budget]
+seconds = 86400
+model_calls = 122
+
+[backends.chat]
+kind = "chat_completions"
+endpoint = "http://127.0.0.1:8000/v1"
+json_mode = false
+timeout_seconds = 3600
+
+[roles.actor]
+backend_id = "chat"
+model_id = "Qwen/Qwen3.5-9B"
+revision = "c202236235762e1c871ad0ccb60c8ee5ba337b9a"
+
+[roles.decision_maker]
+backend_id = "chat"
+model_id = "Qwen/Qwen3.5-9B"
+revision = "c202236235762e1c871ad0ccb60c8ee5ba337b9a"
+
+[framework.method]
+name = "drsi"
+
+[framework.method.config.controller]
+mode = "prompt_search"
+task_description = "Solve competition mathematics problems and return the final integer in the required format."
+initial_instruction = "Solve the math problem and check your answer."
+rounds = 1
+unlock = "fixed"  # Both solver proposals use the same rewrite rule.
+max_output_tokens = 32768
+
+[framework.method.config.labs.math]
+manifest = ".local/drsi-aime/manifest.json"
+split_roles = { dev = "dev", test = "sealed" }
+max_output_tokens = 32768

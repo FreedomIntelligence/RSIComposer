@@ -38,6 +38,28 @@ else:
             run(reference)
 
 
+class BuiltinCatalogTest(unittest.TestCase):
+    def test_catalog_matches_packaged_method_presets(self):
+        from rsicomposer.api import Registry
+        from rsicomposer.cli import _read_run_config
+
+        registry = Registry()
+        names = set()
+        algorithms = SRC / 'rsicomposer' / 'algorithms'
+        for path in sorted(algorithms.glob('*/configs/**/*')):
+            parts = path.relative_to(algorithms).parts
+            if parts[0].startswith('_') or 'data' in parts or path.suffix not in ('.toml', '.json'):
+                continue
+            with self.subTest(preset=path):
+                framework = _read_run_config(path).get('framework', {})
+                if 'method' in framework:
+                    registry.build(framework)
+                    names.add(framework['method']['name'])
+        self.assertEqual(set(registry.describe()['methods']), names)
+        self.assertIn('meta_rsi', names)
+        self.assertNotIn('meta_rsi_model', names)
+
+
 class ExplainTest(unittest.TestCase):
     def setUp(self):
         temp = TemporaryDirectory()

@@ -11,9 +11,9 @@ class SingleLoopController:
     This controller is a scheduling template, not an implementation of ReST or RL.
     """
     def __init__(self, operation, *, iterations=1, arguments=None, stop_on_failure=True):
-        self.validate_config(dict(operation=operation, iterations=iterations,
-                                  arguments={} if arguments is None else arguments,
-                                  stop_on_failure=stop_on_failure))
+        SingleLoopController.validate_config(dict(
+            operation=operation, iterations=iterations, arguments={} if arguments is None else arguments,
+            stop_on_failure=stop_on_failure))
         self.operation, self.iterations = operation, iterations
         self.arguments = deepcopy(arguments or {})
         self.stop_on_failure = stop_on_failure
@@ -38,13 +38,21 @@ class SingleLoopController:
     def required_operations(self) -> tuple[str, ...]:
         return (self.operation,)
 
+    def _observe_receipt(self, receipt):
+        """Methods may validate the matched terminal receipt and retain its measurements."""
+
     def decide(self, window):
-        feedback = window.feedbacks[0] if window.feedbacks else None
-        if self.submitted:
-            if (feedback is None or feedback.call_id != self.pending.call_id):
+        if self.pending is not None:
+            call_id = self.pending.call_id
+            if call_id in window.pending:
+                return Decision('wait', reason=f'Waiting for Lab iteration {self.submitted}')
+            feedback = next((row for row in window.feedbacks if row.call_id == call_id), None)
+            if feedback is None:
                 raise RuntimeError('single_loop requires the previous iteration receipt')
+            self._observe_receipt(feedback)
             if feedback.status != ExecutionStatus.COMPLETED and self.stop_on_failure:
                 return Decision('finish', reason='Lab iteration failed; stopped by configured policy')
+            self.pending = None
         if self.submitted >= self.iterations:
             return Decision('finish', reason='Configured iterations completed; see receipts for outcomes')
         self.submitted += 1

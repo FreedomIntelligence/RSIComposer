@@ -1,0 +1,41 @@
+objective = "Search AIME solver instructions and compare changes to the proposal rule on development data"
+data_dir = "../../../../../runs/drsi-aime-search"
+max_decision_steps = 64
+
+# Three rounds: up to 240 actor requests (including sealed) and 9 proposer requests.
+[budget]
+seconds = 86400
+model_calls = 249
+
+[backends.chat]
+kind = "chat_completions"
+endpoint = "http://127.0.0.1:8000/v1"
+json_mode = false
+timeout_seconds = 3600
+
+[roles.actor]
+backend_id = "chat"
+model_id = "Qwen/Qwen3.5-9B"
+revision = "c202236235762e1c871ad0ccb60c8ee5ba337b9a"
+
+[roles.decision_maker]
+backend_id = "chat"
+model_id = "Qwen/Qwen3.5-9B"
+revision = "c202236235762e1c871ad0ccb60c8ee5ba337b9a"
+
+[framework.method]
+name = "drsi"
+
+[framework.method.config.controller]
+mode = "prompt_search"
+task_description = "Solve competition mathematics problems and return the final integer in the required format."
+initial_instruction = "Solve the math problem and check your answer."
+rounds = 3
+unlock = "adaptive"
+patience = 1
+max_output_tokens = 32768
+
+[framework.method.config.labs.math]
+manifest = ".local/drsi-aime/manifest.json"
+split_roles = { dev = "dev", test = "sealed" }
+max_output_tokens = 32768

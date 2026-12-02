@@ -16,7 +16,7 @@ require; check the preset before running it.
 
 | Method | Presets | Needs | Guide |
 | --- | --- | --- | --- |
-| `drsi` | [AIME](../src/rsicomposer/algorithms/drsi/configs/aime.toml) | Prepared AIME 2024 and 2025 files. The default mock needs no model service. | [README](../src/rsicomposer/algorithms/drsi/README.md) |
+| `drsi` | [AIME static (Qwen3.5-9B)](../src/rsicomposer/algorithms/drsi/configs/aime_chat.toml), [AIME prompt search](../src/rsicomposer/algorithms/drsi/configs/aime_search.toml), [offline smoke test](../src/rsicomposer/algorithms/drsi/configs/aime.toml) | Prepared AIME 2024 and 2025 files. Both experiment presets use a Qwen3.5-9B Chat Completions service with 32,768 output tokens per call. | [README](../src/rsicomposer/algorithms/drsi/README.md) |
 | `rest_em`¹ | [`cpu/rest_em`](../src/rsicomposer/algorithms/rest_em/configs/cpu/rest_em.json), [`gsm8k`](../src/rsicomposer/algorithms/rest_em/configs/gsm8k.json), [`math`](../src/rsicomposer/algorithms/rest_em/configs/math.json), [`gsm8k-8gpu`](../src/rsicomposer/algorithms/rest_em/configs/gsm8k-8gpu.json), [`math-8gpu`](../src/rsicomposer/algorithms/rest_em/configs/math-8gpu.json) | `cpu/rest_em`: nothing. Others: CUDA and a local base model; 1 GPU, or 8 GPUs with vLLM | [README](../src/rsicomposer/algorithms/rest_em/README.md) |
 | `star`¹ | [`gsm8k`](../src/rsicomposer/algorithms/star/configs/gsm8k.json) | 4 GPUs, local base model, a math dataset manifest with `train`, `dev` and `test` splits | — |
 | `ttrl` | [`8gpu`](../src/rsicomposer/algorithms/ttrl/configs/8gpu.json) | 8 GPUs, local base model | — |
@@ -28,7 +28,7 @@ require; check the preset before running it.
 | `promptpg` | [`tabmwp`](../src/rsicomposer/algorithms/promptpg/configs/tabmwp.json) | Model endpoint, pinned [PromptPG](https://github.com/lupantech/PromptPG) checkout and TabMWP files | — |
 | `funsearch` | [`evolution`](../src/rsicomposer/algorithms/funsearch/configs/evolution.json), [`frozen_parents`](../src/rsicomposer/algorithms/funsearch/configs/frozen_parents.json) | Model endpoint, `.[funsearch]` (`numpy`), pinned [FunSearch](https://github.com/google-deepmind/funsearch) checkout | — |
 | `meta_agent` | [`math`](../src/rsicomposer/algorithms/meta_agent/configs/math.json) | Model endpoint and a math dataset manifest with `search` and `heldout` splits | — |
-| `meta_rsi` | [CPU fixture](../src/rsicomposer/algorithms/meta_rsi/configs/cpu/meta_rsi.json), [GSM8K](../src/rsicomposer/algorithms/meta_rsi/configs/gsm8k.json), [AIME campaign](../src/rsicomposer/algorithms/meta_rsi/configs/aime.json) | CPU fixture needs nothing; real presets use prepared data, pinned local weights and PyTorch/Transformers/PEFT | [README](../src/rsicomposer/algorithms/meta_rsi/README.md), [AIME protocol](../src/rsicomposer/algorithms/meta_rsi/AIME.md) |
+| `meta_rsi` | [CPU fixture](../src/rsicomposer/algorithms/meta_rsi/configs/cpu/meta_rsi.json), [CPU AIME fixture](../src/rsicomposer/algorithms/meta_rsi/configs/cpu/aime_campaign.json), [LoRA smoke test](../src/rsicomposer/algorithms/meta_rsi/configs/cpu/real_lora_smoke.json), [GSM8K](../src/rsicomposer/algorithms/meta_rsi/configs/gsm8k.json), [AIME campaign](../src/rsicomposer/algorithms/meta_rsi/configs/aime.json) | The arithmetic fixtures need nothing. The LoRA smoke test needs pinned local weights and PyTorch/Transformers/PEFT. GSM8K and AIME also need prepared data. | [README](../src/rsicomposer/algorithms/meta_rsi/README.md), [AIME protocol](../src/rsicomposer/algorithms/meta_rsi/AIME.md) |
 | `rrsi` | [`math`](../src/rsicomposer/algorithms/rrsi/configs/math.json) | Model endpoint and a math dataset manifest with `search` and `heldout` splits | — |
 | `coding_meta_agent` | [`coding.toml`](../src/rsicomposer/algorithms/coding_meta_agent/configs/coding.toml) | Model endpoint, Docker, Harbor tasks, `.[coding]` | [README](../src/rsicomposer/algorithms/coding_meta_agent/README.md) |
 | `reflexion` | [`control`](../src/rsicomposer/algorithms/reflexion/configs/control.json), [`reflection`](../src/rsicomposer/algorithms/reflexion/configs/reflection.json) | Model endpoint, pinned [Reflexion](https://github.com/noahshinn/reflexion) checkout and HumanEval files | — |
@@ -37,6 +37,11 @@ require; check the preset before running it.
 
 ¹ ReST^EM and STaR provide their own Labs for sampling, training, and evaluation.
 The [reusable Math Lab](#labs) evaluates a fixed actor and does not train it.
+
+`meta_rsi` uses rule-based scheduling by default. Set
+`framework.method.config.labs.math.model_driven = true` for model-authored scheduling.
+Older configs and saved runs selecting `meta_rsi_model` keep their model-driven behavior
+and their recorded method name.
 
 A preset is a starting configuration, not a verified reproduction. Datasets are
 not included; prepare the files that each preset names. A dash in the Guide
@@ -61,9 +66,12 @@ Lab. It calls one Lab operation a fixed number of times and stops on failure;
 use it to schedule a pipeline that the Lab implements. Its options are
 `operation`, `iterations`, `arguments`, and `stop_on_failure`.
 
-The method template registers one more, `template_prompt_search`, when loaded
-as a plugin. The Controllers of the built-in methods are private to their
-methods.
+MetaRSI registers the `meta_rsi` (rule-based) and `meta_rsi_model` (model-driven)
+Controllers for explicit pairing. Its method binds the `meta_rsi` Lab as `math`
+and `self_reflection` as `reflect`. The `drsi_prompt_search` Controller can pair with
+a task Lab that declares a primary metric and implements development evaluation and
+selection. See [the DRSI configuration example](../src/rsicomposer/algorithms/drsi/README.md#use-the-prompt-search-on-another-task).
+Loading the method template as a plugin adds `template_prompt_search`.
 
 ## Labs
 

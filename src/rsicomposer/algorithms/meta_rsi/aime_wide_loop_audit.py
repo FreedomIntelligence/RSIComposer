@@ -7,7 +7,8 @@ from pathlib import Path
 
 from rsicomposer.algorithms.meta_rsi.aime_results import optimizer_evidence, summarize_development
 from rsicomposer.algorithms.meta_rsi import aime, aime_synthesis
-from rsicomposer.algorithms.meta_rsi.aime_wide_loop import load_bootstrap
+from rsicomposer.algorithms.meta_rsi.aime_wide_loop import is_rule_lab, load_bootstrap
+from rsicomposer.algorithms.meta_rsi.controller import NAME as METHOD_NAME
 from rsicomposer.algorithms.meta_rsi.engine import digest, file_hash
 from rsicomposer.algorithms.meta_rsi.lab import PROFILE, MetaRSILab
 from rsicomposer.labs.math.tasks import jsonl_problems
@@ -236,19 +237,28 @@ def _checked_config(run, config):
     launch = json.loads(config.read_bytes())
     if Path(launch['data_dir']).resolve() != run.resolve():
         raise ValueError('Wide audit config belongs to a different run')
-    method = launch['framework']['method']['config']
-    parent = method['labs']['math']
-    child = method['controller'].get('trial_lab')
+    method = launch['framework']['method']
+    parent = method['config']['labs']['math']
+    child = method['config']['controller'].get('trial_lab')
+    labs = (parent, child) if child is not None else (parent,)
+    if method['name'] != METHOD_NAME or not all(is_rule_lab(lab) for lab in labs):
+        raise ValueError('Wide campaign and isolated Model-stage reports require a rule-driven MetaRSI launch')
     stage = parent['wide_loop'].get('model_stage')
     if (child is None) != (stage is not None):
         raise ValueError('Expected either an ordinary MetaRSI campaign or an isolated Model stage')
-    labs = (parent, child) if child is not None else (parent,)
     trainer = launch['resources']['pools']['trainer']['gpus']
     if (trainer != [0, 1, 2, 3] or any('test' in x['split_roles'] for x in labs)
             or any(x['model_options']['seed'] != 23 or x['model_options']['training_global_batch_size'] != 16
                    for x in labs)):
         raise ValueError('Unexpected runtime placement, seed, or measurement roles')
     return method, labs, trainer
+
+
+def _check_launch_method(identity, method):
+    if identity.get('method') == 'registered_framework':
+        identity = identity.get('config', {}).get('method', {})
+    if identity.get('method') != method['name'] or digest(identity.get('config')) != digest(method['config']):
+        raise ValueError('Recorded method does not match the launch name and config')
 
 
 def _training_cohort(lab):
@@ -269,6 +279,7 @@ def report(run, config):
     run, config = Path(run), Path(config)
     method, labs, trainer = _checked_config(run, config)
     result = json.loads((run / 'result.json').read_bytes())
+    _check_launch_method(result.get('framework', {}).get('method', {}), method)
     if result.get('sealed_evaluations') or result.get('final_evaluations'):
         raise ValueError('Development-only wide loop unexpectedly emitted final evaluation')
     controller = result['controller_report']
@@ -278,7 +289,7 @@ def report(run, config):
                    run_complete=(result.get('status') == 'finished'
                                  and result.get('stop_reason') == 'researcher_finished'
                                  and controller['status'] == 'done'
-                                 and len(controller['terms']) == method['controller']['campaign']['terms']),
+                                 and len(controller['terms']) == method['config']['controller']['campaign']['terms']),
                    controller_error=controller.get('error'))
     summary['term_routing'] = [{k: t[k] for k in ('term', 'controller_version', 'order', 'profiles', 'operators')}
                                for t in controller['terms']]
@@ -335,7 +346,7 @@ def report(run, config):
     return summary
 
 
-def _committed_policy_progress(run):
+def _committed_policy_progress(run, method):
     recovery = run / 'recovery'
     checkpoint = recovery / 'checkpoint.json'
     if recovery.is_symlink() or checkpoint.is_symlink():
@@ -343,6 +354,7 @@ def _committed_policy_progress(run):
     if not checkpoint.is_file():
         return None
     snapshot = DurableRecovery.read(run)
+    _check_launch_method(snapshot['components'].get('method_manifest', {}).get('configuration', {}), method)
     policy = snapshot['components']['decision']['state']['active']['policy']
     term = policy['term']
     return {'generation': snapshot['generation'], 'phase': policy['phase'],
@@ -356,7 +368,7 @@ def _committed_policy_progress(run):
 def report_progress(run, config):
     """Read immutable evidence while the running campaign continues to write."""
     run, config = Path(run), Path(config)
-    _, labs, trainer = _checked_config(run, config)
+    method, labs, trainer = _checked_config(run, config)
     train, bootstrap = _training_cohort(labs[0])
     old_gaps, base = bootstrap['failed_problem_ids'], bootstrap['source']['base_sha256']
     source = run / 'experience.sqlite3'
@@ -370,7 +382,7 @@ def report_progress(run, config):
     nested = _nested_execution(run, train, old_gaps, base)
     return {'development_only': True, 'seed': 23, 'physical_gpus': trainer, 'global_batch_size': 16,
             'config_sha256': file_hash(config), 'result_present': (run / 'result.json').is_file(),
-            'recent_operations': recent_operations, 'committed_controller': _committed_policy_progress(run),
+            'recent_operations': recent_operations, 'committed_controller': _committed_policy_progress(run, method),
             'parent': parent, 'nested_execution': nested,
             'repeated_development_measurements': _repeat_measurements(parent, nested)}
 

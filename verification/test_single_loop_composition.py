@@ -431,6 +431,26 @@ class MethodBindingTest(unittest.TestCase):
                                  modules=self.modules(style, *self.options(overlap=False))) as app:
                     self.assertEqual(app.assembly.lab_execution.aliases, ('math', 'reflect'))
 
+    def test_meta_method_preserves_the_selected_controller_on_reconstruction(self):
+        rule, math = self.options(overlap=False)
+        model = {'campaign': {'track': 'adaptive'}, 'steps': 2, 'warmup': 0}
+        model_lab = {**math, 'model_driven': True, 'aime': {},
+                     'split_roles': {k: v for k, v in math['split_roles'].items() if k != 'test'}}
+        for name, options, lab, slot in (
+                ('meta_rsi', rule, math, 'meta_rsi'),
+                ('meta_rsi', model, model_lab, 'meta_rsi_model'),
+                ('meta_rsi_model', model, model_lab, 'meta_rsi_model')):
+            with self.subTest(name=name, slot=slot):
+                modules = self.modules('method', options, lab, name)
+                self.assertIs(modules.controller_catalog['current'], modules.controller_catalog[slot])
+                identity = modules.method_identity.configuration()['config']['method']
+                self.assertEqual(identity['method'], name)
+                restored = Registry.reconstruct(modules.registration.configuration())
+                self.assertEqual(restored.configuration(), modules.configuration())
+        # The legacy name must keep its model validator even when given a rule preset.
+        with self.assertRaisesRegex(ValueError, 'Model-driven MetaRSI requires'):
+            self.modules('method', rule, math, 'meta_rsi_model')
+
     def test_adoption_rechecks_against_the_live_labs(self):
         bad, math = self.options(overlap=True)
         with TemporaryDirectory() as temp, Application(ApplicationConfig('replace', Path(temp), {}, {}),
@@ -449,12 +469,12 @@ class MethodBindingTest(unittest.TestCase):
         math.update(model_driven=True, aime={}, paper_kernel={'min_gain': 0.1})
         controller = {'campaign': {'track': 'adaptive'}, 'paper_kernel': True,
                       'warmup': 0, 'steps': 2, 'min_delta': 0.2}
-        for style in ('method', 'pair'):
-            with self.subTest(style=style), TemporaryDirectory() as temp:
+        for style, name in (('method', 'meta_rsi'), ('method', 'meta_rsi_model'), ('pair', 'meta_rsi_model')):
+            with self.subTest(style=style, name=name), TemporaryDirectory() as temp:
                 cfg = ApplicationConfig('release gate', Path(temp) / 'invalid', {}, {})
                 with self.assertRaisesRegex(ValueError, 'weaker than the controller margin'):
-                    with Application(cfg, modules=self.modules(style, controller, math, 'meta_rsi_model')):
+                    with Application(cfg, modules=self.modules(style, controller, math, name)):
                         self.fail('Weak release bound')
                 with Application(replace(cfg, data_dir=Path(temp) / 'valid'), modules=self.modules(
-                        style, {**controller, 'min_delta': 0.1}, math, 'meta_rsi_model')) as app:
+                        style, {**controller, 'min_delta': 0.1}, math, name)) as app:
                     self.assertIsNotNone(app.assembly.controller_host)

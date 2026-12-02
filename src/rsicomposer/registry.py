@@ -29,6 +29,7 @@ class Registry:
     """
     def __init__(self, *, builtins=True):
         self._controllers, self._labs, self._methods = {}, {}, {}
+        self._legacy_methods = {}
         self._builtins = bool(builtins)
         self._components = {}
         self._plugins = []
@@ -103,14 +104,23 @@ class Registry:
         definition.validate(config)
         return definition.factory(context, config)
 
-    def register_method(self, name, definition):
-        """Register a whole method with its private controller and Labs."""
-        _name(name, 'Method')
-        if name in self._methods:
+    def register_method(self, name, definition, *, legacy_names=None):
+        """Publish a method under one catalog name.
+
+        legacy_names maps retired selectors to their original MethodDefinitions so
+        old launches can resolve the same controller, validation and recorded identity.
+        """
+        legacy = {} if legacy_names is None else dict(legacy_names)
+        if name in legacy:
             raise ValueError(f'Duplicate method: {name}')
-        if not isinstance(definition, MethodDefinition):
-            raise TypeError('Expected MethodDefinition')
+        for key, item in [(name, definition), *legacy.items()]:
+            _name(key, 'Method')
+            if key in self._methods or key in self._legacy_methods:
+                raise ValueError(f'Duplicate method: {key}')
+            if not isinstance(item, MethodDefinition):
+                raise TypeError('Expected MethodDefinition')
         self._methods[name] = definition
+        self._legacy_methods.update(legacy)
 
     def describe(self):
         """Return detached registration metadata without constructing resources.
@@ -153,7 +163,7 @@ class Registry:
         spec = importlib.util.spec_from_file_location(name, path,
             submodule_search_locations=[str(package_root)] if package_root is not None else None)
         module = importlib.util.module_from_spec(spec)
-        prior = (dict(self._controllers), dict(self._labs), dict(self._methods),
+        prior = (dict(self._controllers), dict(self._labs), dict(self._methods), dict(self._legacy_methods),
                  {kind: dict(catalog) for kind, catalog in self._components.items()}, list(self._plugins), list(self._plugin_paths))
         prior_modules = {key: value for key, value in sys.modules.items()
                          if key == name or key.startswith(name + '.')}
@@ -168,7 +178,8 @@ class Registry:
                                   'sha256': digest})
             self._plugin_paths.append(str(package_root or path))
         except BaseException:
-            self._controllers, self._labs, self._methods, self._components, self._plugins, self._plugin_paths = prior
+            (self._controllers, self._labs, self._methods, self._legacy_methods,
+             self._components, self._plugins, self._plugin_paths) = prior
             for loaded in tuple(sys.modules):
                 if loaded == name or loaded.startswith(name + '.'):
                     sys.modules.pop(loaded, None)
@@ -256,7 +267,8 @@ class Registry:
     def _registered_root(self, selection):
         if set(selection) == {'method'}:
             method = selection['method']
-            modules = MethodCatalog(self._methods).select({'method': method['name'], 'config': method['config']})
+            catalog = MethodCatalog(self._methods | self._legacy_methods)
+            modules = catalog.select({'method': method['name'], 'config': method['config']})
             identity = MethodIdentity('registered_framework', '1', {
                 'method': modules.method_identity.configuration(), 'labs': modules.registered_labs,
                 'plugins': self._plugins})

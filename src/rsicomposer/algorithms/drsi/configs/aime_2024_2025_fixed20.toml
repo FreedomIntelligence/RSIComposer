@@ -1,0 +1,43 @@
+objective = "Choose the solver instruction with the highest accuracy across all 60 AIME 2024 and 2025 problems"
+data_dir = "../../../../../runs/drsi-aime-fixed20"
+max_decision_steps = 160
+
+# Evaluate the seed and up to 40 distinct candidates on all 60 dev problems.
+# The common ceiling covers 2,460 actor calls, 40 solver proposals, up to 20 rule proposals,
+# and one unit of headroom for final selection.
+[budget]
+seconds = 345600
+model_calls = 2521
+
+[backends.chat]
+kind = "chat_completions"
+endpoint = "http://127.0.0.1:8000/v1"
+json_mode = false
+timeout_seconds = 3600
+
+[roles.actor]
+backend_id = "chat"
+model_id = "Qwen/Qwen3.5-9B"
+revision = "c202236235762e1c871ad0ccb60c8ee5ba337b9a"
+
+[roles.decision_maker]
+backend_id = "chat"
+model_id = "Qwen/Qwen3.5-9B"
+revision = "c202236235762e1c871ad0ccb60c8ee5ba337b9a"
+
+[framework.method]
+name = "drsi"
+
+[framework.method.config.controller]
+mode = "prompt_search"
+task_description = "Solve competition mathematics problems and return the final integer in the required format."
+initial_instruction = "Solve the math problem and check your answer."
+rounds = 20
+unlock = "fixed"  # Use the initial rewrite rule for both solver proposals every round.
+max_output_tokens = 32768
+
+[framework.method.config.labs.math]
+manifest = ".local/drsi-aime/manifest-dev-2024-2025.json"
+split_roles = { dev = "dev" }
+primary_metric = { aggregate = "pooled-accuracy" }
+max_output_tokens = 32768

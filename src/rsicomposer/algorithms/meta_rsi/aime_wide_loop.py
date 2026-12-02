@@ -3,11 +3,17 @@ import json
 from pathlib import Path
 
 from . import aime
+from .controller import NAME as METHOD_NAME
 from .engine import file_hash
 
 TRAIN_OPTIONS = {'training_world_size': 4, 'training_global_batch_size': 16,
                  'ordered_training_coverage': True, 'training_allow_uneven_tail': True,
                  'rollout_shards': 4}
+
+
+def is_rule_lab(config):
+    """The original wide campaigns use the rule Lab, including launches predating model_driven."""
+    return isinstance(config, dict) and config.get('model_driven', False) is False and 'paper_kernel' not in config
 
 
 def check_loop_config(config, wide):
@@ -101,7 +107,7 @@ def build_config(*, bundle, model, checkpoint_run, run, aggregate_sha256, checkp
     return {'objective': 'Development-only MetaRSI from the verified 256-item MATH pool; no sealed cohort',
             'data_dir': str(run), 'max_decision_steps': 360,
             'budget': {'seconds': 28800, 'model_calls': 24000, 'gpu_seconds': 105000}, 'resources': resources,
-            'framework': {'method': {'name': 'meta_rsi', 'config': {'controller': controller,
+            'framework': {'method': {'name': METHOD_NAME, 'config': {'controller': controller,
                           'labs': {'math': parent, 'reflect': {}}}}}}
 
 
@@ -116,8 +122,11 @@ def model_stage_config(config, source_run):
     if result.is_symlink() or not result.is_file():
         raise ValueError('Model stage requires an owned terminal campaign result')
     config = copy.deepcopy(config)
-    method = config['framework']['method']['config']
+    selected = config['framework']['method']
+    method = selected['config']
     parent = method['labs']['math']
+    if selected['name'] != METHOD_NAME or not is_rule_lab(parent):
+        raise ValueError('Isolated Model stage requires a rule-driven MetaRSI configuration')
     parent['wide_loop']['model_stage'] = {'source_run': str(source.resolve()), 'result_sha256': file_hash(result)}
     check_loop_config(parent, parent['wide_loop'])
     method['controller'] = {'order': ['model'], 'steps': 1, 'warmup': 0, 'profiles': {'model': 'detailed'},
@@ -133,7 +142,7 @@ def model_driven_config(config, *, paper_kernel=False):
     """Construct a new, development-only model-driven campaign; not a legacy resume."""
     from copy import deepcopy
     from .lab import validate_config as validate_lab
-    from .model_controller import NAME, validate_model_config
+    from .model_controller import validate_model_config
     from .model_policy import seed_scheduler
 
     config = deepcopy(config)
@@ -142,7 +151,7 @@ def model_driven_config(config, *, paper_kernel=False):
     config['objective'] = 'Validate target-driven MetaRSI mechanisms on historical development only'
     config['max_decision_steps'] = 100
     method = config['framework']['method']
-    method['name'] = NAME
+    method['name'] = METHOD_NAME
     options = method['config']
     old = options['controller']
     options['labs']['math']['model_driven'] = True

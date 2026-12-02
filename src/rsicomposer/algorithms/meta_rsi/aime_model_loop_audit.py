@@ -14,10 +14,11 @@ from . import aime
 from .aime_domain_policy import recover_task
 from .aime_results import optimizer_evidence
 from .aime_wide_loop import load_bootstrap
-from .aime_wide_loop_audit import _read_candidate, _training_summary, host_adoptions, host_releases
+from .aime_wide_loop_audit import _check_launch_method, _read_candidate, _training_summary, host_adoptions, host_releases
+from .controller import NAME as METHOD_NAME
 from .engine import digest, read_checkpoint
 from .lab import MetaRSILab, validate_config as validate_lab_config
-from .model_controller import NAME
+from .model_controller import NAME as LEGACY_MODEL_METHOD
 from .model_policy import OPERATORS, PROFILES
 
 
@@ -80,12 +81,13 @@ def _checked_config(run, config):
     options = method['config']
     lab = options['labs']['math']
     roles = lab['split_roles']
-    if (method['name'] != NAME or Path(launch['data_dir']).expanduser().resolve() != run.resolve()
+    if (method['name'] not in (METHOD_NAME, LEGACY_MODEL_METHOD)
+            or Path(launch['data_dir']).expanduser().resolve() != run.resolve()
             or set(options['labs']) != {'math', 'reflect'} or lab.get('model_driven') is not True
             or set(roles) != {'train', 'search', 'validation'} or len(set(roles.values())) != 3
             or options['controller'].get('trial') or options['controller'].get('trial_lab')
             or options['controller'].get('meta_targets') or 'model_stage' in lab.get('wide_loop', {})):
-        raise ValueError('Expected meta_rsi_model with a train/development-only parent and no nested trials')
+        raise ValueError('Expected model-driven MetaRSI with a train/development-only parent and no nested trials')
     if lab.get('initial_snapshot') is not None:
         raise ValueError('Expected a native model-driven campaign, not an initial snapshot import')
     validate_lab_config({key: value for key, value in lab.items() if key != 'max_concurrent'})
@@ -93,11 +95,7 @@ def _checked_config(run, config):
 
 
 def _check_terminal_identity(result, method):
-    identity = result.get('framework', {}).get('method', {})
-    if identity.get('method') == 'registered_framework':
-        identity = identity.get('config', {}).get('method', {})
-    if identity.get('method') != NAME or identity.get('config') != method['config']:
-        raise ValueError('Result does not match the model-driven launch config')
+    _check_launch_method(result.get('framework', {}).get('method', {}), method)
     if any(result.get(key) for key in ('sealed_evaluations', 'final_evaluations')) or any(
             event.get('phase') == 'host_finish' or (event.get('operation') or {}).get('arguments', {}).get('split')
             in ('test', 'sealed') for event in result.get('events', [])):
@@ -326,7 +324,7 @@ def _provenance(method, launch, config_sha256):
     wide = lab.get('wide_loop')
     options = lab.get('model_options', {})
     trainer = launch.get('resources', {}).get('pools', {}).get('trainer', {}).get('gpus', [])
-    result = {'config_sha256': config_sha256, 'method': NAME, 'seed': _count(options.get('seed')),
+    result = {'config_sha256': config_sha256, 'method': method['name'], 'seed': _count(options.get('seed')),
               'trainer_gpu_ids': [index for index in trainer if _count(index) is not None],
               'global_batch_size': _count(options.get('training_global_batch_size')), 'prior_256': None}
     if wide is None:
@@ -405,6 +403,7 @@ def report_progress(run, config):
     if not _owned(run / 'recovery' / 'checkpoint.json', required=False):
         return {**summary, 'committed': None}
     snapshot = DurableRecovery.read(run)
+    _check_launch_method(snapshot['components'].get('method_manifest', {}).get('configuration', {}), method)
     decision = snapshot['components']['decision']['state']['active']
     state = decision['policy']
     if (Path(snapshot['config']['data_dir']).resolve() != run.resolve() or 'policy_log' not in state

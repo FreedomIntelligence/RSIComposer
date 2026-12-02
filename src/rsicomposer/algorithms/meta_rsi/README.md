@@ -2,7 +2,7 @@
 
 This method implements the [MetaRSI operator/scheduler paradigm](https://arxiv.org/html/2609.06396v2#S4) on RSIComposer. The original paper's weights, training setup, and benchmark gains are **not** reproduced by this project. The default CPU preset is a mechanism test; the optional local Transformers path runs supervised LoRA, not the paper's full training recipe.
 
-RSIComposer discovers this built-in algorithm through the package’s `register(registry)` entry; no `--plugin` flag is needed. Use `framework.method.name = "meta_rsi_model"` for model-authored scheduling, or `"meta_rsi"` for the rule-based reference. The model-driven method uses the stock Controller Harness for native cross-term controller adoption.
+RSIComposer discovers this built-in algorithm through the package’s `register(registry)` entry; no `--plugin` flag is needed. Use `framework.method.name = "meta_rsi"` for both scheduling modes. Set `framework.method.config.labs.math.model_driven = true` for model-authored scheduling. Omitting the flag or setting it to `false` selects the rule-based reference. The model-driven Controller uses the stock Controller Harness for native cross-term adoption. Older configs and saved runs selecting `meta_rsi_model` keep the model-driven implementation and their original method name.
 
 The Math Lab and Controller must agree at mount on the operation mode. The rule-based Controller proposes a `parent`, `operator`, `round` and `profile`; a model-driven Lab also requires `strategy`. The paper kernel additionally requires the typed program step, transition guidance and capability epoch, and uses a different release operation signature. These configurations are not interchangeable even when the operation names match.
 

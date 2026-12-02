@@ -14,7 +14,9 @@ import stat
 from rsicomposer.snapshot.codec import decode
 
 from . import aime, aime_synthesis
+from .aime_wide_loop import is_rule_lab
 from .campaign import campaign_config
+from .controller import NAME as METHOD_NAME
 from .engine import digest
 
 
@@ -73,12 +75,14 @@ def _source_report(result, lab, seed_id):
         method = method['config']['method']
     config = method['config']
     policy, labs = config['controller'], config['labs']
-    _require(method['method'] == 'meta_rsi' and set(labs) == {'math', 'reflect'}
-             and not policy.get('trial') and policy.get('round_offset', 0) == 0,
-             'unexpected source method or non-main controller')
+    _require(method['method'] == METHOD_NAME and set(labs) == {'math', 'reflect'}
+             and isinstance(policy.get('trial_lab'), dict) and not policy.get('trial')
+             and policy.get('round_offset', 0) == 0,
+             'expected a main rule-driven MetaRSI source campaign')
     for configured, names in ((labs['math'], ('train', 'search', 'validation')),
                               (policy['trial_lab'], ('train', 'meta_search', 'meta_validation'))):
-        _require(configured['split_roles'] == dict(zip(('train', 'search', 'validation'), names, strict=True))
+        _require(is_rule_lab(configured)
+                 and configured['split_roles'] == dict(zip(('train', 'search', 'validation'), names, strict=True))
                  and 'initial_snapshot' not in configured and 'model_stage' not in configured
                  and 'model_stage' not in configured['wide_loop']
                  and configured['engine'] == 'transformers' and configured['aime']['data_policy'] == 'affine'

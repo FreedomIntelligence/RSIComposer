@@ -9,7 +9,7 @@ from pathlib import Path
 import re
 from urllib.request import urlopen
 
-from rsicomposer.runtime.storage.files import atomic_write
+from rsicomposer.api import atomic_write
 
 
 CONFIGS = Path(__file__).resolve().parent / 'configs'
@@ -98,11 +98,18 @@ def prepare(destination, source_dir=None):
         if sha256(data).hexdigest() != entry['sha256']:
             raise ValueError(f'{target.name} differs from the frozen benchmark')
         atomic_write(target, data)
-    for name, data in (('benchmarks.json', bundle), ('manifest.json', manifest)):
+    dev_sources = [{**entry, 'benchmark': f'aime{year}', 'verifier': splits['dev']['verifier']}
+                   for year, entry in files.items()]
+    pooled = {'schema_version': 1, 'splits': {'dev': dev_sources}}
+    pooled_bytes = (json.dumps(pooled, indent=2) + '\n').encode('utf-8')
+    for name, data in (('benchmarks.json', bundle), ('manifest.json', manifest),
+                       ('manifest-dev-2024-2025.json', pooled_bytes)):
         path = destination / name
         if not path.is_file() or path.read_bytes() != data:
             atomic_write(path, data)
-    print(f'AIME ready in {destination}: 30 development items (2024) and 30 sealed items (2025).')
+    print(f'AIME ready in {destination} with 30 questions per year. '
+          'Use manifest-dev-2024-2025.json for all 60 development questions, '
+          'or manifest.json for 2024 development and 2025 sealed evaluation.')
 
 
 if __name__ == '__main__':

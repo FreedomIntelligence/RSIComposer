@@ -1,19 +1,99 @@
 # DRSI on AIME
 
-The `drsi` method measures a fixed actor and instruction. Its Controller submits one development evaluation over all 30 AIME 2024 questions, reads that receipt and finishes. The Host then evaluates the same solver on all 30 sealed AIME 2025 questions. MathLab scores the integer in the final `\boxed{...}` in the range 0–999. Each problem gets one attempt at temperature 0 with at most 32,768 output tokens.
+The `drsi` method has two modes. The static baseline measures a fixed solver instruction once. Prompt search starts with the same instruction and can revise both the solver prompt and the rule used to propose its successor. Both modes use all 30 AIME 2024 questions for development. On normal completion the Host measures the selected instruction on all 30 sealed AIME 2025 questions. MathLab scores the integer in the final `\boxed{...}` in the range 0–999. Each problem gets one attempt at temperature 0. The fixed and prompt-search presets allow up to 32,768 generated tokens per answer on both splits.
 
-## Run from the checkout root
+## Prepare the AIME data
 
 ```sh
 export PYTHONPATH="$PWD/src"
 python3.12 -m rsicomposer.algorithms.drsi.prepare_aime
 mkdir -p runs
-python3.12 -m rsicomposer run \
-  --config src/rsicomposer/algorithms/drsi/configs/aime.toml \
-  --data-dir "$(mktemp -d runs/drsi-aime.XXXXXX)" --no-monitor
 ```
 
-The AIME preset uses the built-in `mock` actor. Its two receipts have `simulated = true`. For model accuracy, copy the preset, set `backends.solver` to your Chat Completions service (`kind = "chat_completions"`, `endpoint`, `json_mode = false`), and set `roles.actor.model_id` and `revision` to the served model. Run with the copied config. The run directory contains `result.json`, with development accuracy under `controller_report.development` and the sealed aggregate in the `host_finish` event.
+## Fixed AIME baseline with a served actor
+
+The fixed baseline uses `Qwen/Qwen3.5-9B` on `http://127.0.0.1:8000/v1`. The Controller evaluates the 30 development questions, then the Host evaluates the 30 sealed questions. Each request allows up to 32,768 generated tokens. [Fixed-model preset](configs/aime_chat.toml)
+
+Set `MODEL_DIR` to the local copy of snapshot `c202236235762e1c871ad0ccb60c8ee5ba337b9a` and start vLLM on an available GPU. The 40,960-token context leaves 8,192 tokens for the input and chat template alongside the full answer budget. [Qwen3.5-9B snapshot](https://huggingface.co/Qwen/Qwen3.5-9B/tree/c202236235762e1c871ad0ccb60c8ee5ba337b9a)
+
+```sh
+vllm serve "${MODEL_DIR:?set MODEL_DIR to the local model snapshot}" \
+  --served-model-name Qwen/Qwen3.5-9B --host 127.0.0.1 --port 8000 \
+  --language-model-only --dtype bfloat16 --max-model-len 40960 \
+  --max-num-seqs 1 --max-num-batched-tokens 4096 --gpu-memory-utilization 0.30 \
+  --default-chat-template-kwargs '{"enable_thinking":false}'
+```
+
+In another shell at the checkout root, launch the fixed evaluation on the prepared data.
+
+```sh
+export PYTHONPATH="$PWD/src"
+RUN_DIR=$(mktemp -d runs/drsi-static-qwen35-9b-32768.XXXXXX)
+python3.12 -m rsicomposer run --config src/rsicomposer/algorithms/drsi/configs/aime_chat.toml \
+  --data-dir "$RUN_DIR" --durable --no-monitor
+```
+
+For an offline wiring check, use the mock preset. Its receipts have `simulated = true`. [Smoke-test preset](configs/aime.toml)
+
+| Component | Implementation used in a fixed run |
+| --- | --- |
+| Controller policy | The built-in single-loop scheduler issues one `math.evaluate` call. The DRSI adapter supplies the fixed instruction, checks the dev receipt and reports its score. |
+| Controller Harness and memory | The stock `ResearchControllerHarness` prepares each decision window. Its `DecisionMemory` persists decisions and observed operation receipts in `decision_memory.json`. |
+| Domain agent and evaluation | `MathLab` runs its `InstructionRuntime` with the configured actor, applies the competition-integer verifier, and stores sample traces. The DRSI Lab supplies the split roles and sealed evaluation request. |
+| Host and evidence | The host accounts model calls, enforces split access, and stores shared experience in `experience.sqlite3`. The `--durable` CLI option checkpoints the run for `rsicomposer resume --data-dir "$RUN_DIR" --no-monitor`. |
+
+In `result.json`, `controller_report.development` contains the development accuracy, sample count, simulation flag and call ID. The receipt in the `host_finish` event contains the sealed aggregate, execution metrics and simulation flag. The saved run configuration identifies the actor, scoring inputs and generation limit.
+
+## Prompt search
+
+For development on both years, run the AIME preparation step and use the [AIME 2024 and 2025 development preset](configs/aime_2024_2025_dev.toml). Each instruction is scored on all 60 questions. The Controller selects by total correct out of 60, and the Lab receipt also gives the two yearly scores out of 30.
+
+For 20 consecutive rounds on all 60 development problems, use the [fixed-rule preset](configs/aime_2024_2025_fixed20.toml) or the [open-rule preset](configs/aime_2024_2025_open20.toml). Each round starts with the selected solver and rewrite rule from the preceding round. Both presets use the same Host budget.
+
+For the first closed loop, use the one-round preset. The seed rule proposes two solver instructions from the measured development score. Each distinct candidate is evaluated on the same 30 AIME 2024 questions. A candidate must beat the incumbent to replace it. The Host evaluates the selected solver on AIME 2025. [One-round solver-prompt preset](configs/aime_prompt_only.toml)
+
+Set `framework.method.config.controller.mode = "prompt_search"`. The Controller samples two solver instructions per round from the `decision_maker` model. Both solver-prompt and rule proposals use temperature 0.7. Both start from the same incumbent and see the same history of development measurements. Normally both proposals use the current rewrite rule. In an unlocked round the Controller also asks for a revised rule and uses it for the second proposal. A solver replaces the incumbent on a strict development gain. A new rule is adopted only if its offspring strictly beats both the round's starting solver and the offspring from the current rule. This tests the next proposal from a rule over a one-round horizon. The search reuses a completed evaluation when it encounters the same instruction again.
+
+| `unlock` | When the Controller tries a new rule |
+| --- | --- |
+| `adaptive` | After `patience` consecutive rounds without a strict solver gain (default 1) |
+| `fixed` | The initial rule proposes both solvers throughout the run |
+| `always` | Every round |
+| `scheduled` | From `unlock_round` onward, counting from 1 (default 2) |
+
+The actor and proposer share the same Qwen3.5-9B service and checkpoint. Each request can generate up to 32,768 tokens. Run from the checkout root after preparing the data. [AIME search preset](configs/aime_search.toml)
+
+```sh
+PYTHONPATH=src python3.12 -m rsicomposer run \
+  --config src/rsicomposer/algorithms/drsi/configs/aime_search.toml \
+  --data-dir "$(mktemp -d runs/drsi-search.XXXXXX)" --durable --no-monitor
+```
+
+With three rounds the AIME preset allows up to 249 model calls including the final 30 sealed answers. Duplicate proposals can reduce actual cost. To compare unlock policies, use the same models, data, starting prompts, number of rounds and Host budget, and record actual call counts. The Controller report records development measurements, the selected solver, its rewrite rule and the round decisions. The Lab binds the final instruction to a complete development receipt. The sealed score is in the separate Host finish event. A durable run can continue with `rsicomposer resume --data-dir <its-run-directory> --no-monitor`.
+
+## Use the prompt search on another task
+
+The proposer receives `task_description`, the current instruction, the rewrite rule, the Lab's primary metric name and direction, and the development history. Each history entry contains an instruction, its measured score, sample count and simulation flag. Give the actor's job and output contract in `task_description` and its starting prompt in `initial_instruction`. Set both in the experiment config. The Controller uses the metric declared by the mounted Lab when choosing a winner. A tie keeps the incumbent.
+
+The bundled `drsi` method mounts the AIME math Lab. For a different task, pair the registered `drsi_prompt_search` Controller with a compatible Lab. For example, a plugin providing a support-ticket routing Lab could use these sections in its run config.
+
+```toml
+[framework.controller]
+name = "drsi_prompt_search"
+
+[framework.controller.config]
+mode = "prompt_search"
+lab = "tickets"
+task_description = "Route each support ticket to a team. Return one of the team labels supplied with the ticket."
+initial_instruction = "Choose the team responsible for the ticket and return its label."
+rounds = 1
+unlock = "fixed"
+
+[framework.labs.tickets]
+name = "ticket_routing"  # Name registered by the task's plugin.
+```
+
+The Lab declares its primary metric (for example, routing cost with direction `minimize`) and exposes two operations. `evaluate(split="dev", instruction=...)` scores the full development set and returns `split`, `scored`, `count`, `quality_metrics` and its own `evaluation_call_id`. `select(evaluation_call_id=...)` confirms the chosen evaluation by that ID. The Lab owns any sealed evaluation and binds it to the selected instruction. See [component pairing](../../../../docs/compose.md#pair-a-registered-controller-with-a-lab).
 
 ## Data
 

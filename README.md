@@ -22,7 +22,7 @@ A **Controller** decides what to try and what to adopt. Its Policy makes decisio
 
 ## News
 
-- **[2026-11]** RSIComposer is open-sourced, with 16 built-in method registrations and support for durable runs.
+- **[2026-11]** RSIComposer is open-sourced, with 18 built-in methods and support for durable runs.
 
 ## Highlights
 
@@ -101,9 +101,12 @@ These are integration checks. Full benchmark runs with models and RSI methods ar
 | Harness search | [RRSI](https://arxiv.org/abs/2609.24972) · Meta-Agent · [Coding Meta-Agent](src/rsicomposer/algorithms/coding_meta_agent/README.md) | A model proposes harness changes | An agent solves tasks with the candidate harness | Agent harness |
 | Reflection | [Reflexion](https://arxiv.org/abs/2303.11366) | Decides when to retry | The same agent writes code, runs tests and reflects on failures | Its own reflections (unified) |
 | Research agents | [AIDE](https://github.com/WecoAI/aideml) · [FT-Agent](https://github.com/microsoft/RD-Agent) | The upstream agent drafts, debugs and selects solutions | Candidate programs and fine-tuning jobs run | Solutions and fine-tuned models |
-| Self-reflection | [Self-Reflection Lab](src/rsicomposer/labs/self_reflection/lab.py) (a Lab, paired with a Controller) | The current Controller | Candidate Controllers run in nested experiments | The Controller itself |
+| Operator scheduling | [MetaRSI](src/rsicomposer/algorithms/meta_rsi/README.md) | Rules or a model schedule operator trials | Evaluates changes to the domain agent and tests candidate Controllers in nested runs | Data, harness, model weights and Controller |
+| Progressive prompt search | [DRSI](src/rsicomposer/algorithms/drsi/README.md) | Proposes solver prompts and can test a change to its own proposal rule | Scores candidates on AIME 2024 and the selected solver on sealed AIME 2025 | Solver prompt and proposal rule |
 
-Run `rsicomposer catalog` to list the registered methods. [Components](docs/components.md#methods) lists each method's presets, hardware, and dependencies. Guides exist for ReST^EM, GEPA, and Coding Meta-Agent; the other methods have presets but no guide yet. A preset is a starting point, not a verified reproduction of the paper.
+The [Self-Reflection Lab](src/rsicomposer/labs/self_reflection/lab.py) can be paired with a Controller to evaluate candidate Controllers in nested experiments.
+
+Run `rsicomposer catalog` to list the registered methods. [Components](docs/components.md#methods) lists each method's presets, hardware, dependencies, and available guides. A preset is a starting point, not a verified reproduction of the paper.
 
 ## Contributing
 
