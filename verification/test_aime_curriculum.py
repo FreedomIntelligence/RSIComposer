@@ -20,7 +20,7 @@ def plan(row_lanes, **overrides):
 
 
 class CurriculumTests(unittest.TestCase):
-    def test_wide_order_covers_every_row_once_including_the_exact_tail(self):
+    def test_order_covers_every_row_once_including_the_exact_tail(self):
         lanes = (curriculum.FRONTIER, curriculum.RECOVERED, curriculum.ALREADY_HELD, curriculum.REPLAY)
         for count in (0, 1, 15, 16, 17, 228, 256, 288):
             with self.subTest(count=count):

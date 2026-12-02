@@ -87,7 +87,6 @@ _EXPORTS = {
     'MemoryAssembly': ('rsicomposer.research', 'MemoryAssembly'),
     'ModuleAssembly': ('rsicomposer.assembly', 'ModuleAssembly'),
     'ControllerPort': ('rsicomposer.assembly', 'ControllerPort'),
-    'RSIMethod': ('rsicomposer.methods', 'RSIMethod'),
     'Registry': ('rsicomposer.registry', 'Registry'),
     'ResearchAssembly': ('rsicomposer.research', 'ResearchAssembly'),
     'build_default_decision': ('rsicomposer.assembly', 'build_default_decision'),
@@ -385,7 +384,6 @@ if _TYPE_CHECKING:
     from rsicomposer.methods import (
         ControllerDefinition as ControllerDefinition,
         MethodDefinition as MethodDefinition,
-        RSIMethod as RSIMethod,
     )
     from rsicomposer.method_state import StatefulLab as StatefulLab, StatefulPolicy as StatefulPolicy
     from rsicomposer.registry import Registry as Registry

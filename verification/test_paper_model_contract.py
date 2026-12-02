@@ -27,7 +27,7 @@ ROWS = [{'prompt': 'question', 'completion': 'answer'}, {'prompt': 'question two
 
 
 def recipe(proposal, options=OPTIONS, rows=ROWS):
-    plan = paper_model_plan(proposal, options, 'compact', len(rows), wide=options.get('training_world_size') == 4)
+    plan = paper_model_plan(proposal, options, 'compact', len(rows))
     return {'round': 2, 'options': options, 'steps': plan['steps'], 'fit_overrides': plan['worker'],
             'operator_proposal_sha256': digest(plan['proposal']), 'training_rows_sha256': digest(rows),
             'paper_model_plan': plan}
@@ -35,7 +35,7 @@ def recipe(proposal, options=OPTIONS, rows=ROWS):
 
 class PaperModelContractTests(unittest.TestCase):
     def test_only_paper_offers_enumerated_dimensions_and_protected_fields_fail(self):
-        space = paper_model_space(OPTIONS, 'compact', 2, wide=False)
+        space = paper_model_space(OPTIONS, 'compact', 2)
         request = json.loads(paper_model_messages('compact', {}, space)[1]['content'])
         self.assertEqual(request['recipe_choices'], space)
         [clean] = parse_portfolio('model', json.dumps(PATCH), model_choices=space)
@@ -52,7 +52,7 @@ class PaperModelContractTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             parse_proposal('model', json.dumps(PATCH))  # Non-paper public contract remains LR only.
 
-    def test_caps_apply_to_training_only_and_wide_keeps_one_pass_batch_16(self):
+    def test_caps_apply_to_training_only_and_moe_value_output_targets(self):
         original = deepcopy(OPTIONS)
         plan = recipe(PATCH)
         self.assertEqual(plan['fit_overrides'], {'adapter_rank': 4, 'adapter_alpha': 8, 'attention_targets': 'value_output',
@@ -63,7 +63,7 @@ class PaperModelContractTests(unittest.TestCase):
         huge = {**OPTIONS, 'steps': 10000, 'gradient_accumulation_steps': 2}
         for cap, maximum in [('one_pass', 2), ('two_passes', 4)]:
             self.assertEqual(paper_model_plan({'learning_rate_scale': 'base', 'exposure_cap': cap},
-                huge, 'detailed', 5, wide=False)['steps'], maximum)  # ceil(5 / (2*2)) updates per epoch.
+                huge, 'detailed', 5)['steps'], maximum)  # ceil(5 / (2*2)) updates per epoch.
         tokenizer = lambda value, **kwargs: {'input_ids': [1] * len(value)}
         tokenizer.eos_token_id = 2
         train = LoRAEngine({**OPTIONS, **plan['fit_overrides']})
@@ -72,18 +72,14 @@ class PaperModelContractTests(unittest.TestCase):
             train._encode_training_row(tokenizer, long)
         self.assertEqual(len(LoRAEngine(OPTIONS)._encode_training_row(tokenizer, long)[0]), 17)
         self.assertEqual(OPTIONS, original)
-        wide = {**OPTIONS, 'model_kind': 'qwen3_5_moe', 'training_world_size': 4, 'training_global_batch_size': 16,
-                'train_batch_size': 1, 'training_allow_uneven_tail': True}
-        wp = paper_model_plan({'learning_rate_scale': 'base', 'attention_targets': 'value_output'}, wide, 'detailed', 19, wide=True)
-        self.assertEqual(wp['steps'], 2)
-        self.assertEqual(wp['proposal']['exposure_cap'], 'one_pass')
-        targets = adapter_options({**wide, **wp['worker']})['target_modules']
+        moe = {**OPTIONS, 'model_kind': 'qwen3_5_moe'}
+        plan = paper_model_plan({'learning_rate_scale': 'base', 'attention_targets': 'value_output'}, moe, 'detailed', 19)
+        targets = adapter_options({**moe, **plan['worker']})['target_modules']
         self.assertRegex('model.language_model.layers.9.linear_attn.out_proj', re.compile(targets))
         self.assertNotRegex('model.language_model.layers.9.self_attn.q_proj', re.compile(targets))
         self.assertNotRegex('model.visual.layers.9.self_attn.v_proj', re.compile(targets))
-        for change in ({'batch_cap': 'one'}, {'training_cap': 'one_step'}, {'exposure_cap': 'host'}):
-            with self.subTest(change=change), self.assertRaises(ValueError):
-                paper_model_plan({'learning_rate_scale': 'base', **change}, wide, 'compact', 19, wide=True)
+        with self.assertRaises(ValueError):
+            paper_model_plan({'learning_rate_scale': 'base', 'exposure_cap': 'host'}, moe, 'compact', 19)
 
     def test_materialized_fit_cache_binds_rows_caps_and_saved_peft(self):
         with TemporaryDirectory() as tmp:

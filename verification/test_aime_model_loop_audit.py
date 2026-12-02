@@ -2,14 +2,20 @@
 from dataclasses import asdict
 import json
 from pathlib import Path
+import sqlite3
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
 from rsicomposer.api import Application, Registry
 from rsicomposer.algorithms.meta_rsi.aime_domain_policy import materialize_task
-from rsicomposer.algorithms.meta_rsi.aime_model_loop_audit import _regrade_synthetic, report, report_progress
+from rsicomposer.algorithms.meta_rsi.aime_model_loop_audit import (
+    _regrade_synthetic, host_adoptions, host_releases, report, report_progress,
+)
 from rsicomposer.algorithms.meta_rsi.engine import FixtureEngine, digest
+from rsicomposer.algorithms.meta_rsi.lab import PROFILE
+from rsicomposer.loops.contracts.lifecycle import ExecutionStatus
+from rsicomposer.snapshot.codec import encode
 
 from test_meta_rsi_aime_domain_policy import SPEC
 from test_meta_rsi_model_loop import (
@@ -44,7 +50,7 @@ class ModelLoopAuditTests(unittest.TestCase):
         live = report_progress(root, launch)
         self.assertTrue(terminal['run_complete'])
         self.assertTrue(terminal['simulated'])
-        self.assertIsNone(terminal['provenance']['prior_256'])
+        self.assertEqual(set(terminal['provenance']), {'config_sha256', 'method', 'seed'})
         self.assertEqual(len(terminal['strategy']['host_activated_versions']), 1)
         self.assertFalse(terminal['strategy']['matched_performance_trial'])
         data, model = terminal['attempts']
@@ -58,10 +64,7 @@ class ModelLoopAuditTests(unittest.TestCase):
             self.assertNotIn(step['purpose'], document)
 
         lab = root / 'meta-rsi'
-        for prefix in ('fresh-', 'refresh-'):
-            proof = lab / f"{prefix}{data['candidate_id']}.json"
-            if proof.exists():
-                proof.write_text('{}')
+        (lab / f"refresh-{data['candidate_id']}.json").write_text('{}')
         with self.assertRaisesRegex(ValueError, 'owned refresh proof'):
             report(root, launch)
 
@@ -86,6 +89,54 @@ class ModelLoopAuditTests(unittest.TestCase):
         bad = '\\boxed{000}'
         with self.assertRaisesRegex(ValueError, 'failed independent admission regrading'):
             _regrade_synthetic(root, candidate, *inputs(bad))
+
+    def test_host_adoption_requires_matching_persisted_activation(self):
+        with TemporaryDirectory() as directory:
+            source = Path(directory) / 'experience.sqlite3'
+            with sqlite3.connect(source) as db:
+                db.execute('CREATE TABLE experience(seq INT, kind TEXT, payload TEXT)')
+                event = {'details': {'event': {'kind': 'controller_adopted', 'output':
+                         {'adoption_id': 'adoption-1', 'controller_version': 'controller-1'}}}}
+                db.execute('INSERT INTO experience VALUES (?, ?, ?)', (1, 'controller_event', json.dumps(event)))
+            kept = {'decision': 'kept', 'target': 'schedule'}
+            adopted = {'decision': 'adopted', 'version_id': 'controller-1'}
+            controller = {'meta': [kept, adopted], 'active_version': 'controller-1'}
+            self.assertEqual(host_adoptions(directory, controller),
+                             [{'adoption_id': 'adoption-1', 'version_id': 'controller-1'}])
+            with self.assertRaisesRegex(ValueError, 'actual Host activations'):
+                host_adoptions(directory, {**controller, 'meta': [kept]})
+            with self.assertRaisesRegex(ValueError, 'actual Host activations'):
+                host_adoptions(directory, {**controller, 'active_version': 'other'})
+
+    def test_host_release_requires_journal_match_and_never_allows_sealed_evaluation(self):
+        with TemporaryDirectory() as directory:
+            run = Path(directory)
+            source = run / 'experience.sqlite3'
+            lab = run / 'meta-rsi'
+            lab.mkdir()
+            candidate = 'metarsi-' + 'a' * 64
+            selection = dict(candidate_id=candidate, simulated=False)
+            (lab / f'selection-{candidate}.json').write_text(json.dumps(selection))
+            with sqlite3.connect(source) as db:
+                db.execute('CREATE TABLE experience(seq INT, kind TEXT, payload TEXT)')
+                request = {'name': 'math.select', 'arguments': {'candidate': candidate}, 'call_id': 'select-1'}
+                output = {'data': {'protocol': PROFILE, **selection}, 'call_id': 'select-1',
+                          'simulated': False, 'status': ExecutionStatus.COMPLETED}
+                event = {'request': request, 'output': output, 'status': 'completed',
+                         'identity': {'issuing_controller_version': 'real-1'}}
+                payload = {'details': {'operation': request['name'], 'event': encode(event)}}
+                db.execute('INSERT INTO experience VALUES (?, ?, ?)', (1, 'runtime_feedback', json.dumps(payload)))
+            controller = {'terms': [{'released_id': candidate}]}
+            self.assertEqual(host_releases(run, controller),
+                             [{'candidate_id': candidate, 'controller_version': 'real-1'}])
+            with self.assertRaisesRegex(ValueError, 'different from durable'):
+                host_releases(run, {'terms': []})
+            with sqlite3.connect(source) as db:
+                event['request'] = {'name': 'math.evaluate', 'arguments': {'split': 'test'}}
+                payload = {'details': {'operation': 'math.evaluate', 'event': encode(event)}}
+                db.execute('INSERT INTO experience VALUES (?, ?, ?)', (2, 'runtime_feedback', json.dumps(payload)))
+            with self.assertRaisesRegex(ValueError, 'non-development'):
+                host_releases(run, controller)
 
     def test_sealed_mapping_is_rejected_before_workspace_artifacts_are_opened(self):
         parent = Path(self.enterContext(TemporaryDirectory()))

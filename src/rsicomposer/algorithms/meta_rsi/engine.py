@@ -1,8 +1,4 @@
 """A CPU arithmetic fixture and a hosted Transformers LoRA backend for MetaRSI."""
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextvars import copy_context
-from copy import copy
-from dataclasses import dataclass
 from hashlib import sha256
 import json
 import math
@@ -12,7 +8,7 @@ import re
 from shutil import copyfile
 from tempfile import TemporaryDirectory
 
-from rsicomposer.api import HostedLoRAEngine, execution_capabilities, file_hash, json_bytes
+from rsicomposer.api import HostedLoRAEngine, file_hash, json_bytes
 from rsicomposer.runtime.storage.files import atomic_write, sync_directory, sync_tree
 
 
@@ -79,126 +75,28 @@ class FixtureEngine:
         return {'steps': 0, 'samples': len(rows)}
 
 
-_WIDE_ROLLOUT_ROLES = tuple(f'rollout_{index}' for index in range(4))
-
-
-@dataclass(frozen=True)
-class _RolloutLane:
-    """Route an unmodified hosted worker's rollout request to a declared component lane."""
-    component: object
-    role: str
-
-    @property
-    def owner(self):
-        return self.component.owner
-
-    def acquire(self, role):
-        if role != 'rollout':
-            raise ValueError('MetaRSI rollout lanes cannot acquire training resources')
-        return self.component.acquire(self.role)
-
-
-def _validate_rollout_placement(resources):
-    config = resources.owner.config
-    if config.get('executor', 'local') != 'local':
-        raise ValueError('MetaRSI rollout_shards=4 requires the local Host executor')
-    placement, pools = config.get('placement', {}), config.get('pools', {})
-    devices = set()
-    for lane in _WIDE_ROLLOUT_ROLES:
-        role = f'{resources.name}.{lane}'
-        entry = placement.get(role, {})
-        pool = pools.get(entry.get('pool'), {})
-        inventory = pool.get('gpus', list(range(pool.get('gpus_per_node', 0))))
-        if entry.get('gpus', 1) != 1 or len(inventory) != 1 or inventory[0] in devices:
-            raise ValueError(f'MetaRSI role {role} requires explicit placement in a distinct singleton GPU pool')
-        devices.add(inventory[0])
-
-
 class TransformersEngine:
-    """Use hosted LoRA workers, optionally sharding each generation batch across four lanes."""
+    """Use Host-supervised LoRA workers for rollout, policy decoding and fresh fits."""
     name = 'transformers-lora-v1'
     simulated = False
 
     def __init__(self, context, base, options):
         self.base = Path(base).resolve(strict=True)
-        config = dict(options or {})
-        shards = config.pop('rollout_shards', 1)
-        if type(shards) is not int or shards not in (1, 4) or (shards == 4 and config.get('device') != 'cuda'):
-            raise ValueError('MetaRSI rollout_shards must be 1 or be 4 on CUDA')
-        self.backend = HostedLoRAEngine(config)
-        self._rollouts = ()
-        if shards == 1:
-            self.backend.bind_execution(context)
-            return
-
-        resources, self.backend.executor = execution_capabilities(context)
-        self.backend.resources = resources
-        _validate_rollout_placement(resources)
-        self._rollouts = tuple(self._rollout_backend(resources, role, index)
-                               for index, role in enumerate(_WIDE_ROLLOUT_ROLES))
-        # The normal LabGroup registers the Lab's resource_roles hook. Standalone
-        # users of this engine have no such hook and own these same declarations here.
-        from rsicomposer.component_context import LabContext
-        if not isinstance(context, LabContext):
-            resources.declare(self.resource_roles())
-
-    def _rollout_backend(self, resources, role, index):
-        backend = copy(self.backend)
-        backend.resources = _RolloutLane(resources, role)
-        # Avoid resetting each worker to the identical sampling stream. Lane zero
-        # preserves the serial seed, including on a single-prompt generation.
-        if index:
-            seed = int(digest([backend.config.get('seed', 73), role])[:15], 16)
-            backend.config = dict(backend.config, seed=seed)
-        return backend
+        self.backend = HostedLoRAEngine(dict(options or {}))
+        self.backend.bind_execution(context)
 
     def resource_roles(self):
-        roles = self.backend.resource_roles()
-        if self._rollouts:
-            rollout = roles.pop('rollout')
-            roles.update(dict.fromkeys(_WIDE_ROLLOUT_ROLES, rollout))
-        return roles
+        return self.backend.resource_roles()
 
     def generate(self, prompts, count, *, model, harness, round_number, sample, temperature):
         rows = [{'prompt': row['prompt']} for row in prompts]
-
-        def generate(backend, batch):
-            return backend.generate(self.base, batch, count, round_number, sample,
-                                    adapter=model['checkpoint'], temperature=temperature)
-
-        if not self._rollouts:
-            return generate(self.backend, rows)
-        if not rows:
-            return []
-        width, remainder = divmod(len(rows), len(self._rollouts))
-        results = [None] * len(rows)
-        with ThreadPoolExecutor(max_workers=min(len(rows), len(self._rollouts)), thread_name_prefix='meta-rsi-rollout') as pool:
-            pending, start = {}, 0
-            for index, backend in enumerate(self._rollouts):
-                stop = start + width + (index < remainder)
-                if start == stop:
-                    break
-                # Preserve the host observation/accounting scope in each worker thread.
-                pending[pool.submit(copy_context().run, generate, backend, rows[start:stop])] = (start, stop)
-                start = stop
-            for future in as_completed(pending):
-                start, stop = pending[future]
-                try:
-                    batch = future.result()
-                    if (not isinstance(batch, list) or len(batch) != stop - start
-                            or any(not isinstance(group, list) or len(group) != count for group in batch)):
-                        raise RuntimeError('MetaRSI rollout worker returned an incomplete generation shard')
-                except Exception as exc:
-                    exc.add_note(f'While generating MetaRSI rollout positions [{start}, {stop})')
-                    raise
-                results[start:stop] = batch
-        return results
+        return self.backend.generate(self.base, rows, count, round_number, sample,
+                                     adapter=model['checkpoint'], temperature=temperature)
 
     def generate_policy(self, messages, *, checkpoint, round_number):
         # Same pinned target and adapter, with a grammar-friendly decode distinct from blind reasoning.
-        lane = self._rollouts[0] if self._rollouts else self.backend
-        worker = HostedLoRAEngine(dict(lane.config, enable_thinking=False, max_new_tokens=768))
-        worker.resources, worker.executor = lane.resources, lane.executor
+        worker = HostedLoRAEngine(dict(self.backend.config, enable_thinking=False, max_new_tokens=768))
+        worker.resources, worker.executor = self.backend.resources, self.backend.executor
         return worker.generate(self.base, [{'prompt': messages}], 1, round_number, False,
                                adapter=checkpoint, temperature=0.)
 
@@ -239,8 +137,7 @@ def _check_paper_fit(recipe, count, simulated):
     if type(plan) is not dict or not {'profile', 'proposal'} <= plan.keys():
         raise ValueError('Malformed paper Model fit plan')
     options = recipe['options']
-    compiled = paper_model_plan(plan['proposal'], options, plan['profile'], count,
-                                wide=options.get('training_world_size', 1) == 4)
+    compiled = paper_model_plan(plan['proposal'], options, plan['profile'], count)
     valid_override = ('fit_overrides' not in recipe if simulated else
                       digest(recipe.get('fit_overrides')) == digest(compiled['worker']))
     if (digest(plan) != digest(compiled) or recipe.get('operator_proposal_sha256') != digest(compiled['proposal'])
@@ -341,8 +238,7 @@ def fit_checkpoint(root, engine, recipe, rows):
             stage = Path(temporary) / 'checkpoint'
             stage.mkdir()
             overrides = {'overrides': recipe['fit_overrides']} if 'fit_overrides' in recipe else {}
-            metrics = engine.fit(rows, output=stage, round_number=recipe.get('worker_round', recipe['round']),
-                                 steps=recipe['steps'], **overrides)
+            metrics = engine.fit(rows, output=stage, round_number=recipe['round'], steps=recipe['steps'], **overrides)
             payload = {'recipe': recipe, 'simulated': engine.simulated, 'training_performed': not engine.simulated,
                         **metrics, 'adapter_files': _checkpoint_files(stage, engine.simulated)}
             if 'paper_model_plan' in recipe and not engine.simulated:

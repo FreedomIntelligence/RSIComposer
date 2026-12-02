@@ -166,23 +166,6 @@ class HostedDispatchTests(unittest.TestCase):
         self.assertEqual(cpu.generate('base', [], 1, 0, False),
                          {'module': 'rsicomposer.backends.training.lora.hosted', 'mode': 'generate'})
 
-    def test_ddp_uses_one_four_device_lease_and_keeps_generation_single_device(self):
-        config = {'device': 'cuda', 'rollout_backend': 'vllm_graph', 'training_world_size': 4,
-                  'training_global_batch_size': 16}
-        engine = self.engine(config, (0, 1, 2, 3))
-        self.assertEqual(engine.resource_roles()['trainer'].gpus, 4)
-        self.assertEqual(engine.resource_roles()['rollout'].gpus, 1)
-        result = engine.train('base', [{}], 'out', 0, steps=15)
-        command = engine.executor.run.call_args.args[0].command
-        self.assertEqual(result['module'], 'torch.distributed.run')
-        self.assertIn('--nproc-per-node=4', command)
-        self.assertEqual(command[-2], 'rsicomposer.backends.training.lora.wide_ddp')
-        engine.resources.acquire.assert_called_once_with('trainer')
-        short = self.engine(config, (1, 2, 3))
-        with self.assertRaisesRegex(ValueError, 'exactly four GPU'):
-            short.train('base', [], 'out', 0)
-        short.executor.run.assert_not_called()
-
     def test_graph_rejects_non_single_or_non_local_lease(self):
         for devices in ((), (1, 2)):
             engine = self.engine({'rollout_backend': 'vllm_graph'}, devices)

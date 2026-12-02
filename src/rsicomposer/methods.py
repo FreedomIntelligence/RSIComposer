@@ -24,21 +24,6 @@ class MethodFactory(Protocol):
     def __call__(self, config: dict) -> 'ModuleAssembly': ...
 
 
-class RSIMethod(Protocol):
-    """Method-level assembly contract.
-
-    A method binds its controller and Lab together and may inject harness,
-    memory, lab, verifier and backend components through the returned
-    ModuleAssembly. The host does not prescribe how those components are
-    implemented; individual component registries remain lower-level extension
-    points for reusable pieces.
-    """
-    name: str
-    version: str
-
-    def build(self, config: dict) -> 'ModuleAssembly': ...
-
-
 def validate_method_ports(decision, lab):
     """Check public assembly windows without prescribing internal phases/state."""
     windows = [
@@ -157,7 +142,7 @@ class MethodDefinition:
         registry.lab(name) keeps its registered name, factory, version and validator.
         Method config contains optional Controller options and Lab options keyed by alias.
         Resources are only constructed at application launch. For custom
-        assembly or component resolution use from_method() or a plain factory.
+        assembly or component resolution use a plain factory.
         """
         if not isinstance(labs, Mapping) or not labs:
             raise ValueError('A method requires at least one named Lab factory')
@@ -209,13 +194,6 @@ class MethodDefinition:
             return _build_policy_assembly(controller, deepcopy(options), selected, validate_controller)
 
         return cls(build, version, observation_probes=observation_probes)
-
-    @classmethod
-    def from_method(cls, method: RSIMethod, *, validate_config=None, observation_probes=()):
-        """Create a catalog definition from a method-level assembly object."""
-        if not callable(getattr(method, 'build', None)):
-            raise TypeError('RSIMethod must provide build(config)')
-        return cls(method.build, method.version, validate_config=validate_config, observation_probes=observation_probes)
 
     def __post_init__(self):
         from rsicomposer.runtime.observation.facts import ObservationProbe

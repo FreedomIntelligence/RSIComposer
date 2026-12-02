@@ -9,15 +9,14 @@ import re
 import sqlite3
 
 from rsicomposer.runtime.state.recovery import DurableRecovery
+from rsicomposer.snapshot.codec import decode
 
 from . import aime
 from .aime_domain_policy import AUTHORED, materialize_authored, recover_task
 from .aime_results import optimizer_evidence
-from .aime_wide_loop import load_bootstrap
-from .aime_wide_loop_audit import _check_launch_method, _read_candidate, _training_summary, host_adoptions, host_releases
 from .controller import NAME as METHOD_NAME
 from .engine import digest, read_checkpoint
-from .lab import MetaRSILab, validate_config as validate_lab_config
+from .lab import PROFILE, MetaRSILab, validate_config as validate_lab_config
 from .model_policy import OPERATORS, PROFILES
 
 
@@ -31,6 +30,81 @@ _OPERATIONS = ('math.seed', 'math.evaluate', 'math.diagnose', 'math.propose', 'm
 _POLICY_FIELDS = ('order', 'diagnostics', 'evidence', 'operator_budget', 'prefer_axis', 'stop', 'routing',
                   'transition_guidance')
 _RELEASE_VERSION = re.compile(r'meta-model-adopt-[0-9a-f]{24}')
+
+
+def host_adoptions(run, controller):
+    """Reconcile policy export with the Host's durable activation events."""
+    source = Path(run).resolve() / 'experience.sqlite3'
+    if source.is_symlink() or not source.is_file():
+        raise ValueError('Missing owned Host adoption journal')
+    with closing(sqlite3.connect(source.as_uri() + '?mode=ro', uri=True)) as connection:
+        events = [dict(adoption_id=ident, version_id=version) for ident, version in connection.execute(
+            "SELECT json_extract(payload, '$.details.event.output.adoption_id'), "
+            "json_extract(payload, '$.details.event.output.controller_version') "
+            "FROM experience WHERE kind = 'controller_event' "
+            "AND json_extract(payload, '$.details.event.kind') = 'controller_adopted' ORDER BY seq")]
+    if (any(not isinstance(e['adoption_id'], str) or not isinstance(e['version_id'], str) for e in events)
+            or len({e['adoption_id'] for e in events}) != len(events)):
+        raise ValueError('Invalid Host adoption events')
+    adopted = [item.get('version_id') for item in controller['meta'] if item['decision'] == 'adopted']
+    if adopted != [event['version_id'] for event in events] or (
+            adopted and controller.get('active_version') != adopted[-1]):
+        raise ValueError('Controller report does not match actual Host activations')
+    return events
+
+
+def host_releases(run, controller):
+    """Verify durable math.select receipts separately from controller adoption."""
+    root = Path(run).resolve()
+    source = root / 'experience.sqlite3'
+    if source.is_symlink() or not source.is_file():
+        raise ValueError('Missing Host release journal')
+    receipts = []
+    with closing(sqlite3.connect(source.as_uri() + '?mode=ro', uri=True)) as connection:
+        rows = connection.execute("SELECT json_extract(payload, '$.details.event') FROM experience "
+            "WHERE kind='runtime_feedback' AND json_extract(payload, '$.details.operation') "
+            "IN ('math.select','math.evaluate') ORDER BY seq")
+        for (payload,) in rows:
+            event = decode(json.loads(payload))
+            request, output = event['request'], event['output']
+            if request['name'] == 'math.evaluate':
+                if request['arguments'].get('split') not in ('search', 'validation'):
+                    raise ValueError('Unexpected non-development Host evaluation')
+                continue
+            if event['status'] != 'completed':
+                continue
+            key = output['data']['candidate_id']
+            if not aime.candidate_id(key):
+                raise ValueError('Invalid real Host release ID')
+            published = MetaRSILab._read_owned(root / 'meta-rsi', f'selection-{key}.json')
+            if (key != request['arguments']['candidate'] or not isinstance(published, dict)
+                    or output.get('simulated') is not False or output.get('call_id') != request['call_id']
+                    or {'protocol': PROFILE, **published} != output['data']):
+                raise ValueError('Unexpected real Host release receipt')
+            receipts.append({'candidate_id': key, 'controller_version': event['identity']['issuing_controller_version']})
+    released = [term['released_id'] for term in controller['terms']]
+    if [item['candidate_id'] for item in receipts] != released:
+        raise ValueError('Controller reported releases different from durable Host math.select events')
+    return receipts
+
+
+def _read_candidate(lab_root, key):
+    """Re-derive a fixture candidate's identity; the fixture engine binds no base-model digest."""
+    if not aime.candidate_id(key):
+        raise ValueError('Invalid AIME candidate ID')
+    candidate = MetaRSILab._read_owned(lab_root, f'{key}.json')
+    if (not isinstance(candidate, dict) or set(candidate) != {'data', 'harness', 'model'}
+            or 'metarsi-' + digest({'profile': PROFILE, 'base': None,
+                'schema_version': 2, 'components': candidate}) != key):
+        raise ValueError('AIME candidate content does not match the verified identity')
+    return candidate
+
+
+def _check_launch_method(identity, method):
+    if identity.get('method') == 'registered_framework':
+        identity = identity.get('config', {}).get('method', {})
+    if identity.get('method') != method['name'] or digest(identity.get('config')) != digest(method['config']):
+        raise ValueError('Recorded method does not match the launch name and config')
 
 
 def _owned(path, *, required=True):
@@ -85,12 +159,12 @@ def _checked_config(run, config):
             or set(options['labs']) != {'math', 'reflect'} or lab.get('model_driven') is not True
             or set(roles) != {'train', 'search', 'validation'} or len(set(roles.values())) != 3
             or options['controller'].get('trial') or options['controller'].get('trial_lab')
-            or options['controller'].get('meta_targets') or 'model_stage' in lab.get('wide_loop', {})):
+            or options['controller'].get('meta_targets')):
         raise ValueError('Expected model-driven MetaRSI with a train/development-only parent and no nested trials')
     if lab.get('initial_snapshot') is not None:
         raise ValueError('Expected a native model-driven campaign, not an initial snapshot import')
     validate_lab_config({key: value for key, value in lab.items() if key != 'max_concurrent'})
-    return run, method, launch, sha256(raw).hexdigest()
+    return run, method, sha256(raw).hexdigest()
 
 
 def _check_terminal_identity(result, method):
@@ -164,7 +238,7 @@ def _development(state):
                        'operators': _operation_list(row.get('operators', []))} for row in state.get('terms', [])]}
 
 
-def _proof(root, key, parent, proof, *, base, verify_candidates):
+def _proof(root, key, parent, proof, *, verify_candidates):
     if (not _candidate(key) or not _candidate(parent) or proof.get('candidate_id') != key
             or proof.get('source_candidate_id') != parent or type(proof.get('previous_count')) is not int
             or type(proof.get('cumulative_count')) is not int or type(proof.get('added_count')) is not int
@@ -173,13 +247,11 @@ def _proof(root, key, parent, proof, *, base, verify_candidates):
             or any(not _sha(proof.get(k)) for k in ('train_protocol_id', 'harness_sha256', 'model_sha256',
                                                    'added_sha256', 'cumulative_sha256'))):
         raise ValueError('Invalid staged Data refresh-proof receipt')
-    # Current runs use fresh-; earlier build artifacts also used refresh-.
-    records = [value for prefix in ('refresh-', 'fresh-')
-               if (value := MetaRSILab._read_owned(root, f'{prefix}{key}.json')) is not None]
-    if not records or any(record != proof for record in records):
+    record = MetaRSILab._read_owned(root, f'refresh-{key}.json')
+    if record is None or record != proof:
         raise ValueError('Staged Data receipt does not match the owned refresh proof')
     if verify_candidates:
-        before, after = (_read_candidate(root, ident, base) for ident in (parent, key))
+        before, after = (_read_candidate(root, ident) for ident in (parent, key))
         count, data = proof['previous_count'], after['data']
         if (count != len(before['data']) or before['data'] != data[:count] or len(data) != proof['cumulative_count']
                 or before['harness'] != after['harness'] or digest(after['harness']) != proof['harness_sha256']
@@ -251,7 +323,7 @@ def _regrade_synthetic(root, key, proof, synthesis):
     return regraded
 
 
-def _attempts(run, state, *, base=None, verify_candidates=False, real=False, wide=False, regrade=False):
+def _attempts(run, state, *, verify_candidates=False, regrade=False):
     root = run / 'meta-rsi'
     incumbent, staged, rows = state.get('initial'), {}, []
     simulation = state.get('simulated') is True
@@ -285,7 +357,7 @@ def _attempts(run, state, *, base=None, verify_candidates=False, real=False, wid
             if entry['selected'] or key in state.get('scores', {}) or any(k in row for k in ('search_score', 'validation_score')):
                 raise ValueError('Staged Data appeared as a measured or selected system')
             proof = transition.get('refresh_proof', {})
-            _proof(root, key, parent, proof, base=base, verify_candidates=verify_candidates)
+            _proof(root, key, parent, proof, verify_candidates=verify_candidates)
             if row.get('data_count') != proof['cumulative_count'] or row.get('data_fresh') is not True:
                 raise ValueError('Staged Data count does not match its refresh proof')
             staged[key] = proof, incumbent
@@ -318,18 +390,13 @@ def _attempts(run, state, *, base=None, verify_candidates=False, real=False, wid
                     or not _sha(recipe.get('operator_proposal_sha256'))):
                 raise ValueError('Model checkpoint is not bound to the staged proof and domain proposal')
             if verify_candidates:
-                source, fitted = (_read_candidate(root, ident, base) for ident in (parent, key))
+                source, fitted = (_read_candidate(root, ident) for ident in (parent, key))
                 if (fitted['harness'] != source['harness'] or fitted['data'] != source['data']
                         or fitted['model'] == source['model']
                         or fitted['model'] != {'checkpoint': checkpoint, 'checkpoint_sha256': digest(payload)}):
                     raise ValueError('Model did not change exactly the adapter on the staged system')
             entry['fit'] = {'checkpoint': checkpoint, 'refresh_sha256': digest(proof),
                             'training_rows': payload['samples'], 'incumbent_id': _candidate(original)}
-            if real and wide:
-                evidence = _training_summary(root, training)
-                entry['fit'].update({field: _number(evidence.get(field)) for field in (
-                    'steps', 'microsteps', 'samples', 'completion_tokens_seen', 'world_size',
-                    'effective_batch_size', 'final_batch_size', 'learning_rate', 'training_seed')})
         if key is not None and op != 'data':
             score = _number(row.get('validation_score'))
             before = _number(state.get('scores', {}).get(incumbent))
@@ -343,55 +410,28 @@ def _attempts(run, state, *, base=None, verify_candidates=False, real=False, wid
     return rows
 
 
-def _provenance(method, launch, config_sha256):
-    lab = method['config']['labs']['math']
-    wide = lab.get('wide_loop')
-    options = lab.get('model_options', {})
-    trainer = launch.get('resources', {}).get('pools', {}).get('trainer', {}).get('gpus', [])
-    result = {'config_sha256': config_sha256, 'method': method['name'], 'seed': _count(options.get('seed')),
-              'trainer_gpu_ids': [index for index in trainer if _count(index) is not None],
-              'global_batch_size': _count(options.get('training_global_batch_size')), 'prior_256': None}
-    if wide is None:
-        return result, None
-    bootstrap = load_bootstrap(wide)
-    base = _sha(bootstrap['source'].get('base_sha256'))
-    if base is None:
-        raise ValueError('Inherited bootstrap did not bind a base checkpoint')
-    result['prior_256'] = {'relationship': 'inherited_training_bootstrap_not_a_performance_comparator',
-        'source_pool_size': len(bootstrap['rows']) + len(bootstrap['failed_problem_ids']),
-        'inherited_verified_rows': len(bootstrap['rows']), 'source_non_admissions': len(bootstrap['failed_problem_ids']),
-        'inherited_rows_sha256': digest(bootstrap['rows']),
-        **{field: _sha(wide.get(field)) for field in ('bootstrap_sha256', 'checkpoint_sha256', 'aggregate_sha256')},
-        'base_sha256': base}
-    return result, base
-
-
-def _summary(run, method, launch, config_sha256, state, *, regrade=False):
-    provenance, base = _provenance(method, launch, config_sha256)
-    real, wide = state.get('simulated') is False, provenance['prior_256'] is not None
-    if wide and state.get('initial') is not None:
-        initial = _read_candidate(run / 'meta-rsi', state['initial'], base)
-        if (digest(initial['data']) != provenance['prior_256']['inherited_rows_sha256'] or
-                initial['model'].get('checkpoint_sha256') != provenance['prior_256']['checkpoint_sha256']):
-            raise ValueError('Campaign seed does not match its inherited training bootstrap')
-    return {'development_only': True, 'provenance': provenance, 'simulated': state.get('simulated') if type(state.get('simulated')) is bool else None,
+def _summary(run, method, config_sha256, state, *, regrade=False):
+    options = method['config']['labs']['math'].get('model_options', {})
+    simulated = state.get('simulated') if type(state.get('simulated')) is bool else None
+    return {'development_only': True,
+            'provenance': {'config_sha256': config_sha256, 'method': method['name'], 'seed': _count(options.get('seed'))},
+            'simulated': simulated,
             'controller_phase': _enum(state.get('status', state.get('phase')), _PHASES),
             'controller_failed': bool(state.get('error', state.get('failed'))),
             'active_controller_version': _version(state.get('active_version')),
             'strategy': _strategy(state), 'development': _development(state),
-            'attempts': _attempts(run, state, base=base, verify_candidates=wide or not real, real=real,
-                                  wide=wide, regrade=regrade)}
+            'attempts': _attempts(run, state, verify_candidates=simulated is not False, regrade=regrade)}
 
 
 def report(run, config):
     """Audit terminal result against owned Lab artifacts and Host receipts."""
-    run, method, launch, config_sha256 = _checked_config(run, config)
+    run, method, config_sha256 = _checked_config(run, config)
     _owned(run / 'result.json')
     result = json.loads((run / 'result.json').read_bytes())
     _check_terminal_identity(result, method)
     _journal(run, required=True)
     state = result['controller_report']
-    summary = _summary(run, method, launch, config_sha256, state, regrade=True)
+    summary = _summary(run, method, config_sha256, state, regrade=True)
     summary['independently_regraded_synthetic_rows'] = sum(
         entry.get('synthesis', {}).get('independently_regraded_synthetic_rows', 0) for entry in summary['attempts'])
     released = [term['released_id'] for term in summary['development']['terms']]
@@ -418,7 +458,7 @@ def report(run, config):
 
 def report_progress(run, config):
     """Audit the committed durable state; the read-only journal can be ahead of it."""
-    run, method, launch, config_sha256 = _checked_config(run, config)
+    run, method, config_sha256 = _checked_config(run, config)
     recent = _journal(run, required=False)
     if (run / 'recovery').is_symlink():
         raise ValueError('Audit recovery must be an owned directory')
@@ -434,7 +474,7 @@ def report_progress(run, config):
             or 'last_released' not in state):
         raise ValueError('Committed checkpoint is not a model-driven campaign for this run')
     return {**summary, 'generation': snapshot['generation'],
-            'committed': _summary(run, method, launch, config_sha256, state)}
+            'committed': _summary(run, method, config_sha256, state)}
 
 
 def main():

@@ -14,7 +14,7 @@ ARMS = ('adaptive', 'frozen', 'reference', 'data', 'prompt', 'model-after-data',
 
 
 def model_driven_config(config, *, paper_kernel=False, steps=4):
-    """Use the same target-driven controller from a clean base or a qualified wide-loop checkpoint."""
+    """Switch an emitted AIME config to the target-driven Controller, optionally with the paper kernel."""
     from .model_controller import validate_model_config
     from .model_policy import seed_scheduler
 

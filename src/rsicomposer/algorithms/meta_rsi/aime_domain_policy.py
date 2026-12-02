@@ -400,17 +400,17 @@ def compile_model_recipe(proposal, *, base_learning_rate):
     return {'learning_rate': rate}
 
 
-def paper_model_space(options, profile, count, *, wide):
+def paper_model_space(options, profile, count):
     """The first value of each dimension is the Host default. No arbitrary backend kwargs."""
     if profile not in _PROFILES or type(count) is not int or count < 1:
         raise ValueError('Invalid paper Model fit basis')
-    steps = (count + 15) // 16 if wide else options['steps'] * (2 if profile == 'detailed' else 1)
-    batch = 16 if wide else options['train_batch_size']
+    steps = options['steps'] * (2 if profile == 'detailed' else 1)
+    batch = options['train_batch_size']
     return {'adapter_rank': [8, 4], 'adapter_alpha': [16, 8], 'attention_targets': ['standard', 'value_output'],
             'learning_rate_scale': list(_SCALES), 'sequence_cap': ['host', 'half'] if options['max_length'] > 1 else ['host'],
-            'batch_cap': ['host', 'one'] if not wide and batch > 1 else ['host'],
-            'training_cap': ['host', 'one_step'] if not wide and steps > 1 else ['host'],
-            'exposure_cap': ['one_pass'] if wide else ['two_passes', 'one_pass']}
+            'batch_cap': ['host', 'one'] if batch > 1 else ['host'],
+            'training_cap': ['host', 'one_step'] if steps > 1 else ['host'],
+            'exposure_cap': ['two_passes', 'one_pass']}
 
 
 def _paper_model_patch(value, choices):
@@ -422,13 +422,12 @@ def _paper_model_patch(value, choices):
     return patch
 
 
-def paper_model_plan(value, options, profile, count, *, wide):
+def paper_model_plan(value, options, profile, count):
     """Compile a fresh assistant-only local AdamW fit; never change rollout config or dataset."""
-    patch = _paper_model_patch(value, paper_model_space(options, profile, count, wide=wide))
+    patch = _paper_model_patch(value, paper_model_space(options, profile, count))
     batch = options['train_batch_size'] if patch['batch_cap'] == 'host' else 1
-    one_pass = ((count + 15) // 16 if wide else
-                (count - 1) // (batch * options['gradient_accumulation_steps']) + 1)
-    steps = one_pass if wide else options['steps'] * (2 if profile == 'detailed' else 1)
+    one_pass = (count - 1) // (batch * options['gradient_accumulation_steps']) + 1
+    steps = options['steps'] * (2 if profile == 'detailed' else 1)
     if patch['training_cap'] == 'one_step':
         steps = 1
     # The serial trainer shuffles once per epoch, never within-epoch sampling with replacement.

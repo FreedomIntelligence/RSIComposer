@@ -18,7 +18,6 @@ from rsicomposer.runtime.storage.codec import decode
 from verification.test_reflection_pair_cli import PRESETS, ROOT, fixture_items, load
 
 
-LOCAL_MANIFEST = Path('/tmp/rsicomposer-native-reflection.tnJLZaKz/cli-test-data/manifest-dev-2024-2025.json')
 RULE_CALL = 'DRSI rule proposal'
 SOLVER_CALL = 'DRSI solver proposal'
 RULE_A = 'Add an independent arithmetic check.'
@@ -149,8 +148,8 @@ class ReflectionTenCLITest(unittest.TestCase):
             manifest = Path(supplied).resolve()
             self.assertTrue(manifest.is_file(), f'REFLECTION_AIME_MANIFEST does not exist: {manifest}')
         else:
-            manifest = next((p.resolve() for p in (LOCAL_MANIFEST, Path(options['trial_lab']['manifest'])) if p.is_file()), None)
-            if manifest is None:
+            manifest = Path(options['trial_lab']['manifest']).resolve()
+            if not manifest.is_file():
                 self.skipTest('Set REFLECTION_AIME_MANIFEST to the prepared AIME 2024/2025 dev manifest')
         items = fixture_items(manifest)  # Verifies the pinned manifest and both cohort digests.
         self.assertEqual(len(items), 60)

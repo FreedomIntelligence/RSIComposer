@@ -127,7 +127,7 @@ class PaperDataTests(unittest.TestCase):
         gate = audit['record_gates'][0]; path = lab.root / f'data-record-{gate}.json'
         payload = json.loads(path.read_bytes()); payload['correctness'] = 'unchecked'; path.write_text(json.dumps(payload))
         with self.assertRaisesRegex(ValueError,'does not match'):
-            lab._require_paper_training_rows(candidate, 4)
+            lab._require_paper_training_rows(candidate)
 
     def test_private_screen_exact_lexical_semantic_and_uncertain(self):
         private = 'Among the integers shown below find the subset whose sum has remainder five.'

@@ -57,7 +57,7 @@ class PaperAimeEntryTests(unittest.TestCase):
         options = method['config']; lab = options['labs']['math']
         self.assertTrue(options['controller']['paper_kernel'])
         self.assertNotIn('trial_lab', options['controller'])
-        self.assertFalse({'wide_loop', 'initial_snapshot'} & lab.keys())
+        self.assertNotIn('initial_snapshot', lab)
         self.assertEqual(lab.pop('base_model'), str(self.base))
         self.assertEqual(lab['engine'], 'transformers')
         lab['engine'] = 'fixture'

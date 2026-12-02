@@ -169,7 +169,7 @@ class PaperReleaseTests(unittest.TestCase):
         # 1 new regression is allowed per comparison; the end state loses 2 original successes.
         lab = MetaRSILab.__new__(MetaRSILab)
         lab.root = Path(self.enterContext(TemporaryDirectory()))
-        lab.aime = lab.wide = lab._selected = lab._mounted_inputs_sha256 = None
+        lab.aime = lab._selected = lab._mounted_inputs_sha256 = None
         lab.engine = SimpleNamespace(simulated=True)
         lab.artifacts = SimpleNamespace(put=lambda *a, **k: 'artifact')
         lab.paper_kernel = {'max_regression_fraction': 1 / 6}

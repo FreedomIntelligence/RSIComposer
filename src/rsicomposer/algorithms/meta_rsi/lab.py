@@ -62,7 +62,7 @@ def _check_snapshot(value):
 def validate_config(config):
     required = {'manifest', 'split_roles'}
     if not isinstance(config, dict) or not required <= config.keys() <= required | {
-            'engine', 'base_model', 'model_options', 'initial_snapshot', 'aime', 'wide_loop', 'model_driven',
+            'engine', 'base_model', 'model_options', 'initial_snapshot', 'aime', 'model_driven',
             'paper_kernel', 'paper_data_exclusion'}:
         raise ValueError('MetaRSI Lab requires manifest and split_roles')
     if 'paper_data_exclusion' in config:
@@ -79,7 +79,7 @@ def validate_config(config):
         raise ValueError('Assign distinct manifest splits to train, search, validation, and optionally test')
     if (type(config.get('model_driven', False)) is not bool
             or config.get('model_driven') and ('aime' not in config or ('test' in roles and 'paper_kernel' not in config)
-                or 'initial_snapshot' in config or 'model_stage' in (config.get('wide_loop') or {}))):
+                or 'initial_snapshot' in config)):
         raise ValueError('Model-driven MetaRSI requires an AIME Lab with only train and development roles')
     if 'paper_kernel' in config:
         from .aime_release import validate_release_options
@@ -90,12 +90,7 @@ def validate_config(config):
     if (real and not _text(config.get('base_model'))) or (not real and 'base_model' in config):
         raise ValueError('Only the transformers engine takes a pinned local base_model')
     options = config.get('model_options', {})
-    wide = config.get('wide_loop')
-    additions = {'enable_thinking', 'rollout_backend'}
-    if wide is not None:
-        from .aime_wide_loop import check_loop_config
-        additions.update(check_loop_config(config, wide))
-    if not isinstance(options, dict) or options.keys() - (DEFAULT_OPTIONS.keys() | additions):
+    if not isinstance(options, dict) or options.keys() - (DEFAULT_OPTIONS.keys() | {'enable_thinking', 'rollout_backend'}):
         raise ValueError('Unknown MetaRSI model_options')
     for key, value in options.items():
         if key == 'device':
@@ -107,8 +102,6 @@ def validate_config(config):
         elif key == 'rollout_backend':
             valid = (value == 'vllm_graph' and 'aime' in config and real and options.get('device') == 'cuda'
                      and options.get('model_kind') == 'qwen3_5_moe')
-        elif key in ('ordered_training_coverage', 'training_allow_uneven_tail'):
-            valid = value is True
         elif key in ('learning_rate', 'temperature'):
             valid = type(value) in (int, float) and math.isfinite(value) and (value > 0 or key == 'temperature' and value == 0)
         else:
@@ -118,11 +111,7 @@ def validate_config(config):
     if 'aime' in config:
         options = aime.check_options(config['aime'])
         if 'initial_snapshot' in config:
-            if wide is not None:
-                from .aime_wide_loop import check_owned_ref
-                check_owned_ref(config['initial_snapshot'])
-            else:
-                aime.check_snapshot(config['initial_snapshot'], options, HARNESSES)
+            aime.check_snapshot(config['initial_snapshot'], options, HARNESSES)
     elif 'initial_snapshot' in config:
         _check_snapshot(config['initial_snapshot'])
 
@@ -152,7 +141,7 @@ def _manifest_subset(path, names, directory):
 def _trial_settings(config):
     base = config.get('base_model')
     return (config.get('engine', 'fixture'), Path(base).expanduser().resolve() if base else None,
-            {**DEFAULT_OPTIONS, **config.get('model_options', {})}, deepcopy(config.get('wide_loop')),
+            {**DEFAULT_OPTIONS, **config.get('model_options', {})},
             aime.check_options(config['aime']) if 'aime' in config else None,
             config.get('model_driven', False), config.get('paper_kernel'))
 
@@ -182,7 +171,7 @@ def _load_trial_data(config, runtime):
     return rows, bindings
 
 
-def _check_trial(settings, parent, child_config, *, runtime=None):
+def _check_trial(settings, parent, child_config, *, runtime):
     validate_config(child_config)
     if 'test' in child_config['split_roles']:
         raise ValueError('MetaRSI child trials may not mount a sealed split')
@@ -195,18 +184,10 @@ def _check_trial(settings, parent, child_config, *, runtime=None):
         raise ValueError('MetaRSI parent and child must share the same verified training cohort')
     if parent[1] & child[1] or parent[2] & child[2]:
         raise ValueError('MetaRSI child measurement cohorts must not overlap parent measurements')
-    if runtime is not None:
-        protocols = _cohort_protocols(names, bindings, runtime['settings'],
-            aime.check_options(child_config['aime']) if 'aime' in child_config else None,
-            child_config.get('model_driven', False))
-        return mounted_inputs(names, rows, protocols)
-
-
-def validate_trial_cohorts(parent_config, child_config):
-    """Offline preflight. Live bindings use the parent's already mounted cohorts."""
-    validate_config(parent_config)
-    parent = _cohort_identity(parent_config['split_roles'], *_load_trial_data(parent_config, None))
-    _check_trial(_trial_settings(parent_config), parent, child_config)
+    protocols = _cohort_protocols(names, bindings, runtime['settings'],
+        aime.check_options(child_config['aime']) if 'aime' in child_config else None,
+        child_config.get('model_driven', False))
+    return mounted_inputs(names, rows, protocols)
 
 
 def _spec(name, description, properties, *, read_only=False):
@@ -246,8 +227,6 @@ class MetaRSILab(MathLab):
         validate_config(config)
         self._trial_settings = _trial_settings(config)
         self.aime = aime.check_options(config['aime']) if 'aime' in config else None
-        self.wide = config.get('wide_loop')
-        self._model_stage = None
         self.model_driven = config.get('model_driven', False)
         self.paper_kernel = config.get('paper_kernel')
         self._capacity = aime.data_capacity(self.aime)
@@ -292,20 +271,6 @@ class MetaRSILab(MathLab):
                 self._exclusion_hash = ref['sha256']
             elif sealed:
                 raise ValueError('Paper Data requires a pinned index covering its sealed corpus')
-        self._wide_bootstrap = None
-        self._inherited_data_rows = set()
-        self._wide_bootstrap_verified = None
-        self._wide_evidence = None
-        if self.wide is not None:
-            from .aime_wide_loop import load_bootstrap
-            self._wide_bootstrap = load_bootstrap(self.wide)
-            self._inherited_data_rows = {digest(row) for row in self._wide_bootstrap['rows']}
-            self._wide_evidence = {**self._wide_bootstrap['source'], **{key: self.wide[key]
-                for key in ('checkpoint_sha256', 'aggregate_sha256')}}
-            originals = [row['id'] for row in self._wide_bootstrap['rows']]
-            missing = self._wide_bootstrap['failed_problem_ids']
-            if len(set(originals + missing)) != 256 or set(originals + missing) != self._train_rows.keys():
-                raise ValueError('Wide AIME bootstrap and non-admissions must exactly cover shared train')
         self._synthesis_sources = ({aime_synthesis.source_key(row): row for row in self._train_rows.values()}
                                    if self.aime and self.aime['data_policy'] == 'affine' else {})
         if self._synthesis_sources and len(self._synthesis_sources) != len(self._train_rows):
@@ -331,22 +296,6 @@ class MetaRSILab(MathLab):
             seed['harness'].update(exemplars=[], revision=digest('aime-system-prompt/v1'))
             if inherited is not None:
                 seed = self._import_snapshot(inherited)
-            elif self.wide is not None:
-                from .aime_loop_checkpoint import bootstrap_checkpoint
-                bootstrap = self._wide_bootstrap
-                seed['data'] = bootstrap['rows']
-                aime.check_components(seed, self.aime, HARNESSES)
-                self._verify_data(seed['data'])
-                seed['model'] = bootstrap_checkpoint(Path(self.wide['checkpoint_run']), self.root / 'models',
-                    self.base_path, self.base_digest, self._training_rows(seed['data']), self._wide_evidence)
-                self._wide_bootstrap_verified = seed['model']['checkpoint_sha256']
-        if self.wide is not None and 'model_stage' in self.wide:
-            if self._parent_root is not None:
-                raise ValueError('Isolated Model staging cannot run inside a nested trial')
-            from .aime_model_stage import load_model_stage
-            seed, proof, self._model_stage = load_model_stage(self, seed, self.wide['model_stage'])
-            self._write_named(f'fresh-{self._id(seed)}.json', proof)
-            self._write_named('model-stage.json', self._model_stage)
         self._seed = seed
         self._seed_id = self._id(seed)
 
@@ -448,7 +397,6 @@ class MetaRSILab(MathLab):
         return {**super().binding(), 'profile': PROFILE, 'cohorts': dict(self.cohorts), 'seed_candidate': self._seed_id,
                 'cohort_protocols': dict(self._protocols),
                  **({'aime': dict(self.aime)} if self.aime is not None else {}),
-                 **({'wide_bootstrap_sha256': self.wide['bootstrap_sha256']} if self.wide is not None else {}),
                  **({'model_driven': True} if self.model_driven else {}),
                  **({'data_gate': aime_synthesis.SCREEN, 'exclusion_sha256': self._exclusion_hash}
                     if self.paper_kernel is not None else {}),
@@ -530,9 +478,6 @@ class MetaRSILab(MathLab):
                 if self.model_driven and (not _text(args['strategy']) or len(args['strategy'].encode()) > 512
                                           or not args['strategy'].isprintable()):
                     raise LabToolError('Invalid bounded operator strategy')
-                if self._model_stage is not None and args != {'parent': self._seed_id, 'operator': 'model',
-                                                              'round': 1, 'profile': 'detailed'}:
-                    raise LabToolError('The isolated Model stage allows exactly one fixed Model proposal')
                 if self.paper_kernel is not None:
                     from .model_policy import program_step_invalidator
                     if (type(args['capability_epoch']) is not int or args['capability_epoch'] < 0 or
@@ -562,17 +507,13 @@ class MetaRSILab(MathLab):
                 if call.name == 'snapshot':
                     if self.aime is not None:
                         self._checkpoint(candidate['model'], candidate)
-                        snapshot = ({'schema_version': 3, 'candidate_id': key, 'base_sha256': self.base_digest}
-                                    if self.wide is not None else
-                                    {'schema_version': 2, 'candidate_id': key, 'base_sha256': self.base_digest, **candidate})
+                        snapshot = {'schema_version': 2, 'candidate_id': key, 'base_sha256': self.base_digest, **candidate}
                         return self._receipt(call, {**self._candidate_data(key), 'snapshot': snapshot})
                     if candidate['model']['checkpoint'] is not None:
                         raise LabToolError('Model checkpoints are not portable MetaRSI snapshots')
                     result = {**self._candidate_data(key), 'snapshot': {'schema_version': 1,
                         'harness': candidate['harness'], 'data': candidate['data']}}
                     return self._receipt(call, result)
-                if self._model_stage is not None and key != self._seed_id:
-                    raise LabToolError('The isolated Model stage does not promote its measured challenger')
                 if not self._measured.get(key):
                     raise LabToolError('MetaRSI selection requires a measured candidate')
                 if self.aime is not None and ('validation' not in self._measured[key]
@@ -802,13 +743,12 @@ class MetaRSILab(MathLab):
         seen = set()
         for row in data:
             problem = self._resolve_train_problem(row['id'])
-            key = row['id'] if self.wide is not None else (row['id'], row['completion'].strip())
+            key = (row['id'], row['completion'].strip())
             if (problem is None or row['prompt'] != problem.prompt or key in seen
                     or not self.verify([problem], [MathAttempt(row['completion'])])[0].correct):
                 raise ValueError('MetaRSI snapshot/artifact data must be distinct, verified trajectories from this train split')
-            if self.paper_kernel is not None and digest(row) not in self._inherited_data_rows:
-                if not self._paper_data_clear(problem) or not self._paper_row_gate(row):
-                    raise ValueError('Paper Data record did not pass its bound admission gates')
+            if self.paper_kernel is not None and (not self._paper_data_clear(problem) or not self._paper_row_gate(row)):
+                raise ValueError('Paper Data record did not pass its bound admission gates')
             seen.add(key)
 
     def _candidate_data(self, key, value=None, *, training=False):
@@ -827,10 +767,7 @@ class MetaRSILab(MathLab):
             data['trial_inputs_sha256'] = self._mounted_inputs_sha256
         payload = {'operation': call.name, 'request': call.arguments, 'result': data}
         if components is not None:
-            if self.wide is not None:
-                payload['component_sha256'] = {name: digest(value) for name, value in components.items()}
-            else:
-                payload['components'] = components
+            payload['components'] = components
         ref = self.artifacts.put(json_bytes(payload), kind=f'meta-rsi-{call.name}')
         return OperationResult(f'MetaRSI {call.name}', (ref,), self.engine.simulated, data=data, call_id=call.call_id)
 
@@ -875,13 +812,7 @@ class MetaRSILab(MathLab):
 
     def _import_snapshot(self, snapshot):
         key = snapshot['candidate_id']
-        if self.wide is None:
-            candidate = {part: snapshot[part] for part in OPERATORS}
-        else:
-            if self._parent_root is None:
-                raise ValueError('AIME wide snapshots can reference only the owned parent')
-            candidate = self._read_owned(self._parent_root, f'{key}.json')
-            aime.check_components(candidate, self.aime, HARNESSES)
+        candidate = {part: snapshot[part] for part in OPERATORS}
         if snapshot['base_sha256'] != self.base_digest or key != self._id(candidate):
             raise ValueError('AIME snapshot does not match its exact candidate and pinned base')
         self._verify_data(candidate['data'])
@@ -1121,8 +1052,7 @@ class MetaRSILab(MathLab):
                 if self.model_driven:
                     candidate['data'], transition['synthesis'] = self._collect_model_synthesis(call, parent)
                 elif self.aime['data_policy'] == 'affine':
-                    collect = self._collect_wide_synthesis if self.wide is not None else self._collect_synthesis
-                    candidate['data'], transition['synthesis'] = collect(parent, profile, args['round'])
+                    candidate['data'], transition['synthesis'] = self._collect_synthesis(parent, profile, args['round'])
                 else:
                     transition['rollout'] = {}
                     candidate['data'] = self._collect(parent, profile, args['round'], audit=transition['rollout'])
@@ -1222,15 +1152,10 @@ class MetaRSILab(MathLab):
                     transition.update(edges=['D→M', 'M→D'], requires_refresh=True, refresh_proof=proof,
                         training={'base_sha256': self.base_digest, 'label_scope': 'assistant_only',
                                   'cumulative_count': len(parent['data']), 'checkpoint': candidate['model']['checkpoint']})
-                    if self.wide is not None:
-                        transition['training'].update(self._wide_fit_receipt(candidate['model']['checkpoint'], parent))
                     if self.paper_kernel is not None:
                         plan = self._curriculum(parent['data'], args['round'])
                         transition['training']['curriculum_sha256'] = digest(plan)
                         transition['training']['retention_monitor'] = self._replay_retention(parent, candidate, plan)
-                    if self.wide is not None and (self._model_stage is not None or self.model_driven):
-                        if transition['training'].get('training_seed') != 23:
-                            raise ValueError('Pinned wide model-driven fit requires actual optimizer seed 23')
             if self.paper_kernel is not None:
                 from .kernel_evidence import build_kernel_execution
                 actor = transition.get('actor') or transition.get('synthesis', {}).get('actor') or {}
@@ -1304,28 +1229,16 @@ class MetaRSILab(MathLab):
         if self.aime is not None:
             harness['exemplars'] = []
         return [{'prompt': self._prompt(self._resolve_train_problem(row['id']), harness, []),
-                 'completion': row['completion'],
-                 **({'id': digest([row['id'], row['completion']]), 'problem_id': row['id']}
-                    if self.wide is not None else {})} for row in data]
+                 'completion': row['completion']} for row in data]
 
     def _validate_fit(self, candidate, payload):
         recipe, count = payload['recipe'], payload['samples']
-        if self.wide is not None and recipe.get('profile') == 'meta-rsi/aime-pool-scale-dev/v1':
-            if count != 228 or candidate['data'][:count] != self._wide_bootstrap['rows']:
-                raise ValueError('Wide seed adapter requires the exact inherited original trajectories')
-            if self._wide_bootstrap_verified != digest(payload):
-                from .aime_loop_checkpoint import verify_bootstrap_recipe
-                verify_bootstrap_recipe(payload, Path(self.wide['checkpoint_run']), self.base_path, self.base_digest,
-                                        self._training_rows(candidate['data'][:count]), self._wide_evidence)
-                self._wide_bootstrap_verified = digest(payload)
-            return
         if (not isinstance(recipe, dict) or not 1 <= count <= len(candidate['data'])
                 or recipe.get('profile') != 'meta-rsi/aime/v2' or recipe.get('base_sha256') != self.base_digest
                 or recipe.get('engine') != self.engine.name or recipe.get('options') != self.options
                 or recipe.get('train_protocol_id') != self._protocols['train']
                 or recipe.get('label_scope') != 'assistant_only' or not aime.sha256_text(recipe.get('refresh_sha256'))
-                or recipe.get('source_rows_sha256' if self.paper_kernel is not None else
-                              'unbucketed_rows_sha256' if self.wide is not None else 'training_rows_sha256')
+                or recipe.get('source_rows_sha256' if self.paper_kernel is not None else 'training_rows_sha256')
                    != digest(self._training_rows(candidate['data'][:count]))):
             raise ValueError('AIME adapter is not bound to the pinned base and verified cumulative train rows')
         if self.paper_kernel is not None:
@@ -1338,14 +1251,14 @@ class MetaRSILab(MathLab):
                 raise ValueError('AIME adapter curriculum is missing or changed since fitting')
             rows = dict(zip((row['id'] for row in source), self._training_rows(source), strict=True))
             order = [rows[key] for key in plan['ordered_row_ids']]
-            if recipe.get('unbucketed_rows_sha256' if self.wide is not None else 'training_rows_sha256') != digest(order):
+            if recipe.get('training_rows_sha256') != digest(order):
                 raise ValueError('AIME adapter row order does not match its verified curriculum')
 
     def _fit(self, candidate, args, *, proof=None, proposal=None):
         # Fresh LoRA over the pinned base; never warm-start from the previous adapter.
         self._assert_base()
         if self.paper_kernel is not None:
-            self._require_paper_training_rows(candidate, args['round'])
+            self._require_paper_training_rows(candidate)
         rows = self._training_rows(candidate['data'])
         original_digest = digest(rows)
         curriculum = self._curriculum(candidate['data'], args['round']) if self.paper_kernel is not None else None
@@ -1370,22 +1283,7 @@ class MetaRSILab(MathLab):
         plan = None
         if self.paper_kernel is not None:
             from .aime_domain_policy import paper_model_plan
-            plan = paper_model_plan(proposal, self.options, args['profile'], len(rows), wide=self.wide is not None)
-        if self.wide is not None:
-            from .aime_scale_probe import bucket_waves
-            from rsicomposer.backends.training.lora.engine import LoRAEngine
-            lengths = LoRAEngine({**self.options, **(plan['worker'] if plan else {})}).count_supervised_tokens(self.base_path, rows)
-            recipe.update(unbucketed_rows_sha256=digest(rows), steps=(len(rows) + 15) // 16,
-                          verified_supervised_tokens=sum(lengths),
-                          fit_overrides={'learning_rate': (self.options['learning_rate'] * .5
-                              if args['profile'] == 'detailed' else self.options['learning_rate'])})
-            # Length bucketing preserves the planned update membership and uneven tail.
-            rows = bucket_waves(rows, lengths, 16)
-            recipe['training_rows_sha256'] = digest(rows)
-            if self._model_stage is not None or self.model_driven:
-                recipe['worker_round'] = 0  # Optimizer seed is the outer Seed 23, not seed + proposal ordinal.
-            if self._model_stage is not None:
-                recipe['model_stage_sha256'] = digest(self._model_stage)
+            plan = paper_model_plan(proposal, self.options, args['profile'], len(rows))
         if plan is not None:
             recipe.update(paper_model_plan=plan, operator_proposal_sha256=digest(plan['proposal']), steps=plan['steps'])
             if not self.engine.simulated:
@@ -1396,17 +1294,6 @@ class MetaRSILab(MathLab):
                 recipe['fit_overrides'] = compile_model_recipe(proposal, base_learning_rate=self.options['learning_rate'])
             recipe['operator_proposal_sha256'] = digest(proposal)
         return fit_checkpoint(self.root / 'models', self.engine, recipe, rows)
-
-    def _wide_fit_receipt(self, checkpoint, candidate):
-        from .aime_scale_receipt import verify_training_receipt
-        root = self.root / 'models'
-        payload = read_checkpoint(root, checkpoint, simulated=False)
-        self._validate_fit(candidate, payload)
-        recipe = payload['recipe']
-        return verify_training_receipt(root / checkpoint / 'training.json', self._training_rows(candidate['data']),
-            checkpoint, steps=recipe['steps'], full_token_count=recipe['verified_supervised_tokens'], world_size=4,
-            global_batch_size=16, allow_uneven_tail=True,
-            learning_rate=recipe['fit_overrides']['learning_rate'])
 
     def _prompt(self, problem, harness, data):
         if self.aime is not None:
@@ -1508,7 +1395,7 @@ class MetaRSILab(MathLab):
             bounds['allow_authored'] = True
         if self.paper_kernel is not None and op == 'model':
             from .aime_domain_policy import paper_model_messages, paper_model_space
-            choices = paper_model_space(self.options, args['profile'], len(candidate['data']), wide=self.wide is not None)
+            choices = paper_model_space(self.options, args['profile'], len(candidate['data']))
             bounds['model_choices'] = choices
             messages = paper_model_messages(args['profile'], context, choices)
         else:
@@ -1562,8 +1449,7 @@ class MetaRSILab(MathLab):
             patch = (parse_portfolio if portfolio else parse_proposal)(op, raw, **bounds)
             if portfolio and op == 'model':
                 from .aime_domain_policy import paper_model_plan
-                plans = [paper_model_plan(p, self.options, args['profile'], len(candidate['data']),
-                                          wide=self.wide is not None) for p in patch]
+                plans = [paper_model_plan(p, self.options, args['profile'], len(candidate['data'])) for p in patch]
                 if len({digest([p['worker'], p['steps']]) for p in plans}) != len(plans):
                     raise ValueError('Duplicate materialized Model training recipe')
             if self.paper_kernel is not None and op == 'data':
@@ -1629,30 +1515,13 @@ class MetaRSILab(MathLab):
             self._write_named(f'curriculum-row-{key}.json', {'row_sha256': key, 'lane': lane, 'admission_sha256': gate})
         return gate
 
-    def _require_paper_training_rows(self, candidate, round_number):
-        release = self._selected or self._seed_id
-        released = self._candidate(release)
+    def _require_paper_training_rows(self, candidate):
         for row in candidate['data']:
             p = self._resolve_train_problem(row['id'])
             if p is None or not self._paper_data_clear(p):
                 raise ValueError('Paper Data record did not pass provenance screening')
-            if self._paper_row_gate(row):
-                continue
-            if digest(row) not in self._inherited_data_rows or row['id'] not in self._train_rows:
+            if not self._paper_row_gate(row):
                 raise ValueError('Missing paper record admission receipt for training')
-            # A historical checkpoint is deployable, but its source corpus cannot
-            # become new training input until it passes this release's gates.
-            anchor = self._generate({**released, 'harness': self._seed['harness']}, [p], count=1,
-                                    round_number=8192 + round_number, sample=True)[0][0]
-            pre = self._generate(released, [p], count=1)[0][0]
-            a, b = self.verify([p, p], [anchor, pre])
-            quality = (self._original_quality(released, p, MathAttempt(row['completion']), anchor, round_number)
-                       if a and a.correct and b and b.parsed else None)
-            if not quality:
-                raise ValueError('Inherited training row lacks independent paper quality or novelty evidence')
-            self._publish_paper_gate(row, 'already_held' if b.correct else 'recovered', release,
-                {'external_train_ref': digest([self._protocols['train'], p.id])}, quality, 1,
-                'held' if b.correct else 'not_solved')
 
     def _original_quality(self, candidate, problem, attempt, anchor, round_number):
         from .aime_domain_policy import quality_approved, quality_request, solve_contract
@@ -1731,8 +1600,7 @@ class MetaRSILab(MathLab):
         audit = {'rule': 'observed-train-gap-model-v1', 'fresh_blind_originals': 0, 'fresh_original_failures': 0,
                  'verified_original_recoveries': 0, 'nominated': 0, 'already_held': 0,
                  'rejected_by_anchor_or_verifier': 0, 'admitted': []}
-        remaining = [ident for ident in (self._wide_bootstrap['failed_problem_ids'] if self.wide is not None
-                                         else self._train_rows) if ident not in seen]
+        remaining = [ident for ident in self._train_rows if ident not in seen]
         if len(data) >= self._capacity or not remaining and self.paper_kernel is None:
             return data, audit
         start = (args['round'] * 7) % len(remaining) if remaining else 0
@@ -1923,68 +1791,6 @@ class MetaRSILab(MathLab):
         return {'count': len(ids), 'preserved': sum(a and b for a, b in zip(before, after, strict=True)),
                 'regressed': sum(a and not b for a, b in zip(before, after, strict=True)),
                 'scope': 'verified_already_held_training_monitor'}
-
-    def _collect_wide_synthesis(self, candidate, profile, round_number):
-        data = deepcopy(candidate['data'])
-        seen = {row['id'] for row in data}
-        audit = {'rule': 'observed-train-gap-affine-v1', 'fresh_blind_originals': 0, 'fresh_original_failures': 0,
-                 'verified_original_recoveries': 0, 'nominated': 0, 'already_held': 0,
-                 'rejected_by_anchor_or_verifier': 0, 'admitted': []}
-        if len(data) >= self._capacity:
-            return data, audit
-        width = 8 if profile == 'compact' else 16
-        # Use only historical training rollout non-admissions, never evaluation questions.
-        old_gaps = self._wide_bootstrap['failed_problem_ids']
-        start = (round_number * 7) % len(old_gaps)
-        originals = [self._train_rows[old_gaps[(start + i) % len(old_gaps)]]
-                     for i in range(min(width, len(old_gaps)))]
-        if not originals:
-            return data, audit
-        blind = {**candidate, 'harness': {**candidate['harness'], 'few_shot': False, 'exemplars': []}}
-        def admit(problem, attempt):
-            if problem.id in seen or len(data) >= self._capacity or not attempt.completion or (
-                    len(attempt.completion) > aime.completion_char_limit(self.aime)):
-                return None
-            row = {'id': problem.id, 'prompt': problem.prompt, 'completion': attempt.completion.strip()}
-            seen.add(problem.id)
-            data.append(row)
-            return row
-
-        attempts = [item[0] for item in self._generate(blind, originals, count=1)]
-        checks = self.verify(originals, attempts)
-        audit['fresh_blind_originals'] = len(originals)
-        failures = []
-        for problem, attempt, check in zip(originals, attempts, checks, strict=True):
-            if check is None or not check.correct:
-                failures.append(problem)
-            elif admit(problem, attempt) is not None:
-                audit['verified_original_recoveries'] += 1
-        audit['fresh_original_failures'] = len(failures)
-        proposed = [aime_synthesis.propose(problem, self.options['seed'], round_number) for problem in failures]
-        pool = [(problem, src) for pair in proposed if pair is not None
-                for problem, src in (pair,) if problem.id not in seen]
-        audit['nominated'] = len(pool)
-        if not pool or len(data) >= self._capacity:
-            return data, audit
-        tasks = [p for p, _ in pool]
-        held = self.verify(tasks, [item[0] for item in self._generate(blind, tasks, count=1)])
-        unknown = [(p, src) for (p, src), check in zip(pool, held, strict=True) if check is None or not check.correct]
-        audit['already_held'] = len(pool) - len(unknown)
-        if not unknown:
-            return data, audit
-        tasks = [p for p, _ in unknown]
-        draws = self._generate(blind, tasks, count=2, sample=True, round_number=1024 + round_number)
-        authored = self.verify(tasks, [pair[0] for pair in draws])
-        anchored = self.verify(tasks, [pair[1] for pair in draws])
-        for (problem, source), pair, left, right in zip(unknown, draws, authored, anchored, strict=True):
-            if left is None or not left.correct or right is None or not right.correct:
-                audit['rejected_by_anchor_or_verifier'] += 1
-                continue
-            row = admit(problem, pair[0])
-            if row is not None:
-                audit['admitted'].append({'source_sha256': digest(source['source_id']), 'rule': source['rule'],
-                    'item_sha256': digest(problem.id), 'row_sha256': digest(row)})
-        return data, audit
 
     def _collect_synthesis(self, candidate, profile, round_number):
         data = deepcopy(candidate['data'])
