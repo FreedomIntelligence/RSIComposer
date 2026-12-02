@@ -547,9 +547,6 @@ class ControllerHost:
                                  'mount the training Lab through the Registry or a MethodDefinition')
             result = export(lab, model_id)
             result.require_target(role, exclusive=False)
-            if not result.simulated and self.activator is None:
-                raise ValueError('it is a real training result and this assembly has no model activator; '
-                                 'supply ModuleAssembly.controller_activator')
             if entry is not None and not same_metadata(entry['result'], result):
                 raise ValueError('the Lab now reports a different training result for this model ID; '
                                  'use a new model ID for a new model')
@@ -557,7 +554,11 @@ class ControllerHost:
             if result.model.backend_id not in self.context.backends:
                 raise ValueError(f'its backend {result.model.backend_id!r} is not a host model backend; the Lab '
                                  'must export a ModelRef that one of the run\'s backends can serve')
-            prepared_model_target(self.context, result.model, result, prepared=False)
+            target = prepared_model_target(self.context, result.model, result, prepared=False)
+            if not result.simulated and self._model_activator(target, result.model) is None:
+                raise ValueError('it is a real training result and this assembly has no model activator for it: '
+                                 f'backend {result.model.backend_id!r} does not implement activate(result, *, '
+                                 'idempotency_key) and no ModuleAssembly.controller_activator was supplied')
         except (ValueError, PermissionError) as error:
             # Includes LabToolError. The Controller can correct the request; nothing was queued or granted.
             return OperationResult('Model admission rejected', (), False, ExecutionStatus.FAILED,
@@ -809,6 +810,11 @@ class ControllerHost:
                 'version_deliveries': deepcopy(self._version_deliveries),
                 'pending_adoption_event': deepcopy(self._pending_adoption_event)}
 
+    def _model_activator(self, target, model):
+        """An explicit assembly activator wins; otherwise the backend that will serve the model activates it."""
+        from rsicomposer.runtime.models.activation import serving_activator
+        return self.activator if self.activator is not None else serving_activator(target, model)
+
     def _activate_model(self, training, activation_key):
         """Check the route, confirm readiness, then authorize this exact ref, preserving serving aliases.
 
@@ -817,8 +823,9 @@ class ControllerHost:
         """
         from rsicomposer.runtime.models.activation import prepare_model_activation
         from rsicomposer.runtime.models.model_session import prepared_model_target
-        prepared_model_target(self.context, training.model, training, prepared=False)
-        ready = prepare_model_activation(training, self.activator, idempotency_key=activation_key)
+        target = prepared_model_target(self.context, training.model, training, prepared=False)
+        ready = prepare_model_activation(training, self._model_activator(target, training.model),
+                                         idempotency_key=activation_key)
         target = prepared_model_target(self.context, ready, training, prepared=True)
         authorize = optional_method(target, 'authorize_prepared_model')
         if authorize is not None:

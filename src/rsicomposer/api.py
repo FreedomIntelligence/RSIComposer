@@ -125,6 +125,7 @@ _EXPORTS = {
     'LabExecution': ('rsicomposer.loops.contracts.execution', 'LabExecution'),
     'ExecutionLifecycle': ('rsicomposer.loops.contracts.execution', 'ExecutionLifecycle'),
     'LabToolError': ('rsicomposer.loops.contracts.execution', 'LabToolError'),
+    'ModelActivationPending': ('rsicomposer.loops.contracts.training', 'ModelActivationPending'),
     'ModelBackend': ('rsicomposer.loops.contracts.model_service', 'ModelBackend'),
     'ModelRef': ('rsicomposer.loops.contracts.model_service', 'ModelRef'),
     'ModelResponseError': ('rsicomposer.loops.contracts.model_service', 'ModelResponseError'),
@@ -380,7 +381,10 @@ if _TYPE_CHECKING:
         ModelTransportError as ModelTransportError,
         TokenUsage as TokenUsage,
     )
-    from rsicomposer.loops.contracts.training import TrainingResult as TrainingResult
+    from rsicomposer.loops.contracts.training import (
+        ModelActivationPending as ModelActivationPending,
+        TrainingResult as TrainingResult,
+    )
     from rsicomposer.loops.contracts.rsi import (
         ControllerOperationRequirements as ControllerOperationRequirements,
         ControllerReportProvider as ControllerReportProvider,

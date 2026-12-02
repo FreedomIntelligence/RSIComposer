@@ -13,7 +13,7 @@ from dataclasses import asdict, replace
 from pathlib import Path
 
 from rsicomposer.loops.contracts.model_service import ModelRef, ModelResponseError, TokenUsage
-from rsicomposer.runtime.models.activation import validate_activation_route
+from rsicomposer.runtime.models.activation import serving_activator, validate_activation_route
 from rsicomposer.runtime.storage.files import atomic_write, json_bytes
 
 
@@ -121,6 +121,10 @@ class AccountedModelBackend:
     def validate_activation_route(self, base, model, *, prepared):
         """Checking addressability does not grant admission or debit a call."""
         validate_activation_route(self.transport, base, model, prepared=prepared)
+
+    def model_activator(self, model):
+        """The transport's own activation port, if it has one. Activation debits no call."""
+        return serving_activator(self.transport, model)
 
     def authorize_prepared_model(self, model):
         """Host checkpoint port; call only after successful model preparation.

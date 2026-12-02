@@ -322,6 +322,26 @@ class HostModelAccess:
                 self._components[name] = ComponentModels(self, name)
             return self._components[name]
 
+    def serve_backend(self, lab, backend_id, transport):
+        """Bind a mounted Lab's transport to a backend the run declares with kind `lab`.
+
+        Only such a backend has no transport of its own, and it takes one for the
+        whole run, so a Lab can neither replace nor intercept another backend.
+        Accounting, budget and admission stay with the Host around the transport.
+        """
+        backend = self.context.backends.get(backend_id)
+        if backend is None:
+            raise ValueError(f'Lab {lab!r} cannot serve backend {backend_id!r}: this run declares no such backend. '
+                             f'Declare backends.{backend_id} with kind "lab"; declared backends: '
+                             + (', '.join(self.context.backends) or 'none'))
+        served = backend.transport if isinstance(backend, AccountedModelBackend) else backend
+        kind = getattr(getattr(served, 'binding', None), 'kind', None)
+        if kind != 'lab':
+            raise ValueError(f'Lab {lab!r} cannot serve backend {backend_id!r}: it is '
+                             + (f'declared with kind {kind!r}' if kind is not None else f'a {type(served).__name__}')
+                             + ', and only a backend declared with kind "lab" takes its transport from a Lab')
+        served.serve(transport, served_by=f'Lab {lab!r}')
+
     def _register_nested_environment(self, environment, active):
         """Remember the exact output of successful local or upstream delegation."""
         if any(not re.fullmatch(r'RSICOMPOSER_NESTED_MODEL_TOKEN_[0-9A-F]{32}', name)

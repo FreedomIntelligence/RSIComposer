@@ -66,6 +66,9 @@ class ApplicationConfig:
         for key, backend in self.backends.items():
             if key != backend.backend_id or not is_serving_kind(backend.kind):
                 raise ValueError('Invalid backend configuration')
+            if backend.kind == 'lab' and (backend.endpoint is not None or backend.credential_env is not None):
+                raise ValueError(f'backends.{key} has kind "lab": a mounted Lab serves it in process, '
+                                 'so remove endpoint and credential_env')
         for model in self.roles.values():
             if model.backend_id not in self.backends:
                 raise ValueError('Model refers to an unknown backend')

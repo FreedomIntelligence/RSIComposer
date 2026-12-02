@@ -4,7 +4,7 @@ import threading
 
 from rsicomposer.loops.contracts.model_service import ModelRef
 from rsicomposer.runtime.models.accounting import AccountedModelBackend
-from rsicomposer.runtime.models.activation import validate_activation_route
+from rsicomposer.runtime.models.activation import serving_activator, validate_activation_route
 
 
 def validate_model_route(context, model):
@@ -80,6 +80,9 @@ class HostModelSession:
         if backend is None:
             raise PermissionError('Prepared model cannot introduce an unregistered backend')
         validate_activation_route(backend, base, model, prepared=prepared)
+
+    def model_activator(self, model):
+        return serving_activator(self.backends.get(model.backend_id), model)
 
     def authorize_prepared_model(self, model):
         """Extend admission at a host checkpoint after preparation was confirmed."""

@@ -205,6 +205,16 @@ def prepare_nested_models(access, child_budget, call_id, host_config, version, l
             binding = getattr(raw, 'binding', None)
             if binding is None or binding.kind == 'mock':
                 continue
+            if binding.kind == 'lab':
+                # Lab-held weights have no network route to delegate. The child declares the same
+                # backend and its own Lab serves it, so only refs named by the run config exist there.
+                if (candidate_model is not None and candidate_model.backend_id == backend_id
+                        and asdict(candidate_model) not in host_config['application'].get('roles', {}).values()):
+                    raise PermissionError(
+                        f'Nested candidate model {candidate_model.model_id}@{candidate_model.revision} is held by '
+                        f'the Lab that serves backend {backend_id!r} (kind lab) in this run. A child run builds '
+                        'its own Labs and cannot reach those weights; evaluate the model in this run')
+                continue
             selected = tuple(dict.fromkeys(model for model in models.values() if model.backend_id == backend_id))
             if not selected:
                 continue

@@ -275,6 +275,8 @@ class ResearchMemoryState:
 def method_state_factory(context, decision):
     if getattr(context, 'controller_host', None) is not None:
         from rsicomposer.host.lifecycle import ControllerHostState
+        # Restore order: Labs first, so a Lab-served backend holds its models again
+        # before the Controller Host repeats the activation of admitted ones.
         return {'lab_execution': LabGroupState(context.lab_execution),
                 'execution': HostExecutionStateAdapter(context.host_execution),
                 'decision': ControllerHostState(context.controller_host)}

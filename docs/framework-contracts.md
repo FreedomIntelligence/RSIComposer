@@ -73,6 +73,30 @@ each component must implement. Import public types from `rsicomposer.api`.
   Lab provider reaches it by alias for `host.admit_model` and does not call it
   while an operation of a stateful Lab is running. A bare `LabExecution`
   cannot offer admission.
+- A Lab that holds weights in its own engine can serve a Host backend from it.
+  Declare the backend with `kind = "lab"` (no endpoint) and call
+  `context.serve_backend(backend_id, transport)` in the Lab factory, so a rebuilt
+  Lab serves it again on resume and restore. The transport implements
+  `generate(request) -> GenerationResponse`: it maps `request.model` to weights,
+  for example `revision` to an adapter, and raises for a ref it does not hold.
+  `count_tokens(request)`, `validate_activation_route(base, model, *, prepared)`,
+  `activate(result, *, idempotency_key)` and the `supports_tool_calling` and
+  `supports_response_schema` flags are optional and used when present; the Host
+  reads nothing else from the transport.
+  The Lab then exports models as `ModelRef(backend_id, model_id, revision)`. The
+  Host still accounts each call, debits `budget.model_calls`, journals the
+  request, response or error and applies admission; the Lab supplies only the
+  transport and keeps ownership of its engine. Only a `lab` backend can be
+  served, once per run, by a Lab mounted through the Registry or a
+  `MethodDefinition`; another kind or a second Lab is refused with an error that
+  names the backend, so a Lab cannot replace or intercept another backend. Until
+  a Lab serves it, a call raises `ModelTransportError`. The Host calls the
+  transport from Controller decisions and checkpoint boundaries, outside the
+  Lab's operation lock, so it must tolerate a running operation of its own Lab.
+  A `lab` backend is never delegated to a nested run: the child declares the same
+  backend and its own Lab serves the refs the run config names. A model trained
+  in the parent exists only in the parent's Lab, and starting a child whose
+  Controller model is such a ref fails with `PermissionError`.
 - The Controller's read-only `lab_catalog.describe()` uses installed names.
   Bare Labs need no group attributes. A grouped provider can expose
   `catalog_metrics()` mapping aliases to primary metrics (or `None`); requesting
@@ -130,7 +154,13 @@ name only `decision_maker` and match the version's model, whether it is register
 by the learner or supplied directly. Its artifact list is provenance, not a patch
 for arbitrary components. The model service checks
 whether its backend can address the exact `ModelRef` before deployment and verifies
-the route again after the activator returns that ref. A backend with special routing
+the route again after the activator returns that ref. The activator is
+`ModuleAssembly.controller_activator` when the assembly supplies one. Otherwise it
+is the Host backend that will serve the model, when its transport implements
+`activate(result, *, idempotency_key)`: return `result.model` once the weights are
+ready, raise `ModelActivationPending` while they are not, and treat a repeated key
+as the same operation. A real result with neither is refused.
+A backend with special routing
 rules implements `validate_activation_route(base, model, *, prepared)`; return `None`
 or raise without deploying or granting access. A plain model-ID-only endpoint cannot
 serve two revisions under the same request name. Parent-delegated pins remain binding.
@@ -142,7 +172,7 @@ for the model, and `decision_maker` or `actor`. The Host asks the Lab's
 `export_model(model_id)` and returns a failed receipt, queueing nothing, unless
 `role` is in `candidate.affected_roles`, the model's backend is a Host backend,
 the route and delegated pins pass the checks above, and a real (not simulated)
-result has an activator (`ModuleAssembly.controller_activator`). An accepted
+result has an activator as described above. An accepted
 receipt carries `model` (`backend_id`, `model_id`, `revision`), `role`, `simulated`
 and `status`. `pending` means queued: at the next checkpoint boundary, before the
 Controller's next decision, the Host activates the model under the key
@@ -161,7 +191,10 @@ extend a nested run's pins; a Controller change still goes through
 that omit `host.admit_model` block it. Queued and admitted models are Controller
 Host state: durable resume and snapshot restore validate each record, repeat the
 activation call under its key and authorize again, and an activation in flight
-forbids a portable snapshot. The grant extends a Host model session or accounted
+forbids a portable snapshot. Registered methods restore Lab state before Controller
+Host state, so a Lab-served backend holds its models again when that call arrives;
+a custom `state_factory` must keep the same order.
+The grant extends a Host model session or accounted
 backend; without one the model service does not filter by `ModelRef`, so only the
 backend's own routing refuses an unadmitted model. A model call inside `decide()`
 is not journaled like a Lab receipt: it is repeated if the run stops before that

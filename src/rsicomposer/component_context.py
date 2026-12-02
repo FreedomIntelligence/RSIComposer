@@ -265,3 +265,5 @@ class LabContext(_ComponentContext):
         self.nested_manifest = owner.nested_manifest
         self.nested_run = lambda: nested_run(owner, self)
         self.controller_learning = lambda: controller_learning(owner)
+        # A Lab lives for the whole run, so only a Lab may hold the transport of a `lab` backend.
+        self.serve_backend = partial(owner._model_access.serve_backend, alias)

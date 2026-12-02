@@ -18,6 +18,21 @@ def validate_activation_route(backend, base: ModelRef, model: ModelRef, *, prepa
         raise TypeError('validate_activation_route must return None or raise')
 
 
+def serving_activator(target, model: ModelRef):
+    """Find the activation port of the Host backend that serves model, or None.
+
+    target is what the Host routes the model through: a model session, an
+    accounted backend or a bare transport. The wrappers forward the lookup with
+    model_activator(model); a transport is its own activator when it implements
+    activate(result, *, idempotency_key), the ModelActivator contract. This is
+    read-only: finding the port neither deploys nor grants access.
+    """
+    forward = optional_method(target, 'model_activator')
+    if forward is not None:
+        return forward(model)
+    return target if optional_method(target, 'activate') is not None else None
+
+
 def prepare_model_activation(result, activator, *, idempotency_key: str) -> ModelRef:
     """Confirm availability independently of changing a policy's role binding."""
     if activator is None:

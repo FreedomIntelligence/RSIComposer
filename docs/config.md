@@ -55,8 +55,8 @@ This example runs the method template, so it needs
 
 | Field | Default | Meaning |
 | --- | --- | --- |
-| `kind` | — | `openai_chat_completions`, `anthropic_messages`, `chat_completions` (generic compatible servers), `vllm`, `sglang`, `http`, or `mock` |
-| `endpoint` | — | API root (normally ending in `/v1`); leave off `/chat/completions` or `/messages` |
+| `kind` | — | `openai_chat_completions`, `anthropic_messages`, `chat_completions` (generic compatible servers), `vllm`, `sglang`, `http`, `mock`, or `lab` (served in process by a mounted Lab) |
+| `endpoint` | — | API root (normally ending in `/v1`); leave off `/chat/completions` or `/messages`. Not allowed for `lab`. |
 | `engine_version` | — | Required for `sglang`. The adapter checks the exact version reported by the server before serving requests. |
 | `credential_env` | — | Name of the environment variable that holds the API key. Never put the key itself in the config. |
 | `timeout_seconds` | 60 | Request timeout |
@@ -129,6 +129,26 @@ token counter required by methods that use a provider tokenizer for hard
 limits. Use `chat_completions` for compatible endpoints that expect the older
 `max_tokens` option. Credentials are read at runtime, and nested runs use
 temporary host gateway tokens for delegated calls.
+
+A `lab` backend has no endpoint and no credential. The Lab that holds the
+weights in its own engine, such as an adapter it has just trained, serves it
+for the whole run:
+
+```toml
+[backends.engine]
+kind = "lab"
+
+[roles.actor]
+backend_id = "engine"
+model_id = "your-base-model"
+revision = "base"
+```
+
+Either role may point at it. The host accounts and budgets these calls like any
+other backend; what a `revision` means is up to the serving Lab. Calls fail
+until a mounted Lab serves the backend, and a nested run gets its own from its
+own Lab rather than the parent's. See
+[framework contracts](framework-contracts.md#assemble-components-without-starting-work).
 
 ### `framework`
 

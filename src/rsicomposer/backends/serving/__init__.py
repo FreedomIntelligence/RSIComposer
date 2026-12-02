@@ -16,7 +16,7 @@ def is_native_serving_kind(kind):
 
 
 def is_serving_kind(kind):
-    return kind in ('chat_completions', 'http', 'mock', 'openai_chat_completions', 'anthropic_messages') or is_native_serving_kind(kind)
+    return kind in ('chat_completions', 'http', 'mock', 'lab', 'openai_chat_completions', 'anthropic_messages') or is_native_serving_kind(kind)
 
 
 def build_serving_backend(binding, *, models=(), native=False, gateway=False, **options):
@@ -37,6 +37,9 @@ def build_serving_backend(binding, *, models=(), native=False, gateway=False, **
         return factory(binding, models=dict(models), **options)
     if kind == 'mock':
         return MockModelBackend()
+    if kind == 'lab':
+        from .lab_served import LabServedBackend
+        return LabServedBackend(binding)
     if kind == 'anthropic_messages':
         from .anthropic import AnthropicMessagesBackend
         return AnthropicMessagesBackend(binding)
