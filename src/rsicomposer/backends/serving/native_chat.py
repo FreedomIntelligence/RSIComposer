@@ -8,7 +8,7 @@ from dataclasses import replace
 from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
-from .chat_completions import RemoteModelBackend
+from .chat_completions import RemoteModelBackend, _merge_thinking
 from .responses import parse_tool_response
 from rsicomposer.loops.contracts.model_service import (
     GenerationResponse, ModelResponseError, ModelTransportError, TokenUsage,
@@ -41,10 +41,7 @@ class NativeChatBackend(RemoteModelBackend):
         self._aliases = {}  # Historical pins survive release/removal of active bindings.
         self._bindings_lock = threading.RLock()
         self.generation_options = json.loads(json.dumps(generation_options or {}, allow_nan=False))
-        if binding.enable_thinking is not None:
-            kwargs = self.generation_options.setdefault('chat_template_kwargs', {})
-            if kwargs.setdefault('enable_thinking', binding.enable_thinking) is not binding.enable_thinking:
-                raise ValueError('Conflicting native enable_thinking settings')
+        _merge_thinking(self.generation_options, binding.enable_thinking)
         if set(self.generation_options) & {'model', 'messages', 'stream'}:
             raise ValueError('Native options cannot override request identity/messages/stream')
         if 'max_completion_tokens' in self.generation_options:
@@ -124,14 +121,16 @@ class NativeChatBackend(RemoteModelBackend):
         return self.generate_with_response_observer(request, None)
 
     def _generation_payload(self, request):
-        if request.model.backend_id != self.binding.backend_id:
-            raise ValueError('Generation request does not match this backend')
+        self._validate_request(request)
         alias = self._alias(request.model)
         payload = {'max_tokens': request.max_output_tokens}
         if self.binding.json_mode and not request.tools:
             payload['response_format'] = {'type': 'json_object'}
         payload.update(self.generation_options)
+        _merge_thinking(payload, request.enable_thinking)
         payload.update(request.sampling_options())
+        if request.enable_thinking is not None and request.temperature == 0 and request.seed is None:
+            payload.pop('seed', None)  # An explicitly configured greedy request omits the sampler seed.
         if request.tools:
             conflicts = {'response_format', 'structured_outputs', 'guided_json', 'guided_regex',
                          'guided_grammar', 'tools', 'tool_choice', 'parallel_tool_calls'} & self.generation_options.keys()
@@ -146,8 +145,10 @@ class NativeChatBackend(RemoteModelBackend):
             payload['response_format'] = {'type': 'json_schema', 'json_schema': {
                 'name': 'rsicomposer_decision', 'strict': True,
                 'schema': self.native_response_schema(request.response_schema)}}
-        payload['max_tokens'] = min(request.max_output_tokens,
-                                   self.generation_options.get('max_tokens', request.max_output_tokens))
+        limit = self.generation_options.get('max_tokens', request.max_output_tokens)
+        if request.enable_thinking is not None and request.max_output_tokens > limit:
+            raise ValueError('Requested output cap exceeds native max_tokens')
+        payload['max_tokens'] = min(request.max_output_tokens, limit)
         payload.update(model=alias, messages=request.chat_messages(), stream=False)
         return payload
 
@@ -238,7 +239,7 @@ class NativeChatBackend(RemoteModelBackend):
         generation = self._generation_payload(request)
         payload = {'model': generation['model'], 'messages': generation['messages'],
                    'add_generation_prompt': True, 'return_token_strs': False,
-                   'chat_template_kwargs': self.generation_options.get('chat_template_kwargs', {})}
+                   'chat_template_kwargs': generation.get('chat_template_kwargs', {})}
         for key in ('tools', 'chat_template'):
             if key in generation:
                 payload[key] = generation[key]

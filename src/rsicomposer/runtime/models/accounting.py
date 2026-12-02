@@ -104,7 +104,7 @@ class AccountedModelBackend:
                  else list(request.tools))
         kwargs = {'tools': tools} if tools else {}
         tokens = self.tokenizer.apply_chat_template(request.chat_messages(), tokenize=True,
-            add_generation_prompt=True, enable_thinking=False, **kwargs)
+            add_generation_prompt=True, enable_thinking=request.enable_thinking is True, **kwargs)
         # Transformers 5 returns BatchEncoding (a Mapping, not a dict). Its
         # length counts fields, usually 2, rather than prompt tokens.
         return len(tokens['input_ids'] if isinstance(tokens, Mapping) else tokens)
@@ -183,6 +183,8 @@ class AccountedModelBackend:
             raise ValueError('Token counter must return a nonnegative integer')
         if self.max_input_tokens is not None and count > self.max_input_tokens:
             raise ValueError('Complete request exceeds configured model input limit')
+        build_payload = getattr(self.transport, '_generation_payload', None)
+        wire_request = build_payload(request) if callable(build_payload) else None
         with self.lock:
             # Different accounted clients sharing this host account reserve
             # under the same OS lock. A restart never reuses a call number.
@@ -204,7 +206,7 @@ class AccountedModelBackend:
             append(self.root / 'model_requests.jsonl', {'call': ident, 'at': time.time(), **attribution,
                 'response_attempt': response_attempt,
                 'input_tokens': count, 'token_count_mode': self.token_count_mode, 'request': asdict(request),
-                'wire_request': (self.transport._generation_payload(request) if callable(getattr(self.transport, '_generation_payload', None)) else None)})
+                'wire_request': wire_request})
         try:
             observer = getattr(self.transport, 'generate_with_response_observer', None)
             response = (observer(request, lambda wire: self._append('model_wire.jsonl', {

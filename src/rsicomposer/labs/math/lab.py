@@ -294,7 +294,7 @@ class MathLab:
         return self.runtime.run(domain_agent, problems, run)
 
     def ask_actor(self, problem, text, *, system=None, seed=None, temperature=0.0, top_p=None,
-                  max_output_tokens=None, raw_prompt=False, generate=None):
+                  max_output_tokens=None, enable_thinking=None, raw_prompt=False, generate=None):
         """One actor answer under the runtime's own generation parameters.
 
         Default: `text` is an instruction, sent as the system text and followed by the verifier's
@@ -306,7 +306,7 @@ class MathLab:
         else:
             prompt, system_text = problem.prompt, text + '\n\n' + problem.verifier.answer_format
         request = GenerationRequest('actor', self.actor, prompt, system=system_text,
-            temperature=temperature, top_p=top_p, seed=seed,
+            temperature=temperature, top_p=top_p, seed=seed, enable_thinking=enable_thinking,
             max_output_tokens=max_output_tokens or problem.max_output_tokens or self.max_output_tokens)
         return self.attempt(request, generate)
 
