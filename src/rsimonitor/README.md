@@ -92,15 +92,18 @@ inputs. The snapshot keeps a recent event window; the event log remains paged.
 
 ## Metrics and probes
 
-The overview plots comparable validation receipts by recorded iteration round,
-separating benchmarks and evaluation protocols. If several candidates were
-evaluated in one round, the chart labels the round's best candidate explicitly.
-The final held-out comparison shows the initial and selected versions separately.
+The overview plots validation receipts as an evaluation trend. Receipts form one
+series per benchmark, metric, evaluation protocol and model, and a series appears
+once it has at least three receipts. It is plotted by recorded round when its
+rounds strictly increase, and by evaluation order otherwise. A selector switches
+between series, and the plotted points are also available as a table. Held-out
+and selected-version results are shown beside the trend, with the initial and
+selected versions listed separately.
 
 To report the incumbent, emit `observe({"incumbent/search/accuracy": score}, step=version_step)`
 using `incumbent/<split>/<metric>`. Report step 0 for the initial version and
-emit a later point only when a measured candidate takes effect. Associate the
-point with its evaluation call so the dashboard can plot the recorded round.
+emit a later point only when a measured candidate takes effect. The incumbent
+series is plotted in version order.
 
 The metrics workspace ports native chart components from
 [SwanLab-Dashboard](https://github.com/SwanHubX/SwanLab-Dashboard). Sources live in

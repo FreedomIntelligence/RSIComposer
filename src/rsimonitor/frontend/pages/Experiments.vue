@@ -12,14 +12,17 @@
         <input v-model.trim="query" type="search" :placeholder="t('搜索实验')" :aria-label="t('搜索实验')">
       </div>
     </div>
-    <div v-if="query || status !== 'all' || store.compareIds.length" class="experiment-selection">
+    <div class="experiment-selection">
       <span class="muted num" aria-live="polite">{{ t('{p0} 条结果', {p0: matching.length}) }}</span>
-      <ActionButton v-if="store.compareIds.length" icon="git-compare-arrows" :disabled="store.compareIds.length < 2"
+      <ActionButton v-if="store.compareIds.length" class="primary" icon="git-compare-arrows" :disabled="store.compareIds.length < 2"
         :label="t('对比已选 {p0} 个', {p0: store.compareIds.length})" @click="navigate('compare')" />
       <button v-if="store.compareIds.length" type="button" class="ghost" :title="t('清除勾选')" :aria-label="t('清除勾选')"
         @click="store.compareIds.slice().forEach(id => toggleCompare(id, false))"><Icon name="x" /></button>
     </div>
-    <p v-if="!matching.length" class="empty-state">{{ t('没有匹配的实验') }}</p>
+    <div v-if="!matching.length" class="empty-state">
+      <p>{{ t('没有匹配的实验') }}</p>
+      <ActionButton class="reset-filters" icon="rotate-ccw" :label="t('重置筛选')" @click="query = ''; status = 'all'" />
+    </div>
     <section v-for="group in groups" :key="group.id" class="experiment-group">
       <SectionTitle v-if="groups.length > 1 || group.id !== 'unassigned'" :title="group.name" :count="group.runs.length" />
       <div class="table-wrap">
@@ -85,3 +88,6 @@ const groups = computed(() => {
   return [...map.values()].sort((a, b) => (a.id === 'unassigned') - (b.id === 'unassigned') || time(b.runs[0]) - time(a.runs[0]));
 });
 </script>
+<style scoped>
+.reset-filters { margin-top: 12px; }
+</style>

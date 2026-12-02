@@ -25,7 +25,7 @@
         <div class="rsi-editor-body">
           <section v-show="editorTab==='data'" id="chart-panel-data" role="tabpanel" aria-labelledby="chart-tab-data">
           <label>图表名称<input v-model="draft.name" required maxlength="160" placeholder="例如：训练质量与成本"></label>
-          <label>多序列显示<select v-model="draft.aggregate"><option value="both">每条序列 + 平均</option><option value="lines">仅每条序列</option><option value="mean">仅平均</option></select></label>
+          <ChoiceSelect v-model="draft.aggregate" label="多序列显示" :options="aggregateOptions" show-label inline />
           <p class="rsi-editor-help">同一指标按 series（如各 GPU、各 worker）上报时生效。</p>
           <label>分组<input v-model="draft.namespace" required maxlength="100" placeholder="例如：训练分析"></label>
           <fieldset><legend>Y 轴指标</legend>
@@ -36,20 +36,21 @@
           </section>
           <section v-show="editorTab==='axes'" id="chart-panel-axes" role="tabpanel" aria-labelledby="chart-tab-axes">
           <fieldset><legend>X 轴</legend>
-            <label>数据<select v-model="xSelection"><optgroup label="内置坐标"><option value="observation">观测序号</option><option value="step">上报步数</option><option value="elapsed_seconds">运行时间 / 秒</option><option value="timestamp">记录时间 / Unix 秒</option></optgroup><optgroup label="自定义指标"><option v-for="metric in metricKeys" :key="metric" :value="'metric:'+metric">{{ metric }}</option></optgroup></select></label>
-            <label v-if="draft.xAxis==='metric'">指标对齐<select v-model="draft.match"><option value="step">同一操作、同一步数</option><option value="previous">同一操作最近已上报的 X 值</option></select></label>
+            <ChoiceSelect v-model="xSelection" label="数据" :options="xOptions" show-label inline />
+            <ChoiceSelect v-if="draft.xAxis==='metric'" v-model="draft.match" label="指标对齐" :options="matchOptions" show-label inline />
             <p v-if="draft.xAxis==='metric'" class="rsi-editor-help">优先对齐同一次观测；分开记录时先报 X 再报 Y，不跨实验或操作配对，缺失 X 的点跳过。</p>
             <label>轴标题<input v-model="draft.xLabel" maxlength="120" placeholder="留空使用默认标题"></label>
-            <div class="rsi-axis-grid"><label>刻度<select v-model="draft.xScale"><option value="linear">线性</option><option value="log">对数</option></select></label><label>最小值<input v-model="draft.xMin" type="number" step="any" placeholder="自动"></label><label>最大值<input v-model="draft.xMax" type="number" step="any" placeholder="自动"></label></div>
+            <div class="rsi-axis-grid"><ChoiceSelect v-model="draft.xScale" label="刻度" :options="scaleOptions" show-label inline /><label>最小值<input v-model="draft.xMin" type="number" step="any" placeholder="自动"></label><label>最大值<input v-model="draft.xMax" type="number" step="any" placeholder="自动"></label></div>
           </fieldset>
           <fieldset><legend>Y 轴</legend>
             <label>轴标题<input v-model="draft.yLabel" maxlength="120" placeholder="留空显示指标数值"></label>
-            <div class="rsi-axis-grid"><label>刻度<select v-model="draft.yScale"><option value="linear">线性</option><option value="log">对数</option></select></label><label>最小值<input v-model="draft.yMin" type="number" step="any" placeholder="自动"></label><label>最大值<input v-model="draft.yMax" type="number" step="any" placeholder="自动"></label></div>
+            <div class="rsi-axis-grid"><ChoiceSelect v-model="draft.yScale" label="刻度" :options="scaleOptions" show-label inline /><label>最小值<input v-model="draft.yMin" type="number" step="any" placeholder="自动"></label><label>最大值<input v-model="draft.yMax" type="number" step="any" placeholder="自动"></label></div>
             <p v-if="draft.xScale==='log'||draft.yScale==='log'" class="rsi-editor-help">对数轴仅展示大于 0 的值。</p>
           </fieldset>
           </section>
           <section v-show="editorTab==='smoothing'" id="chart-panel-smoothing" role="tabpanel" aria-labelledby="chart-tab-smoothing">
-            <label>平滑算法<select v-model.number="draft.smoothing.id" @change="changeSmoothingMethod"><option v-for="method in SMOOTHING_METHODS" :key="method.id" :value="method.id">{{ method.name }}</option></select></label>
+            <ChoiceSelect :model-value="draft.smoothing.id" label="平滑算法" :options="smoothingOptions"
+              show-label inline @update:model-value="changeSmoothingMethod" />
             <p class="rsi-editor-help">{{ smoothingMethod.description }}</p>
             <template v-if="draft.smoothing.id!==0">
               <label>{{ smoothingMethod.parameter }}<div class="rsi-smoothing-inputs"><input v-model.number="draft.smoothing.value" :aria-label="smoothingMethod.parameter+'滑块'" type="range" :min="smoothingMethod.min" :max="smoothingMethod.max" :step="smoothingMethod.step"><input v-model.number="draft.smoothing.value" :aria-label="smoothingMethod.parameter" type="number" :min="smoothingMethod.min" :max="smoothingMethod.max" :step="smoothingMethod.step" required></div></label>
@@ -82,6 +83,7 @@
 <script setup>
 import {computed,ref,watch,onMounted,onBeforeUnmount,onDeactivated,shallowRef,nextTick} from 'vue';
 import Icon from './components/Icon.vue';
+import ChoiceSelect from './components/ChoiceSelect.vue';
 import ChartsDashboard from './swanboard/charts/ChartsDashboard.vue';
 import {SLMessages,installMessage} from './swanboard/components/message';
 import {SMOOTHING_METHODS} from './swanboard/charts/package/smooth.js';
@@ -92,8 +94,14 @@ const messages=ref(null),axis=ref('observation'),selected=ref([]),catalog=ref([]
 const preferences=ref({charts:{},opened:{},panels:[],overrides:{},removed:[]}),groups=ref([]),subscriptions=new Map();
 const chartDialog=ref(null),dialogTitle=ref(null),manageTrigger=ref(null),draft=ref(null),editingNew=ref(false),fromManager=ref(false),editorError=ref(''),metricQuery=ref('');
 const editorTabs=[{id:'data',label:'数据'},{id:'axes',label:'坐标轴'},{id:'smoothing',label:'平滑'}],editorTab=ref('data');
+const optionsOf=labels=>Object.entries(labels).map(([value,label])=>({value,label}));
+const aggregateOptions=optionsOf({both:'每条序列 + 平均',lines:'仅每条序列',mean:'仅平均'});
+const matchOptions=optionsOf({step:'同一操作、同一步数',previous:'同一操作最近已上报的 X 值'});
+const scaleOptions=optionsOf({linear:'线性',log:'对数'});
+const builtInAxes=optionsOf({observation:'观测序号',step:'上报步数',elapsed_seconds:'运行时间 / 秒',timestamp:'记录时间 / Unix 秒'});
+const smoothingOptions=SMOOTHING_METHODS.map(method=>({value:method.id,label:method.name}));
 const smoothingMethod=computed(()=>SMOOTHING_METHODS.find(method=>method.id===draft.value?.smoothing.id)||SMOOTHING_METHODS[0]);
-function changeSmoothingMethod(){draft.value.smoothing.value=smoothingMethod.value.defaultValue;}
+function changeSmoothingMethod(id){draft.value.smoothing.id=id;draft.value.smoothing.value=smoothingMethod.value.defaultValue;}
 function switchTab(event,id){
   if(!['ArrowLeft','ArrowRight','Home','End'].includes(event.key))return;
   event.preventDefault();const index=editorTabs.findIndex(tab=>tab.id===id);
@@ -101,6 +109,8 @@ function switchTab(event,id){
   editorTab.value=editorTabs[next].id;nextTick(()=>chartDialog.value?.querySelector('#chart-tab-'+editorTab.value)?.focus());
 }
 const metricKeys=computed(()=>availableMetrics(snapshots.value));
+const xOptions=computed(()=>[...builtInAxes.map(option=>({...option,group:'内置坐标'})),
+  ...metricKeys.value.map(metric=>({value:'metric:'+metric,label:metric,group:'自定义指标'}))]);
 const filteredMetricKeys=computed(()=>metricKeys.value.filter(key=>key.toLowerCase().includes(metricQuery.value.toLowerCase())));
 const allPanels=computed(()=>panelDefinitions(snapshots.value,preferences.value,axis.value));
 const xSelection=computed({get:()=>draft.value?.xAxis==='metric'?'metric:'+draft.value.xMetric:draft.value?.xAxis,

@@ -21,7 +21,10 @@ import {computed} from 'vue';
 import StatusBadge from './StatusBadge.vue';
 import {t, durationText} from '../app/i18n.js';
 import {stagesOf, stageResult, stageSeconds} from '../app/insight.js';
-const props = defineProps({run: {type: Object, required: true}, selected: {type: String, default: ''}});
+const props = defineProps({run: {type: Object, required: true}, selected: {type: String, default: ''}, limit: Number});
 defineEmits(['select']);
-const stages = computed(() => stagesOf(props.run));
+const stages = computed(() => {
+  const rows = stagesOf(props.run);
+  return props.limit > 0 ? rows.slice(-props.limit).reverse() : rows;
+});
 </script>
