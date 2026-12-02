@@ -667,8 +667,11 @@ class MetaRSILab(MathLab):
         """The reply to an authored request whose write-once file is absent (a stored reply always wins).
 
         A reply the Controller supplied for this binding is used exactly as if the Lab had decoded it, so it
-        passes the same cap and parse. Without one, the Lab still decodes it itself, until every Controller
-        authors its requests; only `gate_authored` refuses to, and reports what is missing instead."""
+        passes the same cap and parse. `prepare`, and a `propose` that uses the authoring protocol in a mode
+        whose Controller authors (every operator without the paper kernel; paper Harness and Model), never
+        decode: a missing reply is refused, naming its kind and binding. `gate_authored` reports what is
+        missing instead. Only a bare `propose`, and paper Data (until its Controller authors), still decode
+        here, with the same weights and decode."""
         supplied = self._authoring['supplied'].get(binding) if self._authoring is not None else None
         if supplied is not None:
             if supplied['kind'] != kind:
@@ -676,7 +679,14 @@ class MetaRSILab(MathLab):
             return supplied['response']
         if self._authoring is not None and self._authoring['probe']:
             raise _AuthoringNeeded(kind, binding, item)
+        if self._authoring is not None and self._authoring['required']:
+            raise LabToolError(f'The Controller authors this request: supply the authored {kind} reply for binding '
+                               f'{binding}')
         return self._policy_completion(candidate, messages, round_number)
+
+    def _controller_authors(self, operator):
+        """Whether the model-driven Controller authors this operator's requests (paper Data: not yet)."""
+        return self.model_driven and (self.paper_kernel is None or operator in ('harness', 'model'))
 
     def _authored_summary(self):
         """Per supplied binding, the digest of the reply the Lab stored; a differing earlier reply superseded it."""
@@ -712,7 +722,9 @@ class MetaRSILab(MathLab):
             raise LabToolError('Invalid prepare_id')
         prepared = self._prepared(request, args['prepare_id']) if 'prepare_id' in args else None
         self._authoring = {'supplied': supplied, 'present': 'authored' in args, 'prepared': prepared,
-                           'probe': call.name == 'gate_authored'}
+                           'probe': call.name == 'gate_authored',
+                           'required': call.name == 'prepare' or (
+                               call.name == 'propose' and self._controller_authors(request['operator']))}
         try:
             if call.name == 'prepare':
                 return self._prepare(call, request)

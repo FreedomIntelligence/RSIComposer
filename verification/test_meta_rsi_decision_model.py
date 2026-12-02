@@ -20,9 +20,9 @@ KEEP = ('rewrite_scheduler', {'action': 'keep'})
 # Data then Model select a trained adapter; it then routes one Harness step and reviews the scheduler.
 TRAIN_THEN_HARNESS = [('route', loop.DATA_MODEL), ('domain:data', {'tasks': []}), ('domain:model', loop.MODEL_PROPOSAL),
                       ('route', loop._routed('harness')), ('domain:harness', GUIDANCE), KEEP]
-# seed, baseline, diagnose, propose data, propose model, search, validation, diagnose: the adapter is the
-# working candidate and no decision has needed it yet.
-STEPS_UNTIL_ADAPTER_IS_CURRENT = 8
+# seed, baseline, diagnose, prepare data, propose data, prepare model, propose model, search, validation, diagnose:
+# the adapter is the working candidate and no decision has needed it yet.
+STEPS_UNTIL_ADAPTER_IS_CURRENT = 10
 
 
 def _probe(model, **changes):
@@ -61,7 +61,13 @@ class DecisionModelTests(unittest.TestCase):
 
     def decisions(self):
         """(request role, the weights that answered) for each decision call the engine served."""
-        return [(kind, weights) for kind, _, _, weights, _ in self.actor.requests if not kind.startswith('domain:')]
+        return [(kind, weights) for kind, _, _, weights, _ in self.actor.requests
+                if not kind.startswith(('domain:', 'diagnose:'))]
+
+    def authored(self):
+        """(request kind, the weights that answered) for each proposal request the Controller authored."""
+        return [(kind, weights) for kind, _, _, weights, _ in self.actor.requests
+                if kind.startswith(('domain:', 'diagnose:'))]
 
     def test_lab_backend_refuses_every_revision_the_host_has_not_activated(self):
         probe = [('route', {'action': 'stop'})]  # the reply to each direct call below that the Lab serves
@@ -106,10 +112,12 @@ class DecisionModelTests(unittest.TestCase):
             self.assertEqual(app.run(wait_for_jobs=True).status, 'finished')
             self.assertEqual(self.decisions()[2:], [('route', adapter), ('rewrite_scheduler', adapter)])
             self.assertEqual(json.loads(models.generate(_probe(replace(BASE, revision=adapter))).text), {'action': 'stop'})
-            # The Host journaled every call, refused or not, as the Controller's.
+            # The Host journaled every call, refused or not, as the Controller's: its decisions and the proposal
+            # requests it authored (Data, Model and Harness), and the probes above.
             requests = _journal(self.root, 'model_requests.jsonl')
             self.assertEqual({row['component'] for row in requests}, {'controller'})
-            self.assertEqual(len(requests), len(self.decisions()) + len(refused) + 11)
+            self.assertEqual(len(self.authored()), 3)
+            self.assertEqual(len(requests), len(self.decisions()) + len(self.authored()) + len(refused) + 11)
             self.assertEqual(len(_journal(self.root, 'model_errors.jsonl')), len(refused) + 11)
 
     def test_one_admission_serves_every_candidate_that_shares_the_adapter(self):
@@ -138,14 +146,31 @@ class DecisionModelTests(unittest.TestCase):
                 ('model_meta', model['candidate'], vars(replace(BASE, revision=adapter)),
                  'same-pinned-target-greedy-no-thinking-768-v1')])
             self.assertEqual(len({row['request_sha256'] for row in report['policy_decisions']}), 3)
+            # Each proposal request was authored with its parent's weights: the base for Data (from the seed) and
+            # for Model (from the staged Data candidate), the admitted adapter for Harness (from the trained one).
+            authored = report['authored_calls']
+            self.assertEqual([(row['operator'], row['kind'], row['candidate'], row['model']['revision'])
+                              for row in authored], [
+                ('data', 'proposal', report['initial'], 'base'), ('model', 'proposal', model['parent'], 'base'),
+                ('harness', 'proposal', model['candidate'], adapter)])
+            self.assertEqual(self.authored(),
+                             [('domain:data', None), ('domain:model', None), ('domain:harness', adapter)])
+            self.assertEqual(len({row['binding'] for row in authored}), 3)
+            self.assertTrue(all(row['stored'] and row['decode'] == 'same-pinned-target-greedy-no-thinking-768-v1'
+                                for row in authored))
             # Those are exactly the calls the Host journaled for the Controller, with the fixed decode settings.
             journal = _journal(self.root, 'model_requests.jsonl')
-            self.assertEqual([(row['component'], row['request']['model']) for row in journal],
+            sent = {row['request_sha256'] for row in authored}
+            calls = [[row for row in journal if (digest(row['request']['messages']) in sent) == side]
+                     for side in (False, True)]
+            self.assertEqual([(row['component'], row['request']['model']) for row in calls[0]],
                              [('controller', row['model']) for row in report['policy_decisions']])
+            self.assertEqual([(row['component'], row['request']['model'], row['request']['seed']) for row in calls[1]],
+                             [('controller', row['model'], row['round']) for row in authored])
             self.assertEqual({(row['request']['role'], row['request']['temperature'], row['request']['enable_thinking'],
                                row['request']['max_output_tokens']) for row in journal},
                              {('decision_maker', 0.0, False, 768)})
-            self.assertEqual([row['request']['seed'] for row in journal],
+            self.assertEqual([row['request']['seed'] for row in calls[0]],
                              [row['round'] for row in report['policy_decisions']])
             # A decision the log already holds is never recorded a second time.
             recorded = self.policy.s['policy_log'][-1]
@@ -154,7 +179,7 @@ class DecisionModelTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'already recorded a decision for this exact request'):
                 self.policy.decide(None)
             self.assertEqual(self.policy.s['policy_log'][-1], recorded)
-            self.assertEqual(len(_journal(self.root, 'model_requests.jsonl')), 3)
+            self.assertEqual(len(_journal(self.root, 'model_requests.jsonl')), 6)
 
     def test_durable_resume_mid_term_keeps_the_admitted_adapter_callable(self):
         with self.start(TRAIN_THEN_HARNESS, durable=True) as app:
@@ -186,7 +211,8 @@ class DecisionModelTests(unittest.TestCase):
 
     def test_decide_repeated_from_its_checkpoint_repeats_the_call_and_keeps_one_record(self):
         drifted = '{"action": "stop"}'  # a repeat that does not decode the same text, as a sampled model could
-        with self.start([('route', loop.DATA_MODEL), ('domain:data', {'tasks': []}), ('route', drifted)]) as app:
+        # `prepare data` calls no model: the Data request is authored only once its brief comes back.
+        with self.start([('route', loop.DATA_MODEL), ('route', drifted)]) as app:
             app.run(wait_for_jobs=True, max_decision_steps=3)  # seed, baseline, diagnosis
             checkpoint, windows = self.policy.state(), []
             decide = type(self.policy).decide
@@ -196,7 +222,7 @@ class DecisionModelTests(unittest.TestCase):
                 return decide(policy, window)
 
             with patch.object(type(self.policy), 'decide', capture):
-                app.run(wait_for_jobs=True, max_decision_steps=1)  # the route call, then `propose data`
+                app.run(wait_for_jobs=True, max_decision_steps=1)  # the route call, then `prepare data`
             recorded, = self.policy.state()['policy_log']
             self.assertEqual((recorded['phase'], recorded['outcome']['accepted']), ('model_route', True))
             # What continuing from the last checkpoint does when that step was never saved: restore, decide again.

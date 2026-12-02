@@ -51,13 +51,15 @@ class ModelMetaRSIController(MetaRSIController):
         self.scheduler = _scheduler(config)
         # admitted: adapters the Host admitted for decision calls, by the Lab's model ID. released: the latest
         # release claim put to the Lab's `confirm_release` gate, and whether the Lab confirmed it (paper kernel).
+        # authoring: the proposal being authored (its request, the Lab's brief and the replies so far);
+        # authoring_log: one record per authored model call.
         self.s.update(staged=None, operator_policies=seed_operators(self.profiles), policy_log=[],
                       last_released=None, declined_route=None, rewritten=[], rewrite_operator=None,
                       program=[], program_invalidations=[], program_stop=None, vertical_directive=None,
-                      capability_epoch=0, admitted={}, released=None)
+                      capability_epoch=0, admitted={}, released=None, authoring=None, authoring_log=[])
 
     def required_operations(self):
-        return (*super().required_operations(), 'reflect.build_candidate',
+        return (*super().required_operations(), 'reflect.build_candidate', 'math.prepare',
                 *(('math.compare', 'math.confirm_release') if self.paper_kernel else ()))
 
     def required_lab_bindings(self):
@@ -171,14 +173,33 @@ class ModelMetaRSIController(MetaRSIController):
             return None
         return s['initial']
 
+    def _acting_model(self, candidate):
+        """The weights `candidate` acts with, as `(model, None)`, or `(None, admission)` while it cannot act yet.
+
+        The base answers for a candidate without an adapter. An adapter is admitted by
+        the Host once, the first time it has to act: that request is the returned
+        Decision, and the caller runs again after it.
+        """
+        s = self.s
+        base, weights = self.context.roles['decision_maker'], s['candidate_data'][candidate]['model']
+        if weights is not None and weights not in s['admitted']:
+            return None, self._send('admit_model', 'host.admit_model', lab='math', model=weights, role='decision_maker')
+        return (base if weights is None else ModelRef(**s['admitted'][weights])), None
+
+    def _generate(self, model, messages, seed):
+        """One call to the model under improvement with the fixed decode; returns the text and the seconds taken."""
+        started = monotonic()
+        text = self.context.models.generate(GenerationRequest(
+            'decision_maker', model, '', messages=tuple(messages), max_output_tokens=POLICY_MAX_NEW_TOKENS,
+            temperature=0., seed=seed, enable_thinking=False)).text
+        return text, max(0., monotonic() - started)
+
     def _request_policy(self, window, phase, request):
         """Author one decision with the model under improvement and act on it.
 
-        The acting weights are the working candidate's, as the Lab reported them.
-        An adapter is admitted by the Host once, the first time it has to act;
-        that request is the returned Decision and this call is made again after it.
-        A decide() repeated before its checkpoint repeats the model call; the
-        decode is greedy and the log takes one record per request.
+        The acting weights are the working candidate's, as the Lab reported them
+        (see _acting_model). A decide() repeated before its checkpoint repeats the
+        model call; the decode is greedy and the log takes one record per request.
         """
         from .model_policy import PolicyRequest, run_policy
         s = self.s
@@ -194,10 +215,9 @@ class ModelMetaRSIController(MetaRSIController):
         if actor is None:
             audit['error'] = 'Scheduler review requires the actual released candidate'
         else:
-            base, weights = self.context.roles['decision_maker'], s['candidate_data'][actor]['model']
-            if weights is not None and weights not in s['admitted']:
-                return self._send('admit_model', 'host.admit_model', lab='math', model=weights, role='decision_maker')
-            model = base if weights is None else ModelRef(**s['admitted'][weights])
+            model, admission = self._acting_model(actor)
+            if admission is not None:
+                return admission
             audit.update(actor_candidate_id=actor, model=asdict(model), decode=POLICY_DECODE,
                          request_sha256=digest(args))
             if any(row.get('request_sha256') == audit['request_sha256'] for row in s['policy_log']):
@@ -208,11 +228,7 @@ class ModelMetaRSIController(MetaRSIController):
                 from .kernel_evidence import operator_card
                 messages[0]['content'] += '\nHost operator contracts: ' + json.dumps(
                     [operator_card(op).wire() for op in OPERATORS], sort_keys=True)
-            started = monotonic()
-            response = self.context.models.generate(GenerationRequest(
-                'decision_maker', model, '', messages=tuple(messages), max_output_tokens=POLICY_MAX_NEW_TOKENS,
-                temperature=0., seed=args['round'], enable_thinking=False)).text
-            elapsed = max(0., monotonic() - started)
+            response, elapsed = self._generate(model, messages, args['round'])
             outcome = run_policy(checked, response)
             if outcome.get('accepted') is True and run_policy(checked, json.dumps(outcome['proposal'])) != outcome:
                 raise ValueError('MetaRSI decision did not survive strict policy revalidation')
@@ -245,6 +261,8 @@ class ModelMetaRSIController(MetaRSIController):
     def _advance_campaign(self, window):
         from .model_policy import compile_operator_request, compile_route_request, program_step_invalidator
         s, term = self.s, self.s['term']
+        if s['authoring'] is not None:
+            return self._author()  # A proposal prepared before the Host admitted its parent's adapter.
         if term['stage'] == 'cross_term':
             if not term.get('meta_reviewed'):
                 request = self._schedule_request()
@@ -304,11 +322,127 @@ class ModelMetaRSIController(MetaRSIController):
             s['term']['phase_ledger']['horizontal']['spent'] += step['step_budget']
         s['cycle'].append(operator)
         policy = s['operator_policies'][operator]
-        return self._send('propose', 'math.propose', parent=parent, operator=operator, round=s['spent'],
-                          profile=policy['profile'], strategy=policy['instruction'],
-                          **({'program_step': step, 'capability_epoch': s['capability_epoch'],
-                              'transition_guidance': self.scheduler['transition_guidance']}
-                             if self.paper_kernel else {}))
+        request = {'parent': parent, 'operator': operator, 'round': s['spent'], 'profile': policy['profile'],
+                   'strategy': policy['instruction'],
+                   **({'program_step': step, 'capability_epoch': s['capability_epoch'],
+                       'transition_guidance': self.scheduler['transition_guidance']} if self.paper_kernel else {})}
+        if self.paper_kernel and operator == 'data':
+            # Paper Data still decodes its reviews, diagnosis, proposal and revisions inside the Lab's `propose`.
+            return self._send('propose', 'math.propose', **request)
+        # The Lab prepares the proposal (its one rollout, if any) and returns the brief this Controller authors
+        # the proposal's model requests from; `propose` then carries the replies.
+        s['authoring'] = {'request': request, 'brief': None, 'replies': {}, 'optional': []}
+        split = 'train' if operator == 'data' else 'search' if self.paper_kernel and operator == 'harness' else None
+        return self._send('prepare', 'math.prepare', **request, **({'split': split} if split else {}))
+
+    def _author(self):
+        """Author the prepared proposal's model requests with its parent's weights, then send `propose`.
+
+        The requests are built from the Lab's brief alone (authoring.py) and run in the
+        order the Lab consumes them: per paper Harness shard a diagnosis and then, if the
+        diagnosis parses, a proposal; for a paper Model diagnosis then proposal; otherwise
+        one proposal, when the Lab will ask for one. The Lab caps, parses and gates each
+        reply again under its own bounds and stores it write-once (the first writer wins).
+        A decide() repeated before its checkpoint repeats these calls.
+        """
+        from . import authoring
+        s, job = self.s, self.s['authoring']
+        brief, request = job['brief'], job['request']
+        model, admission = self._acting_model(request['parent'])
+        if admission is not None:
+            return admission
+        op, seed = request['operator'], request['round']
+
+        def ask(kind, binding, messages, *, optional=False):
+            if binding in job['replies'] or any(row['binding'] == binding for row in s['authoring_log']):
+                raise ValueError('MetaRSI already recorded an authored reply for this binding')
+            response, elapsed = self._generate(model, messages, seed)
+            s['authoring_log'].append({
+                'term': s['term']['index'], 'round': seed, 'candidate': request['parent'], 'operator': op,
+                'prepare_id': brief['prepare_id'], 'binding': binding, 'kind': kind, 'model': asdict(model),
+                'decode': POLICY_DECODE, 'request_sha256': digest(messages),
+                'response_sha256': digest(authoring.cap_response(kind, response)), 'elapsed_seconds': elapsed})
+            # The calls replace work the Lab operation's own time used to cover: charge the same ledgers.
+            s['term']['task_operations'].append({'operation': 'models.generate', 'phase': 'author',
+                'elapsed_seconds': elapsed, 'subsplit': None, 'evaluated_items': 0,
+                'input_tokens_reported_samples': 0, 'output_tokens_reported_samples': 0,
+                'input_tokens': None, 'output_tokens': None})
+            if self.paper_kernel:
+                s['term']['phase_ledger']['horizontal']['seconds'] += elapsed
+            job['replies'][binding] = {'kind': kind, 'response': response}
+            if optional:
+                job['optional'].append(binding)
+            return response
+
+        context, optional = brief['context'], False
+        if op == 'data':
+            wanted = brief['fresh_original_failures'] > 0 and not brief['capacity_reached']
+            # The Lab first admits the verified recoveries; when they can fill the remaining capacity it asks
+            # for no proposal. Author it anyway (some may still be refused), and expect it may go unused.
+            recoveries = brief['fresh_blind_originals'] - brief['fresh_original_failures']
+            optional = recoveries >= context['remaining_capacity']
+        elif op == 'model':
+            wanted = context['data_count'] > 0 and context['data_fresh']  # Otherwise the Lab declines unasked.
+        else:
+            wanted = True
+        shards = brief['shards'] if self.paper_kernel and op == 'harness' else [None]
+        for shard in shards if wanted else ():
+            view, diagnosis = (shard['view'] if shard else None), None
+            if self.paper_kernel:
+                messages = authoring.diagnosis_messages(brief, request, view)
+                raw = ask('diagnosis', authoring.diagnosis_binding(messages, seed), messages)
+                diagnosis = authoring.diagnosis_record(brief, request, raw, view)
+                if shard is not None and not diagnosis['accepted']:
+                    continue  # An unaccepted shard diagnosis ends that shard: no proposal is asked for.
+            gap = ({'harness_shard': view, 'removable_entries': shard['removable_entries']} if shard else
+                   brief['public_gap'] if op == 'data' else None)
+            messages = authoring.domain_messages(brief, request, gap=gap, diagnosis=diagnosis)
+            ask('proposal', authoring.domain_binding(request, brief['train_protocol_id'], messages), messages,
+                optional=optional)
+        return self._send('propose', 'math.propose', **request, prepare_id=brief['prepare_id'],
+                          authored=deepcopy(job['replies']))
+
+    def _settle_authoring(self, receipt):
+        """Reconcile the authoring log with the replies the Lab stored for the proposal just made.
+
+        A reply the Lab already held for a binding wins (`authored_superseded`): the record adopts
+        the Lab's digest and keeps this call's as `superseded_response_sha256`. A reply the Lab
+        did not ask for (`authored_unused`) is recorded as not stored; that is expected only for
+        a reply authored as optional, or after a superseded reply changed the Lab's flow, and
+        otherwise Controller and Lab disagree about the proposal, so the run stops.
+        """
+        s, job = self.s, self.s['authoring']
+        s['authoring'] = None
+        if receipt.status != ExecutionStatus.COMPLETED:
+            return
+        data, replies = receipt.data, job['replies']
+        stored, superseded, unused = (data.get(key) for key in (
+            'authored_sha256', 'authored_superseded', 'authored_unused'))
+        if (data.get('prepare_id') != job['brief']['prepare_id'] or not isinstance(stored, dict)
+                or stored.keys() | set(unused) != replies.keys() or stored.keys() & set(unused)
+                or not set(superseded) <= stored.keys()):
+            raise ValueError('MetaRSI propose receipt does not account for the authored replies it was sent')
+        for row in s['authoring_log']:
+            binding = row['binding']
+            if row['prepare_id'] != job['brief']['prepare_id'] or binding not in replies or 'stored' in row:
+                continue
+            row['stored'] = binding in stored
+            if not row['stored']:
+                if binding not in job['optional'] and not superseded:
+                    raise ValueError('The Lab did not use an authored reply it requires: Controller and Lab '
+                                     'disagree about this proposal')
+            elif binding in superseded:
+                row.update(superseded_response_sha256=row['response_sha256'], response_sha256=stored[binding])
+            elif stored[binding] != row['response_sha256']:
+                raise ValueError('The Lab stored a different authored reply than the Controller sent')
+
+    def _operator_failed(self, args):
+        s = self.s
+        s['attempts'].append({'operator': args['operator'], 'profile': args['profile'], 'parent': args['parent'],
+            'candidate': None, 'data_count': 0, 'training_performed': False, 'selected': False,
+            'term': s['term']['index'], 'round': args['round'], 'reason': 'operator_failed'})
+        s['declined_route'] = 'operator_failed'
+        s['phase'] = 'advance'
 
     def _model_decision(self, phase, audit, outcome):
         s = self.s
@@ -379,7 +513,7 @@ class ModelMetaRSIController(MetaRSIController):
             pending = dict(pending)
             elapsed = max(0., monotonic() - pending.pop('issued_at'))
             axis = 'meta' if phase == 'confirm_release' else 'horizontal' if phase in (
-                'propose', 'search', 'validation', 'paired_selection', 'diagnose') else None
+                'prepare', 'propose', 'search', 'validation', 'paired_selection', 'diagnose') else None
             if axis is not None:
                 s['term']['phase_ledger'][axis]['seconds'] += elapsed
             metrics = receipt.data.get('execution_metrics', {})
@@ -404,12 +538,33 @@ class ModelMetaRSIController(MetaRSIController):
             s['admitted'][args['model']] = deepcopy(granted['model'])
             s['phase'] = 'advance'
             return None
-        if phase == 'propose' and receipt.status != ExecutionStatus.COMPLETED:
-            s['attempts'].append({'operator': args['operator'], 'profile': args['profile'], 'parent': args['parent'],
-                'candidate': None, 'data_count': 0, 'training_performed': False, 'selected': False,
-                'term': s['term']['index'], 'round': args['round'], 'reason': 'operator_failed'})
-            s['declined_route'] = 'operator_failed'
+        if phase == 'prepare':
+            if 'issued_at' in pending:  # Without the paper kernel: the same entry a Lab operation gets.
+                metrics = receipt.data.get('execution_metrics', {})
+                s['term']['task_operations'].append({'operation': pending['name'], 'phase': phase,
+                    'elapsed_seconds': max(0., monotonic() - pending['issued_at']), 'subsplit': args.get('split'),
+                    'evaluated_items': 0, **{key: metrics.get(key, 0 if key.endswith('_samples') else None) for key in
+                        ('input_tokens_reported_samples', 'output_tokens_reported_samples', 'input_tokens',
+                         'output_tokens')}})
+            if receipt.status != ExecutionStatus.COMPLETED:
+                s['authoring'] = None
+                self._operator_failed(args)
+                return None
+            brief = receipt.data
+            if s['simulated'] is None:
+                s['simulated'] = receipt.simulated
+            elif s['simulated'] != receipt.simulated:
+                raise ValueError('Unexpected real/simulated Math Lab transition')
+            if (brief.get('candidate_id') != args['parent']
+                    or brief.get('actor_model') != s['candidate_data'][args['parent']]['model']):
+                raise ValueError('MetaRSI prepare brief does not describe the requested parent and its weights')
+            s['authoring']['brief'] = deepcopy(brief)
             s['phase'] = 'advance'
+            return self._author()
+        if phase == 'propose' and s['authoring'] is not None:
+            self._settle_authoring(receipt)
+        if phase == 'propose' and receipt.status != ExecutionStatus.COMPLETED:
+            self._operator_failed(args)
             return None
         if phase == 'propose' and args['operator'] == 'data':
             data = receipt.data
@@ -503,7 +658,8 @@ class ModelMetaRSIController(MetaRSIController):
 
     def report(self):
         return {**super().report(), 'last_released': self.s['last_released'],
-                'policy_decisions': deepcopy(self.s['policy_log']), 'admitted_models': sorted(self.s['admitted']),
+                'policy_decisions': deepcopy(self.s['policy_log']), 'authored_calls': deepcopy(self.s['authoring_log']),
+                'admitted_models': sorted(self.s['admitted']),
                 'scheduler': deepcopy(self.scheduler),
                 'program_invalidations': deepcopy(self.s['program_invalidations']),
                 'operator_policies': deepcopy(self.s['operator_policies'])}

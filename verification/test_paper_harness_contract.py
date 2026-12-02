@@ -140,6 +140,11 @@ class PaperHarnessContract(unittest.TestCase):
                 result = app.run(wait_for_jobs=True)
                 report = app.controller_report()
                 self.assertEqual(result.stop_reason, 'researcher_finished', report)
+                # The Controller authored every Harness shard request, in the order the shards are consumed, and
+                # the Lab stored each reply it was sent.
+                self.assertEqual([row['kind'] for row in report['authored_calls'] if row['operator'] == 'harness'],
+                                 ['diagnosis' if kind == 'diagnose' else 'proposal' for kind, _, _ in seen])
+                self.assertTrue(all(row['stored'] for row in report['authored_calls']))
                 if reconcile:
                     self.assertEqual(
                         [row['operator'] for row in report['attempts']],

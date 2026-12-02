@@ -5,6 +5,7 @@ from importlib.resources import files
 import json
 from pathlib import Path
 
+from .campaign import campaign_config
 from .controller import NAME as METHOD_NAME, validate_config
 from .lab import validate_config as validate_lab
 
@@ -40,11 +41,11 @@ def model_driven_config(config, *, paper_kernel=False, steps=4):
     method['name'] = METHOD_NAME
     options = method['config']
     old, lab = options['controller'], options['labs']['math']
-    # Per proposal at most six steps (propose, search, validation, compare, diagnose and one host.admit_model for
-    # a newly selected adapter) and per term the release, its confirmation and an adoption; decision calls run
-    # inside decide() and cost none.
-    config['max_decision_steps'] = (max(100, old['campaign']['terms'] * (12 * steps + 16))
-                                    if 'test' in lab['split_roles'] else 100)
+    # Per proposal at most seven steps (prepare, propose, search, validation, compare, diagnose and one
+    # host.admit_model for a newly selected adapter), doubled for headroom, and per term the release, its
+    # confirmation and an adoption. Model calls run inside decide() and cost none: the decision calls and the
+    # proposal requests the Controller authors from a `prepare` brief count against budget.model_calls instead.
+    config['max_decision_steps'] = max(100, campaign_config(old['campaign'])['terms'] * (14 * steps + 16))
     lab['model_driven'] = True
     for section, entries in decision_model_config(lab).items():
         for name in config.get(section, {}).keys() & entries.keys():

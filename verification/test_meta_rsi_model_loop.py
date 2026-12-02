@@ -154,7 +154,43 @@ class ModelMetaRSILoopTests(unittest.TestCase):
         if synthetic is not None:
             self.assertEqual(len(set(actor.blind_rounds)), 1 if held else 2)
         self.assertFalse(any(event.get('phase') == 'host_finish' for event in result.events))
+        ModelMetaRSILoopTests._check_authoring(self, root, operations, report, actor.requests,
+                                               paper_kernel=paper_kernel)
         return root / 'meta-rsi', operations, report, actor.requests, adoptions
+
+    def _check_authoring(self, root, operations, report, requests, *, paper_kernel):
+        """Every proposal the Controller authors is `prepare` then `propose` with the replies, and every scripted
+        reply but the paper Data ones (still decoded inside the Lab) is a Host-journaled call of the Controller."""
+        lab = [(name, args) for name, args in operations if name.startswith('math.')]
+        authored = 0
+        for index, (name, args) in enumerate(lab):
+            if name != 'math.propose':
+                continue
+            request = {key: value for key, value in args.items() if key not in ('prepare_id', 'authored')}
+            if paper_kernel and args['operator'] == 'data':
+                self.assertEqual(args, request)
+                continue
+            authored += 1
+            prepared, brief = lab[index - 1]
+            self.assertEqual(prepared, 'math.prepare')
+            self.assertEqual({key: value for key, value in brief.items() if key != 'split'}, request)
+            self.assertEqual(brief.get('split'), 'train' if args['operator'] == 'data' else
+                             'search' if paper_kernel and args['operator'] == 'harness' else None)
+            self.assertEqual(set(args) - set(request), {'prepare_id', 'authored'})
+        self.assertEqual(sum(name == 'math.prepare' for name, _ in lab), authored)
+        in_lab = [row for row in requests if paper_kernel and row[0] in ('diagnose:data', 'domain:data')]
+        journal = root / 'model_accounts'
+        calls = ([json.loads(line) for account in journal.iterdir()
+                  for line in (account / 'model_requests.jsonl').read_text().splitlines()] if journal.exists() else [])
+        self.assertEqual(len(calls), len(requests) - len(in_lab))
+        self.assertEqual({row['component'] for row in calls}, {'controller'} if calls else set())
+        # One authoring record per binding, each for a reply the Lab stored, each one of those journaled calls.
+        log = report['authored_calls']
+        self.assertEqual(len(log), len(requests) - len(in_lab) - len(report['policy_decisions']))
+        self.assertEqual(len({row['binding'] for row in log}), len(log))
+        self.assertTrue(all(row['stored'] for row in log))
+        self.assertLessEqual({row['request_sha256'] for row in log},
+                             {digest(row['request']['messages']) for row in calls})
 
     def test_model_authored_synthesis_enters_stage_after_two_blind_draws(self):
         from rsicomposer.algorithms.meta_rsi.aime_domain_policy import FAMILY, materialize_task
@@ -323,8 +359,9 @@ class ModelMetaRSILoopTests(unittest.TestCase):
                                  {'candidate': joint, 'split': 'validation'}])
         # The baseline is a real release before the Data/Model pair is proposed.
         self.assertEqual([(name, args.get('candidate', args.get('parent'))) for name, args in ops
-                          if name in {'math.select', 'math.propose'}], [
-            ('math.select', initial), ('math.propose', initial), ('math.propose', staged), ('math.select', joint)])
+                          if name in {'math.select', 'math.prepare', 'math.propose'}], [
+            ('math.select', initial), ('math.prepare', initial), ('math.propose', initial),
+            ('math.prepare', staged), ('math.propose', staged), ('math.select', joint)])
         self.assertEqual((report['scores'][initial], model['search_score'], model['validation_score']), (1/3, 1., 1.))
         self.assertTrue(model['selected'])
         self.assertAlmostEqual(model['gain'], 1. - report['scores'][initial])

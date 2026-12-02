@@ -119,9 +119,11 @@ def _portable(files):
     """File manifest that does not depend on where the checkout lives.
 
     A `proposal-*` name digests the Lab binding, which holds the absolute manifest path of this checkout.
-    Compare those files by their contents; every other file by name and contents.
+    Compare those files by their contents; every other file by name and contents. The files only `prepare`
+    and `gate_authored` write (the persisted rollouts a Controller-authored proposal replays) did not exist
+    when the goldens were recorded; every recorded file must still be written with the same bytes.
     """
-    named = {name: sha for name, sha in files.items() if not name.startswith('proposal-')}
+    named = {name: sha for name, sha in files.items() if not name.startswith(('proposal-', *PREPARED))}
     return {**named, 'proposal-*': sorted(sha for name, sha in files.items() if name.startswith('proposal-'))}
 
 
@@ -365,7 +367,16 @@ class PrepareAndAuthoredTests(unittest.TestCase):
                         receipt = lab.execute(OperationCall('propose', args)).data
                     elif path == 'prepared':
                         brief = lab.execute(OperationCall('prepare', {**args, **self.split(lab, operator)})).data
-                        receipt = lab.execute(OperationCall('propose', {**args, 'prepare_id': brief['prepare_id']})).data
+                        prepared = {**args, 'prepare_id': brief['prepare_id']}
+                        if lab._controller_authors(operator):
+                            # The Controller authors this operator: a prepared `propose` never decodes, so
+                            # without the replies it is refused, naming what is missing.
+                            with self.assertRaisesRegex(LabToolError, 'supply the authored (proposal|diagnosis) '
+                                                                      'reply for binding [0-9a-f]{64}'):
+                                lab.execute(OperationCall('propose', prepared))
+                            receipt, _, _ = self.author(lab, args)
+                        else:
+                            receipt = lab.execute(OperationCall('propose', prepared)).data
                         self.assertEqual(receipt['prepare_id'], brief['prepare_id'])
                     else:
                         receipt, _, stages = self.author(lab, args)
