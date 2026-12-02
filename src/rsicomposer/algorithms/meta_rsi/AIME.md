@@ -103,7 +103,7 @@ For a budget-limited or interrupted result that did not seal successfully, pass 
 
 ## Model-driven MetaRSI (development only)
 
-Set `framework.method.config.labs.math.model_driven = true` on an AIME Lab that mounts only the train, search and validation roles to select the model-driven Controller without the paper kernel; `aime_run_config.model_driven_config` converts a rule-based AIME configuration and validates the result. The model-driven Controller uses the same pinned target (and the current selected adapter when present) for structured decisions, bounded non-thinking proposal generation, solver rollouts and blind Anchor. The default scheduler is rule-based. `python -m rsicomposer.algorithms.meta_rsi.aime_model_loop_audit --run RUN --config CONFIG` exports an aggregate-only audit of such a run from its result, Lab artifacts and Host journal; `--live` reads committed progress without resuming the run.
+Set `framework.method.config.labs.math.model_driven = true` on an AIME Lab that mounts only the train, search and validation roles to select the model-driven Controller without the paper kernel; `aime_run_config.model_driven_config` converts a rule-based AIME configuration and validates the result. The model-driven Controller uses the same pinned target (and the current selected adapter when present) for structured decisions, bounded non-thinking proposal generation, solver rollouts and blind Anchor. The default scheduler is rule-based.
 
 - The controller sees bounded, development-only signal and declared capabilities. It chooses a typed horizontal action/program, a vertical operator rewrite, or a stop. Each planned step is independently rechecked against current artifacts and remaining Host budget. A patch specifies its exact before/after diff and cannot edit protected evaluation, release, resource or artifact settings.
 - The domain agents re-run observed train gaps and can author new tasks in a versioned, independently solvable counting family. A private reference solver constructs the checkable answer; the current solver and both independent blind draws see only the problem. Prompt proposals can revise short solving guidance and cite vetted train exemplars. Model proposals choose a bounded LoRA recipe. These typed AIME proposals do not purport to recreate the undisclosed open-ended author/diagnosis stack.
@@ -112,7 +112,7 @@ Set `framework.method.config.labs.math.model_driven = true` on an AIME Lab that 
 
 ## Original MetaRSI framework (arXiv v2 public specification)
 
-Use `--paper-kernel` when rendering a new standard AIME configuration from a clean base. It is a fresh run, not a migration, and publishes no standalone Data score. The general kernel is callable independently of AIME; a domain supplies signal compilation, verification, execution and selection.
+Use `--paper-kernel` when rendering a new standard AIME configuration from a clean base. It is a fresh run, not a migration, and publishes no standalone Data score.
 
 | Mechanism | Executable contract |
 | --- | --- |

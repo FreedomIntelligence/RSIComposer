@@ -250,7 +250,6 @@ class ModelMetaRSILoopTests(unittest.TestCase):
 
     def test_paper_data_keeps_certified_held_item_out_of_frontier_credit(self):
         from rsicomposer.algorithms.meta_rsi.aime_domain_policy import FAMILY, materialize_task
-        from rsicomposer.algorithms.meta_rsi.aime_model_loop_audit import _regrade_synthetic
         spec = {'family': FAMILY, 'values': [18, 1, 4, 7, 10, 11, 15, 3, 20],
                 'size': 3, 'modulus': 23, 'residue': 9}
         problem, _ = materialize_task(spec)
@@ -266,8 +265,6 @@ class ModelMetaRSILoopTests(unittest.TestCase):
         synthesis = row['transition']['synthesis']
         self.assertEqual((synthesis['already_held'], len(synthesis['consolidation']), synthesis['admitted']),
                          (1, 1, []))
-        checked, = _regrade_synthetic(files, row['candidate'], row['transition']['refresh_proof'], synthesis)
-        self.assertEqual((checked['lane'], checked['certificate_regraded']), ('already_held', True))
         self.assertEqual(report['last_released'], report['initial'])
 
     def test_paper_harness_screens_competing_patches_on_one_fixed_replay_shard(self):
