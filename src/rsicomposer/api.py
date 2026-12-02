@@ -107,6 +107,7 @@ _EXPORTS = {
     # Controller, Lab, artifact and job contracts.
     'ArtifactRef': ('rsicomposer.loops.contracts.artifacts', 'ArtifactRef'),
     'BackendBinding': ('rsicomposer.loops.contracts.model_service', 'BackendBinding'),
+    'Candidate': ('rsicomposer.loops.contracts.candidate', 'Candidate'),
     'ControllerOperationRequirements': ('rsicomposer.loops.contracts.rsi', 'ControllerOperationRequirements'),
     'ControllerReportProvider': ('rsicomposer.loops.contracts.rsi', 'ControllerReportProvider'),
     'Decision': ('rsicomposer.loops.contracts.decision', 'Decision'),
@@ -132,6 +133,7 @@ _EXPORTS = {
     'OperationResult': ('rsicomposer.loops.contracts.coordination', 'OperationResult'),
     'OperationSpec': ('rsicomposer.loops.contracts.decision', 'OperationSpec'),
     'TokenUsage': ('rsicomposer.loops.contracts.model_service', 'TokenUsage'),
+    'TrainingResult': ('rsicomposer.loops.contracts.training', 'TrainingResult'),
     # Observation from the host and worker processes.
     'current_observations': ('rsicomposer.runtime.observation', 'current_observations'),
     'ObservationProbe': ('rsicomposer.runtime.observation.facts', 'ObservationProbe'),
@@ -349,6 +351,7 @@ if _TYPE_CHECKING:
         validate_verifier as validate_verifier,
     )
     from rsicomposer.loops.contracts.artifacts import ArtifactRef as ArtifactRef
+    from rsicomposer.loops.contracts.candidate import Candidate as Candidate
     from rsicomposer.loops.contracts.coordination import OperationResult as OperationResult
     from rsicomposer.loops.contracts.decision import (
         Decision as Decision,
@@ -377,6 +380,7 @@ if _TYPE_CHECKING:
         ModelTransportError as ModelTransportError,
         TokenUsage as TokenUsage,
     )
+    from rsicomposer.loops.contracts.training import TrainingResult as TrainingResult
     from rsicomposer.loops.contracts.rsi import (
         ControllerOperationRequirements as ControllerOperationRequirements,
         ControllerReportProvider as ControllerReportProvider,

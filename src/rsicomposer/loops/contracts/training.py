@@ -70,10 +70,18 @@ class TrainingResult:
         if self.model == self.base:
             raise ValueError("Training must produce a new model version")
 
-    def require_target(self, role):
-        """A single-role training request or adoption cannot apply a multi-role change."""
-        if self.candidate.affected_roles != (role,):
+    def require_target(self, role, *, exclusive=True):
+        """A single-role training request or adoption cannot apply a multi-role change.
+
+        With exclusive=False the result only has to declare role among its
+        targets, which is what Host model admission requires.
+        """
+        roles = self.candidate.affected_roles
+        if exclusive and roles != (role,):
             raise ValueError(f'Training result must target only {role}')
+        if role not in roles:
+            raise ValueError(f'Training result does not target {role}; its affected_roles are '
+                             + (', '.join(roles) or 'empty'))
 
 
 class ModelActivationPending(RuntimeError):

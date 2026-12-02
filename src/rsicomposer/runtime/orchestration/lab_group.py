@@ -14,7 +14,8 @@ import warnings
 
 from rsicomposer.loops.contracts.coordination import OperationResult
 from rsicomposer.loops.contracts.decision import OperationCall, OperationSpec
-from rsicomposer.loops.contracts.execution import execute_lab_call
+from rsicomposer.loops.contracts.execution import LabToolError, execute_lab_call
+from rsicomposer.loops.contracts.training import TrainingResult
 from rsicomposer.runtime.capabilities import optional_method
 from rsicomposer.runtime.execution.errors import WorkerLostError
 from rsicomposer.runtime.observation import suppress_observations
@@ -171,6 +172,23 @@ class LabGroup:
                 raise ValueError(f'Lab {alias!r} cannot validate the required Controller binding')
             if validate(requirement) is not None:
                 raise TypeError('Lab binding validators must return None')
+
+    def export_model(self, alias, model_id):
+        """Ask a mounted Lab to describe a model it trained. Read-only: no receipt, no deployment, no grant."""
+        lab = self._labs.get(alias)
+        if lab is None:
+            raise LabToolError(f'Lab {alias!r} is not mounted; mounted Labs: ' + (', '.join(self._labs) or 'none'))
+        export = optional_method(lab, 'export_model')
+        if export is None:
+            raise LabToolError(f'Lab {alias!r} does not implement export_model(model_id)')
+        # A stateful Lab is never read while one of its operations is mutating it.
+        with self._state_boundary(alias, wait=False) as available:
+            if not available:
+                raise LabToolError(f'Lab {alias!r} is running an operation; retry after its receipt arrives')
+            result = export(model_id)
+        if not isinstance(result, TrainingResult):
+            raise TypeError(f'Lab {alias} export_model() must return a TrainingResult')
+        return result
 
     def validate_controller(self, controller):
         required = optional_method(controller, 'required_profiles')

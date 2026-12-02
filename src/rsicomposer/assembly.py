@@ -714,20 +714,23 @@ def _assemble_lab(context: AssemblyContext, factory):
 
 
 def _advertise_controller_host(context):
-    """Expose host.adopt_controller only where a Controller Host can serve it.
+    """Expose host.adopt_controller and host.admit_model only where a Controller Host can serve them.
 
     The first Controller is built before the Host exists, and it still has to
-    see the capability in its own action space. Rebuilding with the same
-    definition and a ready Host produces the identical catalog entry.
+    see the capabilities in its own action space. Rebuilding with the same
+    definition and a ready Host produces the identical catalog entries.
     """
     from rsicomposer.host.lifecycle import controller_capabilities
 
-    def request_controller_host(arguments):
-        host = getattr(context, 'controller_host', None)
-        if host is None:
-            raise RuntimeError('host.adopt_controller requires an assembled Controller Host')
-        return host.request(arguments)
-    context._host_capabilities = controller_capabilities(request_controller_host)
+    def forward(name, method):
+        def request_controller_host(arguments):
+            host = getattr(context, 'controller_host', None)
+            if host is None:
+                raise RuntimeError(f'{name} requires an assembled Controller Host')
+            return getattr(host, method)(arguments)
+        return request_controller_host
+    context._host_capabilities = controller_capabilities(forward('host.adopt_controller', 'request'),
+                                                         forward('host.admit_model', 'request_admission'))
 
 
 def build_default_decision(context: AssemblyContext, execution: LabExecution, *, policy=None) -> DecisionMakingLoop:

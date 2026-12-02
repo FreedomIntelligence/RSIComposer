@@ -4,6 +4,7 @@ from dataclasses import asdict, replace
 from functools import partial
 from hashlib import sha256
 from pathlib import Path
+from typing import get_args
 from uuid import uuid4
 
 from rsicomposer.component_context import ControllerContext, ControllerVersionScope, EndpointContext
@@ -12,8 +13,9 @@ from rsicomposer.loops.contracts.artifacts import ArtifactRef
 from rsicomposer.loops.contracts.coordination import LoopStepResult, OperationResult
 from rsicomposer.loops.contracts.decision import OperationArgumentError, OperationCall, OperationSpec
 from rsicomposer.loops.contracts.jobs import JobStatus
+from rsicomposer.loops.contracts.lifecycle import ExecutionStatus
 from rsicomposer.loops.contracts.metrics import InvalidMetrics, validated_metrics
-from rsicomposer.loops.contracts.model_service import ModelRef
+from rsicomposer.loops.contracts.model_service import ModelRef, Role
 from rsicomposer.loops.contracts.training import ModelActivationPending, TrainingResult
 from rsicomposer.loops.decision_making.action_space.access import (
     ActionPermissions, SensitivePolicy, enforce_host_permissions,
@@ -109,7 +111,7 @@ class ControllerEndpoint:
 
 
 class ControllerHostState:
-    state_id = 'rsicomposer-controller-host/v5'
+    state_id = 'rsicomposer-controller-host/v6'
 
     def __init__(self, host):
         self.host = host
@@ -344,7 +346,23 @@ def _check_controller_training(result, model):
     result.require_target('decision_maker')
 
 
-def controller_capabilities(handler):
+_ADMISSION_ROLES = get_args(Role)
+
+
+def _admission_call(arguments):
+    if (not isinstance(arguments, dict) or set(arguments) != {'lab', 'model', 'role'}
+            or any(not isinstance(arguments[name], str) or not arguments[name].strip() for name in ('lab', 'model'))
+            or arguments['role'] not in _ADMISSION_ROLES):
+        raise OperationArgumentError("host.admit_model requires exactly lab (a mounted Lab alias), model (that Lab's "
+                                     'ID for a model it trained) and role (' + ' or '.join(_ADMISSION_ROLES) + ')')
+    return OperationCall('host.admit_model', dict(arguments))
+
+
+def _admission_key(lab, model_id):
+    return f'admitted-model:{lab}:{model_id}'
+
+
+def controller_capabilities(handler, admit=None):
     """Construct the host catalog before its initial Controller is built."""
     def validate(arguments):
         if not isinstance(arguments, dict) or set(arguments) != {'version'}:
@@ -354,7 +372,16 @@ def controller_capabilities(handler):
         'Request adoption of a registered ControllerVersion at the next host checkpoint boundary.',
         {'type': 'object', 'properties': {'version': {'type': 'object'}},
          'required': ['version'], 'additionalProperties': False})
-    return Capabilities((Capability.from_spec(spec, validate, handler),))
+    capabilities = (Capability.from_spec(spec, validate, handler),)
+    if admit is not None:
+        spec = OperationSpec('host.admit_model',
+            'Request admission of a model that a mounted Lab trained, so the Controller can call it through the '
+            'host model service. The host activates and authorizes it at the next checkpoint boundary.',
+            {'type': 'object', 'properties': {'lab': {'type': 'string'}, 'model': {'type': 'string'},
+                                              'role': {'enum': list(_ADMISSION_ROLES)}},
+             'required': ['lab', 'model', 'role'], 'additionalProperties': False})
+        capabilities += (Capability.from_spec(spec, _admission_call, admit),)
+    return Capabilities(capabilities)
 
 
 class ControllerHost:
@@ -375,6 +402,8 @@ class ControllerHost:
         self._version_deliveries = {}
         self._pending_adoption_event = None
         self.prepared_models = {}
+        # Lab-trained models admitted without a Controller swap: (lab, model_id) -> result, roles, status.
+        self.admitted_models = {}
         if learner is None and context.with_learning:
             from rsicomposer.harnesses.decision.learner.backends.mock import MockDecisionLearner
             learner = MockDecisionLearner(context.artifacts)
@@ -506,8 +535,64 @@ class ControllerHost:
             bool(training_result and training_result.simulated),
             data={'controller_version': version.version_id, 'status': 'pending'})
 
+    def request_admission(self, arguments):
+        """Queue a Lab-trained model; the next checkpoint boundary activates and authorizes it."""
+        from rsicomposer.runtime.models.model_session import prepared_model_target
+        lab, model_id, role = (_admission_call(arguments).arguments[name] for name in ('lab', 'model', 'role'))
+        export = optional_method(self.context.lab_execution, 'export_model')
+        entry = self.admitted_models.get((lab, model_id))
+        try:
+            if export is None:
+                raise ValueError('this run has no grouped Lab provider that can export models; '
+                                 'mount the training Lab through the Registry or a MethodDefinition')
+            result = export(lab, model_id)
+            result.require_target(role, exclusive=False)
+            if not result.simulated and self.activator is None:
+                raise ValueError('it is a real training result and this assembly has no model activator; '
+                                 'supply ModuleAssembly.controller_activator')
+            if entry is not None and not same_metadata(entry['result'], result):
+                raise ValueError('the Lab now reports a different training result for this model ID; '
+                                 'use a new model ID for a new model')
+            # Reject a missing backend, an unreachable route or a model outside delegated pins before queueing.
+            if result.model.backend_id not in self.context.backends:
+                raise ValueError(f'its backend {result.model.backend_id!r} is not a host model backend; the Lab '
+                                 'must export a ModelRef that one of the run\'s backends can serve')
+            prepared_model_target(self.context, result.model, result, prepared=False)
+        except (ValueError, PermissionError) as error:
+            # Includes LabToolError. The Controller can correct the request; nothing was queued or granted.
+            return OperationResult('Model admission rejected', (), False, ExecutionStatus.FAILED,
+                                   f'Cannot admit model {model_id!r} of Lab {lab!r} as {role}: {error}')
+        if entry is None:
+            entry = self.admitted_models[lab, model_id] = {'result': deepcopy(result), 'roles': (role,),
+                                                           'status': 'pending'}
+        elif role not in entry['roles']:
+            entry['roles'] += (role,)
+        admitted = entry['status'] == 'admitted'
+        return OperationResult('Model admitted' if admitted else 'Model admission queued for checkpoint boundary',
+            (), result.simulated, data={'model': asdict(result.model), 'role': role, 'simulated': result.simulated,
+                                        'status': 'admitted' if admitted else 'pending'})
+
+    def _admit_models(self, guard):
+        """Activate one queued admission; a deployment still in flight holds the boundary."""
+        for (lab, model_id), entry in self.admitted_models.items():
+            if entry['status'] == 'admitted':
+                continue
+            if guard is not None:
+                guard()
+            try:
+                model = self._activate_model(entry['result'], _admission_key(lab, model_id))
+            except ModelActivationPending:
+                entry['status'] = 'activating'
+                return LoopStepResult('waiting', reason='Model admission activation pending', decision_steps=0)
+            self.context.record('model_admitted', {'lab': lab, 'model_id': model_id, 'model': asdict(model),
+                'roles': list(entry['roles']), 'simulated': entry['result'].simulated})
+            entry['status'] = 'admitted'
+            return LoopStepResult('progressed', reason=f'Model admitted: {lab}:{model_id}', decision_steps=0)
+        return None
+
     def _activation_pending(self):
-        return self.pending is not None and self.pending.get('activation_pending', False)
+        swap = self.pending is not None and self.pending.get('activation_pending', False)
+        return swap or any(entry['status'] == 'activating' for entry in self.admitted_models.values())
 
     def stop_checkpoint(self):
         """Finish committed adoption bookkeeping without starting a pending swap."""
@@ -515,8 +600,11 @@ class ControllerHost:
         self._publish_adoption()
 
     def advance(self, *, before_adoption=None):
-        """Drain one receipt or atomically adopt; never sample either policy here."""
+        """Admit one model, drain one receipt or atomically adopt; never sample either policy here."""
         self.stop_checkpoint()
+        admission = self._admit_models(before_adoption)
+        if admission is not None:
+            return admission
         if self.pending is None:
             return None
         old = self.active
@@ -548,20 +636,15 @@ class ControllerHost:
         version = self.pending['version']
         training = self.pending['training_result']
         if training is not None:
-            from rsicomposer.runtime.models.activation import prepare_model_activation
-            self._prepared_model_target(version.model, training)
+            _check_controller_training(training, version.model)
+            activation_key = 'controller-version:' + version.version_id
             try:
-                ready = prepare_model_activation(training, self.activator,
-                    idempotency_key='controller-version:' + version.version_id)
+                ready = self._activate_model(training, activation_key)
             except ModelActivationPending:
                 self.pending['activation_pending'] = True
                 return LoopStepResult('waiting', reason='Controller model activation pending', decision_steps=0)
             self.pending.pop('activation_pending', None)
-            if ready != version.model:
-                raise ValueError('Prepared Controller model differs from the candidate version')
-            self._grant_prepared_model(ready, training)
-            self.prepared_models[ready] = {'result': deepcopy(training),
-                                          'activation_key': 'controller-version:' + version.version_id}
+            self.prepared_models[ready] = {'result': deepcopy(training), 'activation_key': activation_key}
             if before_adoption is not None:
                 before_adoption()
         execution = self.context.host_execution
@@ -718,29 +801,35 @@ class ControllerHost:
         return version
 
     def capture(self):
-        return {'schema': 5, 'current_version': deepcopy(self.current_version), 'pending': deepcopy(self.pending),
+        return {'schema': 6, 'current_version': deepcopy(self.current_version), 'pending': deepcopy(self.pending),
                 'archives': deepcopy(self.archives), 'adopted': deepcopy(self._adopted),
                 'active': deepcopy(self.active.capture()), 'learning': self.learning.capture(),
                 'prepared_models': deepcopy(self.prepared_models),
+                'admitted_models': deepcopy(self.admitted_models),
                 'version_deliveries': deepcopy(self._version_deliveries),
                 'pending_adoption_event': deepcopy(self._pending_adoption_event)}
 
-    def _grant_prepared_model(self, model, training):
-        """A readiness receipt authorizes this exact ref, preserving serving aliases."""
-        target = self._prepared_model_target(model, training, prepared=True)
+    def _activate_model(self, training, activation_key):
+        """Check the route, confirm readiness, then authorize this exact ref, preserving serving aliases.
+
+        Shared by Controller swaps and model admissions; each caller applies its
+        own role rule first. ModelActivationPending propagates: retry the same key.
+        """
+        from rsicomposer.runtime.models.activation import prepare_model_activation
+        from rsicomposer.runtime.models.model_session import prepared_model_target
+        prepared_model_target(self.context, training.model, training, prepared=False)
+        ready = prepare_model_activation(training, self.activator, idempotency_key=activation_key)
+        target = prepared_model_target(self.context, ready, training, prepared=True)
         authorize = optional_method(target, 'authorize_prepared_model')
         if authorize is not None:
-            authorize(model)
-
-    def _prepared_model_target(self, model, training, *, prepared=False):
-        from rsicomposer.runtime.models.model_session import prepared_model_target
-        _check_controller_training(training, model)
-        return prepared_model_target(self.context, model, training, prepared=prepared)
+            authorize(ready)
+        return ready
 
     def restore(self, state):
         if (not isinstance(state, dict) or set(state) != {'schema', 'current_version', 'pending', 'archives',
-                'adopted', 'active', 'learning', 'prepared_models', 'version_deliveries', 'pending_adoption_event'}
-                or type(state['schema']) is not int or state['schema'] != 5):
+                'adopted', 'active', 'learning', 'prepared_models', 'admitted_models', 'version_deliveries',
+                'pending_adoption_event'}
+                or type(state['schema']) is not int or state['schema'] != 6):
             raise ValueError('Invalid Controller host state')
         from rsicomposer.loops.contracts.controller_version import ControllerVersion
         from rsicomposer.loops.contracts.training import TrainingResult
@@ -820,16 +909,25 @@ class ControllerHost:
                 or not isinstance(entry['activation_key'], str) or not entry['activation_key']
                 for model, entry in prepared.items())):
             raise ValueError('Invalid prepared Controller model inventory')
-        from rsicomposer.runtime.models.activation import prepare_model_activation
+        admitted = state['admitted_models']
+        if (not isinstance(admitted, dict) or any(not isinstance(key, tuple) or len(key) != 2
+                or any(not isinstance(part, str) or not part.strip() for part in key)
+                or not isinstance(entry, dict) or set(entry) != {'result', 'roles', 'status'}
+                or not isinstance(entry['result'], TrainingResult)
+                or not isinstance(entry['roles'], tuple) or not entry['roles']
+                or any(role not in _ADMISSION_ROLES or role not in entry['result'].candidate.affected_roles
+                       for role in entry['roles'])
+                or entry['status'] not in ('pending', 'activating', 'admitted')
+                for key, entry in admitted.items())):
+            raise ValueError('Invalid admitted model inventory')
         for model, entry in prepared.items():
             _check_controller_training(entry['result'], model)
         for model, entry in prepared.items():
-            self._prepared_model_target(model, entry['result'])
-            ready = prepare_model_activation(entry['result'], self.activator,
-                                             idempotency_key=entry['activation_key'])
-            if ready != model:
-                raise ValueError('Recovered Controller deployment differs from its prepared model')
-            self._grant_prepared_model(ready, entry['result'])
+            self._activate_model(entry['result'], entry['activation_key'])
+        # A queued admission is activated at the next boundary, not while restoring.
+        for (lab, model_id), entry in admitted.items():
+            if entry['status'] == 'admitted':
+                self._activate_model(entry['result'], _admission_key(lab, model_id))
         restored = deepcopy(state)
         candidate = self.build_controller(deepcopy(version)) if replacing else self.active
         execution = self.context.host_execution
@@ -857,6 +955,7 @@ class ControllerHost:
         self.bind_context_callbacks()
         self.pending, self.archives, self._adopted = restored['pending'], restored['archives'], restored['adopted']
         self.prepared_models = restored['prepared_models']
+        self.admitted_models = restored['admitted_models']
         self._version_deliveries = restored['version_deliveries']
         self._pending_adoption_event = restored['pending_adoption_event']
         self._close_retired()
@@ -867,7 +966,7 @@ class ControllerHost:
         if self._retired:
             raise RuntimeError('Controller cleanup must finish before a portable snapshot')
         if self._activation_pending():
-            raise RuntimeError('Pending Controller model activation forbids a portable snapshot')
+            raise RuntimeError('Pending model activation forbids a portable snapshot')
 
     def _close_retired(self):
         failed, errors = [], []

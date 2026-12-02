@@ -65,6 +65,14 @@ each component must implement. Import public types from `rsicomposer.api`.
   provider implements `validate_bindings(requirements)` to route these checks.
   The Policy receives neither a live Lab nor its private data. MetaRSI uses this
   port for matched training data, independent development cohorts and release thresholds.
+- A Lab that trains models can implement `export_model(model_id) -> TrainingResult`.
+  `model_id` is the Lab's own name for a model it produced, such as the `model`
+  in its training receipt; `candidate.affected_roles` states which model roles
+  that model may serve. The port is read-only: it must not train, deploy or grant
+  anything, and it raises `LabToolError` for an ID it does not know. The grouped
+  Lab provider reaches it by alias for `host.admit_model` and does not call it
+  while an operation of a stateful Lab is running. A bare `LabExecution`
+  cannot offer admission.
 - The Controller's read-only `lab_catalog.describe()` uses installed names.
   Bare Labs need no group attributes. A grouped provider can expose
   `catalog_metrics()` mapping aliases to primary metrics (or `None`); requesting
@@ -126,6 +134,39 @@ the route again after the activator returns that ref. A backend with special rou
 rules implements `validate_activation_route(base, model, *, prepared)`; return `None`
 or raise without deploying or granting access. A plain model-ID-only endpoint cannot
 serve two revisions under the same request name. Parent-delegated pins remain binding.
+
+A Controller can also call a model that a mounted Lab trained, without a swap.
+`host.admit_model` is offered to every hosted Controller; unlike adoption it needs
+no state ports. It takes exactly `{lab, model, role}`: a Lab alias, that Lab's ID
+for the model, and `decision_maker` or `actor`. The Host asks the Lab's
+`export_model(model_id)` and returns a failed receipt, queueing nothing, unless
+`role` is in `candidate.affected_roles`, the model's backend is a Host backend,
+the route and delegated pins pass the checks above, and a real (not simulated)
+result has an activator (`ModuleAssembly.controller_activator`). An accepted
+receipt carries `model` (`backend_id`, `model_id`, `revision`), `role`, `simulated`
+and `status`. `pending` means queued: at the next checkpoint boundary, before the
+Controller's next decision, the Host activates the model under the key
+`admitted-model:<lab>:<model>`, checks the route again and authorizes that exact
+`ModelRef`. While the activator reports `ModelActivationPending` the run returns
+`waiting` and retries the same key. Any other activation failure raises from the
+step and leaves the request queued, as it does for a swap. From its next decision
+the Controller calls
+`context.models.generate(GenerationRequest(role, ModelRef(**receipt.data['model']), ...))`.
+Repeating a request returns `status: admitted` without another activation.
+
+Admission authorizes one `ModelRef` in the run's model service and nothing else.
+It does not rebind `context.roles`, replace the Controller's decision model or
+extend a nested run's pins; a Controller change still goes through
+`host.adopt_controller` and its `decision_maker`-only rule. `ActionPermissions`
+that omit `host.admit_model` block it. Queued and admitted models are Controller
+Host state: durable resume and snapshot restore validate each record, repeat the
+activation call under its key and authorize again, and an activation in flight
+forbids a portable snapshot. The grant extends a Host model session or accounted
+backend; without one the model service does not filter by `ModelRef`, so only the
+backend's own routing refuses an unadmitted model. A model call inside `decide()`
+is not journaled like a Lab receipt: it is repeated if the run stops before that
+decision is checkpointed (see the
+[composition guide](compose.md#write-a-controller-and-load-it-as-a-plugin)).
 
 This protects the Controller action route provided by the framework; it is **not**
 a process sandbox for host-supplied Python. The host-only sealed evaluation phase

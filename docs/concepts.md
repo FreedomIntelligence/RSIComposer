@@ -94,7 +94,9 @@ programs, is research and belongs to the Controller: GEPA, OPRO and FunSearch
 generate their candidates there. Work done by the `actor`, or by whatever is
 being improved, is exploration and belongs to the Lab, together with the data
 and the scoring. A Lab never proposes candidates, so any Controller that speaks
-its profile can drive it.
+its profile can drive it. When the decision model is itself a model a Lab trains,
+the Controller asks the Host to admit it (`host.admit_model`) and calls it through
+the model service, so that decision work stays in the Controller.
 
 The Controller is also replaceable at run time. The
 [Self-Reflection Lab](../src/rsicomposer/labs/self_reflection/lab.py) builds
