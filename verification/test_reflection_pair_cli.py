@@ -15,7 +15,6 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 DRSI = ROOT / 'src' / 'rsicomposer' / 'algorithms' / 'drsi'
-PLUGIN = DRSI / 'reflection_plugin.py'
 PRESETS = DRSI / 'configs'
 OLD = 'Verify the arithmetic in the fixture.'
 NEW = 'Check each arithmetic result in the fixture.'
@@ -95,7 +94,7 @@ class ReflectionPairCLITest(unittest.TestCase):
             server_thread.start()
             try:
                 process = subprocess.run([sys.executable, '-B', '-m', 'rsicomposer', 'run', '--durable',
-                                          '--config', 'config.json', '--plugin', str(PLUGIN), '--no-monitor'],
+                                          '--config', 'config.json', '--no-monitor'],
                                          cwd=root, env={**os.environ, 'PYTHONPATH': str(ROOT/'src'),
                                                         'PYTHONDONTWRITEBYTECODE': '1', 'no_proxy': '127.0.0.1'},
                                          text=True, capture_output=True, timeout=115)

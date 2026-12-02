@@ -1,6 +1,6 @@
 {
   "objective": "Reflexion HumanEval without_reflection, isolated Python execution",
-  "data_dir": "../../../../../runs/reflexion-control",
+  "data_dir": "runs/reflexion-control",
   "max_decision_steps": 550,
   "backends": {
     "local": {

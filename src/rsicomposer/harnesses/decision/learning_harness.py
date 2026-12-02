@@ -50,7 +50,8 @@ class HostFeedbackAdapter:
         # this role to old weights after the meta-agent changes model version.
         active = self._current_model()
         if not isinstance(active, ModelRef):
-            raise ValueError('Feedback requires an explicit host meta-agent model binding or model_provider')
+            raise ValueError('Controller Memory and feedback need a decision model: set `roles.decision_maker` in the '
+                             'run config (or pass model_provider)')
         if self._model_provider is not None and self._model_provider() != active:
             raise ValueError('Feedback must use the active meta-agent model')
         return active

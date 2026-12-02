@@ -1,5 +1,5 @@
 objective = "Compare baseline and GRPO checkpoints on the Math Lab dev split"
-data_dir = "../../../../../runs/math-grpo"
+data_dir = "runs/math-grpo"
 
 [framework.method]
 name = "verl_math_grpo"

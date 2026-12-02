@@ -16,7 +16,7 @@
       "revision": "local-snapshot"
     }
   },
-  "data_dir": "../../../../../runs/gpu-lab-template",
+  "data_dir": "runs/gpu-lab-template",
   "framework": {
     "controller": {
       "name": "template_prompt_search",

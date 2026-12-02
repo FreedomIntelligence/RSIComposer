@@ -1,5 +1,5 @@
 objective = "Improve the solver over ten consecutive rounds of Self-Reflection on the 60 AIME 2024 and 2025 development problems."
-data_dir = "../../../../../runs/drsi-aime-reflection10-t07-batch8"
+data_dir = "runs/drsi-aime-reflection10-t07-batch8"
 max_decision_steps = 512
 
 [budget]

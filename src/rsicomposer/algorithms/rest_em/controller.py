@@ -4,6 +4,7 @@ Generate with the current model; filter binary successes; fit the INITIAL model
 on this round's accepted data. Evaluation observes outcomes, not an acceptance
 gate. Model/data references must identify immutable artifacts. No backend imports.
 """
+from rsicomposer.api import reject_unknown_options
 from copy import deepcopy
 import math
 import re
@@ -45,8 +46,7 @@ class RestEMController:
     def validate_config(config):
         allowed = {'initial_model', 'train_data', 'eval_data', 'lab', 'iterations',
                    'samples_per_prompt', 'max_accepted_per_prompt', 'temperature'}
-        if set(config) - allowed:
-            raise ValueError('Unknown rest_em option')
+        reject_unknown_options(config, allowed, 'the rest_em Controller config')
         for key in ('initial_model', 'train_data', 'eval_data'):
             _ref(config.get(key), key)
         if config['train_data'] == config['eval_data']:

@@ -1,9 +1,10 @@
 """Assemble a model-driven controller with an already-adapted harness."""
 
+from rsicomposer.api import reject_unknown_options
+
 
 def validate_config(config):
-    if set(config) - {'memory', 'harness', 'dsh', 'validation_attempts'}:
-        raise ValueError('Unknown meta_agent option')
+    reject_unknown_options(config, {'memory', 'harness', 'dsh', 'validation_attempts'}, 'the meta_agent Controller config')
     if type(config.get('memory', True)) is not bool:
         raise ValueError('meta_agent memory must be boolean')
     attempts = config.get('validation_attempts', 3)

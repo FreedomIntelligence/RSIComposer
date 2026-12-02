@@ -1,6 +1,6 @@
 {
   "objective": "Eight-GPU ReST^EM pilot with Qwen2.5-7B Base and GSM8K",
-  "data_dir": "../../../../../runs/rest-em-gsm8k-8gpu",
+  "data_dir": "runs/rest-em-gsm8k-8gpu",
   "max_decision_steps": 12,
   "framework": {
     "method": {

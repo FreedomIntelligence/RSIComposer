@@ -1,4 +1,5 @@
 """Fixed iteration scheduling with feedback from a configured Lab operation."""
+from rsicomposer.api import reject_unknown_options
 from copy import deepcopy
 
 from rsicomposer.api import Decision, ExecutionStatus, OperationCall, config_json as _json
@@ -22,8 +23,7 @@ class SingleLoopController:
 
     @staticmethod
     def validate_config(config):
-        if set(config) - {'operation', 'iterations', 'arguments', 'stop_on_failure'}:
-            raise ValueError('Unknown single_loop option')
+        reject_unknown_options(config, {'operation', 'iterations', 'arguments', 'stop_on_failure'}, 'the single_loop Controller config')
         if not isinstance(config.get('operation'), str) or not config['operation'].strip():
             raise ValueError('single_loop requires a Lab operation name')
         count = config.get('iterations', 1)

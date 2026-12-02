@@ -21,6 +21,7 @@ The first candidate is evaluated synchronously and the rest as background jobs,
 so one run shows both receipt paths. While a job runs, its call ID is in
 window.pending and this Controller returns Decision('wait').
 """
+from rsicomposer.api import reject_unknown_options
 from rsicomposer.api import Decision, ExecutionStatus, OperationCall
 
 
@@ -33,8 +34,7 @@ CANDIDATES = (
 
 def validate_config(config):
     limit = config.get('max_evaluations', len(CANDIDATES))
-    if set(config) - {'max_evaluations'}:
-        raise ValueError('Unknown prompt search Policy option')
+    reject_unknown_options(config, {'max_evaluations'}, 'the prompt search Policy config')
     if type(limit) is not int or not 1 <= limit <= len(CANDIDATES):
         raise ValueError(f'max_evaluations must be between 1 and {len(CANDIDATES)}')
 

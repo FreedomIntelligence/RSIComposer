@@ -86,12 +86,12 @@ The revised rule is adopted only if its solver strictly beats both the incumbent
 | [Ten rounds, batch 8](configs/aime_reflection10_batch8.toml) | 10 | 8 concurrent, temperature 0 |
 | [Ten rounds, batch 8, T=0.7](configs/aime_reflection10_t07_batch8.toml) | 10 | 8 concurrent, temperature 0.7 |
 
-The Controllers and their scoring Lab are registered by a plugin. Run from the checkout root after preparing the data, with `backends.chat.endpoint` pointing at the served model.
+The reflection Controllers (`drsi_reflection_parent`, `drsi_reflection_trial`) and their scoring Lab (`drsi_reflection_math`) are built in. Run from the checkout root after preparing the data, with `backends.chat.endpoint` pointing at the served model.
 
 ```sh
 export PYTHONPATH="$PWD/src"
 RUN_DIR=$(mktemp -d runs/drsi-aime-reflection10.XXXXXX)
-python3.12 -m rsicomposer run --plugin src/rsicomposer/algorithms/drsi/reflection_plugin.py \
+python3.12 -m rsicomposer run \
   --config src/rsicomposer/algorithms/drsi/configs/aime_reflection10.toml \
   --data-dir "$RUN_DIR" --durable --no-monitor
 ```

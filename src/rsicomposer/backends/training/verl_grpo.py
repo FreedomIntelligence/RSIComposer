@@ -1,5 +1,6 @@
 """Single-node veRL GRPO under the host's GPU lease."""
 
+from rsicomposer.loops.contracts.options import reject_unknown_options
 import json
 import math
 import os
@@ -24,8 +25,7 @@ class VeRLGRPOBackend:
                     'train_batch_size': 1, 'samples_per_prompt': 4, 'steps': 2,
                     'max_prompt_tokens': 256, 'max_new_tokens': 64, 'tensor_parallel_size': 1,
                     'learning_rate': 5e-6, 'temperature': 1.0, 'gpu_memory_utilization': 0.35, 'seed': 73}
-        if set(config) - defaults.keys() - {'verl_version', 'rollout_version', 'training_python'}:
-            raise ValueError('Unknown veRL GRPO option')
+        reject_unknown_options(config, defaults.keys() | {'verl_version', 'rollout_version', 'training_python'}, 'the veRL GRPO trainer config')
         self.config = {**defaults, **config}
         c = self.config
         for key in ('verl_version', 'rollout_version', 'training_python'):

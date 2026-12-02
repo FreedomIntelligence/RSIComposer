@@ -86,8 +86,14 @@ class ArithmeticLab:
         validate_config(config)
         self.models = context.models
         self.actor = context.roles.get('actor')
-        if self.actor is None or context.backends[self.actor.backend_id].binding.kind != 'chat_completions':
-            raise ValueError('The template Lab requires an actor on a GPU-backed chat_completions endpoint')
+        if self.actor is None:
+            raise ValueError('The template Lab needs `roles.actor` in the run config: the model it evaluates')
+        # A served model answers the questions. The `mock` backend returns a fixed reply, so a run
+        # on it only checks the wiring; its receipts are marked simulated.
+        binding = getattr(context.backends[self.actor.backend_id], 'binding', None)
+        if binding is not None and binding.kind != 'chat_completions':
+            raise ValueError('The template Lab supports actor backends of kind chat_completions or mock, '
+                             f'not {binding.kind}')
         self.rows, self.hashes = {}, {}
         self.paths = {split: str(Path(path).resolve()) for split, path in config['datasets'].items()}
         for split, path in config['datasets'].items():
@@ -195,12 +201,13 @@ class ArithmeticLab:
                 temperature=0.0, max_output_tokens=64,
             ))
             answer = response.text.strip()
-            records.append({'id': row['id'], 'answer': answer, 'correct': answer == str(row['answer'])})
+            records.append({'id': row['id'], 'answer': answer, 'correct': answer == str(row['answer']),
+                            'simulated': response.simulated})
         return records
 
     def _receipt(self, args, records):
         # The receipt the Controller reads. quality_metrics carries the primary metric.
-        return OperationResult('Development benchmark evaluated', (), False, data={
+        return OperationResult('Development benchmark evaluated', (), any(row['simulated'] for row in records), data={
             'quality_metrics': {'accuracy': sum(row['correct'] for row in records) / len(records)},
             'few_shot': args['few_shot'],
             'dataset_sha256': dict(self.hashes),

@@ -7,7 +7,7 @@ import json
 import os
 from copy import deepcopy
 from contextlib import ExitStack, contextmanager
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path
 from uuid import uuid4
 
@@ -15,6 +15,7 @@ from rsicomposer.assembly import AssemblyContext, ModuleAssembly, read_saved_mod
 from rsicomposer.components import config_json
 from rsicomposer.loops.contracts.model_service import BackendBinding, ModelRef
 from rsicomposer.loops.decision_making.action_space.access import ActionPermissions, restore_action_permissions
+from rsicomposer.loops.contracts.options import reject_unknown_options
 from rsicomposer.runtime.evidence.retrieval import BasicEvidenceRepository
 from rsicomposer.runtime.evidence.sqlite import SQLiteExperienceStore
 from rsicomposer.runtime.execution.local_process import LocalProcessBackend
@@ -75,13 +76,32 @@ class ApplicationConfig:
 
     @classmethod
     def from_dict(cls, raw: dict, *, base_dir: Path):
+        """Build a run config from its JSON form. Errors name the offending field."""
         raw = dict(raw)
         if raw.pop('mode', 'local') != 'local':
             raise ValueError('Expected local application mode')
+        known = {item.name for item in fields(cls)}
+        reject_unknown_options(raw, known, 'the run config')
+        missing = [name for name in ('objective', 'data_dir') if name not in raw]
+        if missing:
+            raise ValueError('run config requires ' + ' and '.join(f'`{name}`' for name in missing))
         path = Path(raw.pop('data_dir'))
         data_dir = (base_dir / path).resolve() if not path.is_absolute() else path.resolve()
-        backends = {key: BackendBinding(backend_id=key, **value) for key, value in raw.pop('backends', {}).items()}
-        roles = {key: ModelRef(**value) for key, value in raw.pop('roles', {}).items()}
+
+        def entries(section, build, allowed):
+            values = raw.pop(section, {})
+            if not isinstance(values, dict) or not all(isinstance(value, dict) for value in values.values()):
+                raise ValueError(f'`{section}` must map each name to an object of settings')
+            for key, value in values.items():
+                reject_unknown_options(value, allowed, f'{section}.{key}')
+            try:
+                return {key: build(key, value) for key, value in values.items()}
+            except TypeError as exc:  # a required setting is absent
+                raise ValueError(f'`{section}`: {exc}') from None
+
+        backend_fields = {item.name for item in fields(BackendBinding)} - {'backend_id'}
+        backends = entries('backends', lambda key, value: BackendBinding(backend_id=key, **value), backend_fields)
+        roles = entries('roles', lambda key, value: ModelRef(**value), {item.name for item in fields(ModelRef)})
         return cls(data_dir=data_dir, backends=backends, roles=roles, **raw)
 
     @classmethod
@@ -181,7 +201,8 @@ class Application:
                 raise RuntimeError('This workspace is already open in another process') from None
             contents = {p.name for p in root.iterdir()} - {'.lock'}
             if contents and not _restore:
-                raise ValueError('Workspace is not empty; use Application.resume for durable runs or restore a snapshot')
+                raise ValueError(f'{root} is not empty. Choose a new --data-dir (or delete this one); to continue a '
+                                 'durable run use `rsicomposer resume --data-dir` (Application.resume)')
             if durable:
                 from rsicomposer.runtime.state.recovery import DurableRecovery
                 if _resume:

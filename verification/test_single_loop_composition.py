@@ -269,7 +269,7 @@ def register(registry):
                                 with self.assertRaisesRegex(ValueError, 'unknown Controller'):
                                     app.assembly.nested_manifest({'name': 'single_loop'}, None)
                                 if not builtins:
-                                    with self.assertRaisesRegex(ValueError, 'Unknown Lab: self_reflection'):
+                                    with self.assertRaisesRegex(ValueError, "Unknown Lab: 'self_reflection'"):
                                         app.assembly.nested_manifest(current, {'trial': {'name': 'self_reflection'}})
 
     @staticmethod

@@ -1,6 +1,6 @@
 {
   "objective": "FunSearch online bin packing with sealed development and held-out cases",
-  "data_dir": "../../../../../runs/funsearch-frozen_parents",
+  "data_dir": "runs/funsearch-frozen_parents",
   "max_decision_steps": 256,
   "backends": {
     "local": {

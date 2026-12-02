@@ -1,6 +1,6 @@
 {
   "objective": "Run the pinned FT-Agent research policy on a frozen GSM8K fine-tuning task.",
-  "data_dir": "../../../../../runs/ft-agent",
+  "data_dir": "runs/ft-agent",
   "max_decision_steps": 32,
   "framework": {
     "method": {

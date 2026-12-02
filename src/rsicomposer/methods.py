@@ -11,6 +11,7 @@ from copy import deepcopy
 from typing import Protocol, TYPE_CHECKING
 
 from rsicomposer.components import _json, _name
+from rsicomposer.loops.contracts.options import unknown_name
 
 
 METHOD_PROTOCOL = 'rsicomposer-method/v1'
@@ -249,7 +250,7 @@ class MethodCatalog:
             raise ValueError('Select a method ID and optional config')
         name = selection['method']
         if not isinstance(name, str) or name not in self._definitions:
-            raise ValueError(f'Unknown host method: {name!r}')
+            raise ValueError(unknown_name('host method', name, self._definitions))
         definition = self._definitions[name]
         if definition.protocol != METHOD_PROTOCOL:
             raise ValueError(f'Unsupported method protocol: {definition.protocol}')

@@ -1,5 +1,5 @@
 objective = "Compare the current and proposed rewrite-rule Controllers in one matched pair of native child AIME runs."
-data_dir = "../../../../../runs/drsi-aime-reflection-pair"
+data_dir = "runs/drsi-aime-reflection-pair"
 max_decision_steps = 128
 
 [budget]

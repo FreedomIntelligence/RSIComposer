@@ -1,5 +1,5 @@
 objective = "Choose the solver instruction with the highest accuracy across all 60 AIME 2024 and 2025 problems"
-data_dir = "../../../../../runs/drsi-aime-fixed20"
+data_dir = "runs/drsi-aime-fixed20"
 max_decision_steps = 160
 
 # Evaluate the seed and up to 40 distinct candidates on all 60 dev problems.

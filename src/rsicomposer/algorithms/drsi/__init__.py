@@ -10,6 +10,20 @@ def evaluation(split):
     return {'split': split, 'instruction': INSTRUCTION}
 
 
+def register_reflection(registry):
+    """The rewrite-rule Controllers (parent and nested trial) and the Lab that scores their solvers."""
+    from .reflection_parent import ReflectionParentPolicy, validate_parent_config
+    from .reflection_trial import ReflectionTrialController, build_trial
+    from .search_lab import PromptSearchMathLab
+
+    registry.register_controller('drsi_reflection_parent', ReflectionParentPolicy,
+                                 version='2', validate_config=validate_parent_config)
+    registry.register_controller('drsi_reflection_trial', build_trial,
+                                 version='2', validate_config=ReflectionTrialController.validate_config)
+    registry.register_lab('drsi_reflection_math', PromptSearchMathLab,
+                          version='2', validate_config=PromptSearchMathLab.validate_config)
+
+
 def register(registry):
     from rsicomposer.api import MethodDefinition
     from .controller import StaticController
@@ -20,6 +34,7 @@ def register(registry):
                                  validate_config=PromptSearchController.validate_config)
     registry.register_controller('drsi_inference_search', InferenceSearchController, version='1',
                                  validate_config=InferenceSearchController.validate_config)
+    register_reflection(registry)
 
     def bind(controller, lab):
         return MethodDefinition.from_factories(

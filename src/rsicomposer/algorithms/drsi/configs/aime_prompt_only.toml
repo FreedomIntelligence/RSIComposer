@@ -1,5 +1,5 @@
 objective = "Evaluate one round of solver-instruction proposals on AIME 2024 and measure the selected solver on AIME 2025"
-data_dir = "../../../../../runs/drsi-aime-prompt-only"
+data_dir = "runs/drsi-aime-prompt-only"
 max_decision_steps = 12
 
 # Two proposals. The seed, both new candidates and the sealed selection can each cost 30 actor calls.

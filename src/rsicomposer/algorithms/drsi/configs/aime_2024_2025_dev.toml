@@ -1,5 +1,5 @@
 objective = "Choose the solver instruction with the highest accuracy across all 60 AIME 2024 and 2025 problems"
-data_dir = "../../../../../runs/drsi-aime-2024-2025-dev"
+data_dir = "runs/drsi-aime-2024-2025-dev"
 max_decision_steps = 12
 
 # At most 180 actor calls (three instructions on 60 questions) and two proposer calls.

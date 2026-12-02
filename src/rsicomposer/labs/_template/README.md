@@ -8,6 +8,18 @@ The [arithmetic Lab](lab.py) implements `evaluate` using GPU inference.
 `few_shot` controls how many rows from `train` appear in the prompt. The Lab
 scores the model's answers on `dev`. The template keeps model weights fixed.
 
+## Try it without a GPU
+
+[`configs/cpu.json`](configs/cpu.json) selects the `mock` backend, which returns
+a fixed reply instead of calling a model. The run exercises the Controller, the
+Lab operations and the receipts; every score is 0 and the receipts are marked
+`simulated`. Use it to check your copy before a model server is available.
+
+```sh
+rsicomposer run --plugin src/rsicomposer/labs/_template --plugin src/rsicomposer/algorithms/_template \
+  --config src/rsicomposer/labs/_template/configs/cpu.json --data-dir runs/cpu-lab-template
+```
+
 ## Connect a GPU model
 
 The templates use a GPU-backed Chat Completions endpoint. The Lab sends a

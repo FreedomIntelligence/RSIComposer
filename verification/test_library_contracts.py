@@ -107,7 +107,7 @@ else:
         method.register(registry)  # No Lab plugin yet: its Controller may still pair with another Lab.
         whole = {'method': {'name': 'template_prompt_search'}}
         pair = {'controller': {'name': 'template_prompt_search'}, 'labs': {'math': {'name': 'template_math'}}}
-        with self.assertRaisesRegex(ValueError, 'Unknown Lab: template_math'):
+        with self.assertRaisesRegex(ValueError, "Unknown Lab: 'template_math'"):
             registry.build(whole)
         registry.register_lab('other', lambda *_: None, version='2')
         registry.build({**pair, 'labs': {'math': {'name': 'other'}}})
@@ -139,7 +139,7 @@ else:
         registry.register_method('private', MethodDefinition.from_factories(controller=method.CONTROLLER,
             labs={'internal': lambda *_: None}, version='1'))
         registry.build({'method': {'name': 'private'}})
-        with self.assertRaisesRegex(ValueError, 'Unknown Lab: internal'):
+        with self.assertRaisesRegex(ValueError, "Unknown Lab: 'internal'"):
             registry.build({**pair, 'labs': {'math': {'name': 'internal'}}})
 
     def test_bound_graph_lab_has_one_port_in_portable_and_durable_inventory(self):

@@ -5,6 +5,7 @@ Unix broker grants fixed-model inference, not host TCP/network or GPU access.
 Validation metrics are host-scored; heldout feedback is delivered only after
 Controller finish, through host-owned sealed evaluation.
 """
+from rsicomposer.api import reject_unknown_options
 import csv
 from hashlib import sha256
 from dataclasses import asdict
@@ -34,8 +35,7 @@ from rsicomposer.api import (
 def validate_config(config):
     allowed = {'input_dir', 'validation_data', 'heldout_data', 'endpoints', 'model',
                'python', 'timeout', 'max_tokens', 'calls_per_question', 'output_subdir'}
-    if set(config) - allowed:
-        raise ValueError('Unknown aide_program option')
+    reject_unknown_options(config, allowed, 'the aide_program Lab config')
     for key in ('input_dir', 'validation_data', 'heldout_data', 'model'):
         if not isinstance(config.get(key), str) or not config[key].strip():
             raise ValueError('aide_program requires ' + key)

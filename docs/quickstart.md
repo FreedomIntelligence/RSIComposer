@@ -49,13 +49,16 @@ rsicomposer run --config src/rsicomposer/algorithms/rest_em/configs/cpu/rest_em.
   --data-dir runs/quickstart
 ```
 
-The command prints `result.json` when it finishes. Use a new `--data-dir` for
-each run.
+The command prints `result.json` to standard output and a one-line summary to
+standard error when it finishes. It exits with a nonzero status when the run
+could not do its work: no operation completed, or the Controller reported a
+failure (for example, a model endpoint that was never reachable). Use a new
+`--data-dir` for each run.
 
 ## Read the results
 
-`result.json` stores every receipt in `events`. This prints each operation and
-its metrics:
+`result.json` stores the receipts of this invocation in `events`. This prints
+each operation and its metrics:
 
 ```sh
 python - <<'EOF'
@@ -63,20 +66,28 @@ import json
 result = json.load(open('runs/quickstart/result.json'))
 print(result['status'], result['stop_reason'])
 for event in result['events']:
-    receipt = event.get('operation_result') or {}
-    print(receipt.get('summary'), receipt.get('data', {}).get('quality_metrics', ''))
+    receipt = event.get('operation_result')
+    if receipt:  # other events record waits and the final decision
+        print(receipt['summary'], receipt['data'].get('quality_metrics', ''))
 EOF
 ```
 
 ```text
 finished researcher_finished
-evaluate completed {'accuracy': 1.0, 'eval_samples': 1}
+Math evaluation completed {'accuracy': 1.0, 'correct': 1, 'math_accuracy': 1.0, 'math_correct': 1, 'math_count': 1}
 generate completed
 filter completed
 train completed
-evaluate completed {'accuracy': 1.0, 'eval_samples': 1}
+Math evaluation completed {'accuracy': 1.0, 'correct': 1, 'math_accuracy': 1.0, 'math_correct': 1, 'math_count': 1}
 …
+select completed
 ```
+
+The fixture has one development problem and a simulated model, so the accuracy
+stays at 1.0; the run shows the loop, not an improvement. Every receipt is also
+stored under `lab_receipts/`. When a durable run is resumed, `result.json`
+describes the latest invocation and earlier ones are kept as `result.1.json`,
+`result.2.json`, and so on.
 
 The [Concepts](concepts.md#what-a-run-writes) page describes the other files in
 the run directory.
@@ -94,6 +105,10 @@ OpenAI-compatible Chat Completions endpoint, such as vLLM.
      --config src/rsicomposer/algorithms/_template/configs/run.json \
      --data-dir runs/gpu-quickstart
    ```
+
+To check the wiring before a model server is available, use
+`configs/cpu.json` in place of `configs/run.json`. Its `mock` backend returns a
+fixed reply, so every score is 0 and the receipts are marked `simulated`.
 
 The two `--plugin` options load the template Lab and the template method, which
 are not built in. `controller_report` in `result.json` shows each candidate's

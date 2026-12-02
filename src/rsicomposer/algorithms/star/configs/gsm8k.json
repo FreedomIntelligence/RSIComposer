@@ -1,6 +1,6 @@
 {
   "objective": "STaR full-text GSM8K local four-round profile",
-  "data_dir": "../../../../../runs/star-gsm8k",
+  "data_dir": "runs/star-gsm8k",
   "max_decision_steps": 18,
   "framework": {
     "method": {

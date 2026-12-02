@@ -127,7 +127,7 @@ class RemoteModelBackend:
                 exc.close()
             raise ModelTransportError(f"Model service returned HTTP {status}") from None
         except (URLError, TimeoutError, OSError):
-            raise ModelTransportError("Model service could not be reached or timed out") from None
+            raise ModelTransportError(f"Model service at {self.binding.endpoint} could not be reached or timed out") from None
         if len(body) > self.binding.max_response_bytes:
             raise ModelResponseError("Model response exceeded the configured size limit")
         try:

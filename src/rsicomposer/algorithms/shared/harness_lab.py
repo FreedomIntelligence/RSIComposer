@@ -13,6 +13,7 @@ verifiers in parallel processes.
 Config: {"manifest", "endpoints", "model", "max_calls", "max_tokens", "workers",
 "grading_workers", "sandbox_workers", "seed", "temperature", "timeout", "trials"}.
 """
+from rsicomposer.api import reject_unknown_options
 from dataclasses import asdict
 from hashlib import sha256
 from pathlib import Path
@@ -36,8 +37,7 @@ _COUNTS = ('max_calls', 'max_tokens', 'workers', 'grading_workers', 'sandbox_wor
 
 def validate_config(config):
     allowed = {'manifest', 'endpoints', 'model', 'seed', 'temperature', *_COUNTS}
-    if set(config) - allowed:
-        raise ValueError('Unknown harness_math option')
+    reject_unknown_options(config, allowed, 'the harness_math Lab config')
     for key in ('manifest', 'endpoints', 'model'):
         if key not in config:
             raise ValueError('Missing harness_math ' + key)

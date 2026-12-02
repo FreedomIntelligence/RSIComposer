@@ -7,6 +7,7 @@ inside upstream AIDE; the host never substitutes its own search policy.
 Upstream (MIT): https://github.com/WecoAI/aideml/tree/ad73d227af481bea3de06f884f41b2993dd6453a
 Loaded from a separate clean checkout; no upstream implementation is bundled.
 """
+from rsicomposer.api import reject_unknown_options
 import math
 import re
 import sys
@@ -25,8 +26,7 @@ def validate_config(config):
     allowed = {'upstream_root', 'worker_python', 'task_file',
                'iterations', 'lab', 'seed', 'timeout', 'endpoint', 'model',
                'max_tokens', 'native_config', 'disable_thinking', 'output_subdir', 'execution_timeout'}
-    if set(config) - allowed:
-        raise ValueError('Unknown aide controller option')
+    reject_unknown_options(config, allowed, 'the aide Controller config')
     for key in ('upstream_root', 'task_file', 'endpoint', 'model'):
         if not isinstance(config.get(key), str) or not config[key].strip():
             raise ValueError('aide requires ' + key)

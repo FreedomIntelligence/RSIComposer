@@ -1,6 +1,6 @@
 {
   "objective": "MetaRSI-derived small real GSM8K run; fixed public input and local SmolLM2 with optional LoRA proposal",
-  "data_dir": "../../../../../runs/meta-rsi-gsm8k",
+  "data_dir": "runs/meta-rsi-gsm8k",
   "max_decision_steps": 120,
   "budget": {
     "seconds": 5400,

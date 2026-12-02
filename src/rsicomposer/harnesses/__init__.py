@@ -1,12 +1,13 @@
 """Optional reusable harness implementations; loop mechanics do not import these."""
 
+from rsicomposer.loops.contracts.options import reject_unknown_options
+
 
 def _python_step(context, config):
     from functools import partial
     from .python_step import sandbox_step
     from rsicomposer.runtime.orchestration.run_policy import positive
-    if set(config) - {'timeout'}:
-        raise ValueError('Unknown python_step harness option')
+    reject_unknown_options(config, {'timeout'}, 'the python_step harness config')
     timeout = config.get('timeout', 5)
     positive(timeout, 'timeout')
     return partial(sandbox_step, timeout=timeout)

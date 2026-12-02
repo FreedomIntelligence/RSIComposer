@@ -1,6 +1,6 @@
 {
   "objective": "Mechanism-only real CPU LoRA smoke with three verifier-checked arithmetic train trajectories",
-  "data_dir": "../../../../../../runs/meta-rsi-real-lora",
+  "data_dir": "runs/meta-rsi-real-lora",
   "budget": {
     "seconds": 420,
     "model_calls": 64,

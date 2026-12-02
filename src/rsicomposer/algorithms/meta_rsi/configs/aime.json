@@ -1,6 +1,6 @@
 {
   "objective": "MetaRSI reconstruction: prompt-only Harness and matched multi-term adaptation on sealed AIME 2025/2026",
-  "data_dir": "../../../../../runs/meta-rsi-aime",
+  "data_dir": "runs/meta-rsi-aime",
   "max_decision_steps": 360,
   "budget": {
     "seconds": 21600,

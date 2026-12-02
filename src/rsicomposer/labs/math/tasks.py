@@ -156,7 +156,11 @@ def load_splits(path, roles, *, verifiers=VERIFIERS, role_names=None, budgets=Tr
     from .benchmarks import official_problems
 
     path = Path(path).resolve()
-    manifest = path.read_bytes()
+    try:
+        manifest = path.read_bytes()
+    except FileNotFoundError:
+        raise ValueError(f'Lab `manifest` not found: {path}. A relative manifest path resolves from the '
+                         f'directory the command runs in ({Path.cwd()})') from None
     content = json.loads(manifest)
     if (not isinstance(content, dict) or content.get('schema_version') != 1
             or not isinstance(content.get('splits'), dict) or set(content['splits']) != set(roles)):

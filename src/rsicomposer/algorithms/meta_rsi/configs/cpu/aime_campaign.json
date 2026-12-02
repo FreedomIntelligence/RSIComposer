@@ -1,6 +1,6 @@
 {
   "objective": "Keyless AIME-protocol campaign smoke on arithmetic fixture data (not an AIME score)",
-  "data_dir": "../../../../../../runs/meta-rsi-aime-fixture",
+  "data_dir": "runs/meta-rsi-aime-fixture",
   "max_decision_steps": 220,
   "budget": {
     "seconds": 450,

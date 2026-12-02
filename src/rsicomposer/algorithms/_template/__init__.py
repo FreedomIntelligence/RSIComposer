@@ -5,6 +5,7 @@ and optional Memory (memory.py). Each is a separate factory, so each can be
 replaced on its own. Set "harness": "scoreboard" or "memory": "best_score" in
 the Controller config to try the prototypes; omit them for the defaults.
 """
+from rsicomposer.api import reject_unknown_options
 from rsicomposer.api import ControllerDefinition, MemoryAssembly, MethodDefinition, ResearchAssembly
 
 from .controller import PromptSearchController, validate_config as validate_policy
@@ -17,8 +18,7 @@ def policy_options(config):
 
 
 def validate_config(config):
-    if set(config) - {'max_evaluations', 'harness', 'memory', 'scoreboard_rows'}:
-        raise ValueError('Unknown template Controller option')
+    reject_unknown_options(config, {'max_evaluations', 'harness', 'memory', 'scoreboard_rows'}, 'the template Controller config')
     validate_policy(policy_options(config))
     if config.get('harness', 'default') not in ('default', 'scoreboard'):
         raise ValueError('harness must be default or scoreboard')

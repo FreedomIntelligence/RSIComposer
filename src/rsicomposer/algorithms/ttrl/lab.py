@@ -6,6 +6,7 @@ Independent reference implementation of https://arxiv.org/abs/2504.16084.
 TTRL upstream reference: MIT (Copyright 2025 PRIME-RL).
 https://github.com/PRIME-RL/TTRL/blob/5806e119789132fcb43552beaf2532d7d0447213/LICENSE
 """
+from rsicomposer.api import reject_unknown_options
 import math
 from collections import Counter
 from statistics import mean, stdev
@@ -69,8 +70,7 @@ def validate_config(config):
                'gradient_checkpointing', 'temperature', 'enforce_eager', 'gpu_memory_utilization', 'stop',
                'inference_cuda_home', 'training_cuda_home', 'eval_samples', 'evaluation_temperature',
                'evaluation_top_p', 'top_p', 'apply_chat_template'}
-    if set(config) - allowed:
-        raise ValueError('Unknown TTRL Lab option')
+    reject_unknown_options(config, allowed, 'the TTRL Lab config')
     validate_engine(config)
     if config.get('batch_size', 1) != 1:
         raise ValueError('GRPO currently requires one sequence per GPU microbatch')

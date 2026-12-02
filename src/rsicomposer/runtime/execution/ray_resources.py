@@ -3,6 +3,7 @@
 Ray places bundles. This broker grants whole bundle indexes, with strict
 priority/FIFO ordering, and shares those indexes only for explicit colocation.
 """
+from rsicomposer.loops.contracts.options import reject_unknown_options
 import fcntl
 from hashlib import sha256
 import ipaddress
@@ -103,8 +104,7 @@ def _grant(allocations, gpus, cpus, *, keep_devices=False):
 
 
 def validate_ray_resources(config):
-    if set(config) - {'executor', 'pools', 'placement', 'weight_sync', 'host'}:
-        raise ValueError('Unknown Ray resources configuration field')
+    reject_unknown_options(config, {'executor', 'pools', 'placement', 'weight_sync', 'host'}, 'the Ray `resources` config')
     host = config.get('host', {})
     timeouts = {'heartbeat_interval', 'heartbeat_timeout', 'owner_ready_timeout', 'gpu_lock_timeout'}
     if not isinstance(host, dict) or set(host) - {

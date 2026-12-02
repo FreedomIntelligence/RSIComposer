@@ -11,6 +11,7 @@ Only development metrics are delivered during research.
 External training backend (Apache-2.0), installed separately:
 https://github.com/hiyouga/LLaMA-Factory/tree/ca75f1edf3cb50343ed1c98605141c3e22075b5f
 """
+from rsicomposer.api import reject_unknown_options
 import json
 import math
 import os
@@ -83,8 +84,7 @@ def validate_config(config):
         'training_cuda_home', 'max_tokens', 'max_length', 'enforce_eager', 'gpu_memory_utilization',
         'seed', 'output_subdir', 'max_epochs', 'max_steps', 'max_train_samples',
         'max_batch_size', 'max_cutoff_len', 'data_timeout'}
-    if not isinstance(config, dict) or set(config) - allowed:
-        raise ValueError('Unknown llm_finetune Lab option')
+    reject_unknown_options(config, allowed, 'the llm_finetune Lab config')
     for key in ('initial_model', 'manifest', 'llama_factory_root'):
         if not isinstance(config.get(key), str) or not config[key].strip():
             raise ValueError('Missing llm_finetune ' + key)

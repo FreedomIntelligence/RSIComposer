@@ -1,6 +1,6 @@
 {
   "objective": "Eight-GPU ReST^EM with Qwen2.5-7B Base on MATH",
-  "data_dir": "../../../../../runs/rest-em-math-8gpu",
+  "data_dir": "runs/rest-em-math-8gpu",
   "max_decision_steps": 12,
   "framework": {
     "method": {

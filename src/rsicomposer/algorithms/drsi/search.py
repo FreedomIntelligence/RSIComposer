@@ -1,4 +1,5 @@
 """Compare two solver rewrites on the full dev split before changing either prompt."""
+from rsicomposer.api import reject_unknown_options
 from copy import deepcopy
 from dataclasses import asdict
 from operator import gt, lt
@@ -68,8 +69,7 @@ class PromptSearchController:
     def validate_config(cls, config):
         if not isinstance(config, dict) or config.get('mode') != cls.mode:
             raise ValueError(f'DRSI {cls.mode.replace("_", " ")} requires mode={cls.mode}')
-        if config.keys() - _DEFAULTS.keys() - {'mode'}:
-            raise ValueError('Unknown DRSI prompt search option')
+        reject_unknown_options(config, _DEFAULTS.keys() | {'mode'}, 'the DRSI search Controller config')
         if config.get('unlock', _DEFAULTS['unlock']) not in ('adaptive', 'fixed', 'always', 'scheduled'):
             raise ValueError('unlock must be adaptive, fixed, always or scheduled')
         for key in ('rounds', 'patience', 'unlock_round'):

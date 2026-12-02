@@ -1,6 +1,6 @@
 {
   "objective": "SEAL SQuAD pilot: self-edit generation, inner SFT rewards, top-1 outer SFT, independent final evaluation",
-  "data_dir": "../../../../../runs/seal-pilot",
+  "data_dir": "runs/seal-pilot",
   "max_decision_steps": 12,
   "framework": {
     "method": {

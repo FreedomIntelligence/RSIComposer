@@ -1,5 +1,5 @@
 objective = "GEPA instruction search using the authors' AIME evaluation protocol"
-data_dir = "../../../../../runs/gepa-aime"
+data_dir = "runs/gepa-aime"
 max_decision_steps = 3000
 
 [backends.local]

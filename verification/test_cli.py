@@ -115,7 +115,7 @@ def register(registry):
     def test_invalid_limit_and_selection(self):
         self.assertIn('must be positive', self.cli('--max-decision-steps', '0', exit_code=2))
         self.raw['framework']['labs']['math']['name'] = 'missing_fixture'
-        self.assertIn('Unknown Lab: missing_fixture', self.cli(exit_code=2))
+        self.assertIn("Unknown Lab: 'missing_fixture'", self.cli(exit_code=2))
 
 
 class DurableStartupTest(unittest.TestCase):
@@ -250,7 +250,7 @@ cli.main()
         retry_plugin.write_bytes(self.plugin.read_bytes())
         retry = self.cli('run', '--durable', '--config', str(self.config), '--plugin', str(retry_plugin))
         self.assertEqual(retry.returncode, 2, retry.stderr)
-        self.assertIn('Workspace is not empty', retry.stderr)
+        self.assertIn('is not empty. Choose a new --data-dir', retry.stderr)
         self.assertEqual(manifest.read_bytes(), saved)
         # Deliberately omit --plugin: resume must use the committed launch metadata.
         resume = self.cli('resume', '--data-dir', str(self.workspace))

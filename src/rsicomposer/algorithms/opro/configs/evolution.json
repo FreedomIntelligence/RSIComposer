@@ -1,6 +1,6 @@
 {
   "objective": "OPRO GSM8K evolution prompt optimization",
-  "data_dir": "../../../../../runs/opro-evolution",
+  "data_dir": "runs/opro-evolution",
   "max_decision_steps": 192,
   "backends": {
     "local": {

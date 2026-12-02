@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING as _TYPE_CHECKING
 
 
 _EXPORTS = {
+    'reject_unknown_options': ('rsicomposer.loops.contracts.options', 'reject_unknown_options'),
     'SwapPlanner': ('rsicomposer.loops.contracts.controller_swap', 'SwapPlanner'),
     'NestedRun': ('rsicomposer.runtime.execution.nested', 'NestedRun'),
     'ReadOnlyEvidenceView': ('rsicomposer.runtime.evidence.view', 'ReadOnlyEvidenceView'),
@@ -247,6 +248,7 @@ def __dir__():
 
 
 if _TYPE_CHECKING:
+    from rsicomposer.loops.contracts.options import reject_unknown_options as reject_unknown_options
     from rsicomposer.loops.contracts.controller_swap import SwapPlanner as SwapPlanner
     from rsicomposer.runtime.execution.nested import NestedRun as NestedRun
     from rsicomposer.runtime.evidence.view import ReadOnlyEvidenceView as ReadOnlyEvidenceView

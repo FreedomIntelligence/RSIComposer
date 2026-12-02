@@ -15,7 +15,7 @@ import unittest
 
 from rsicomposer.algorithms.drsi.proposer import SEED_RULE
 from rsicomposer.runtime.storage.codec import decode
-from verification.test_reflection_pair_cli import PLUGIN, PRESETS, ROOT, fixture_items, load
+from verification.test_reflection_pair_cli import PRESETS, ROOT, fixture_items, load
 
 
 LOCAL_MANIFEST = Path('/tmp/rsicomposer-native-reflection.tnJLZaKz/cli-test-data/manifest-dev-2024-2025.json')
@@ -168,7 +168,7 @@ class ReflectionTenCLITest(unittest.TestCase):
             thread.start()
             try:
                 process = subprocess.run([sys.executable, '-B', '-m', 'rsicomposer', 'run', '--durable',
-                                          '--config', 'config.json', '--plugin', str(PLUGIN), '--no-monitor'],
+                                          '--config', 'config.json', '--no-monitor'],
                                          cwd=root, env={**os.environ, 'PYTHONPATH': str(ROOT / 'src'),
                                                         'PYTHONDONTWRITEBYTECODE': '1', 'no_proxy': '127.0.0.1'},
                                          text=True, capture_output=True, timeout=360)

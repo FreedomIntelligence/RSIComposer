@@ -1,6 +1,6 @@
 {
   "objective": "RRSI harness-only MATH pilot: fixed Qwen3.5-9B, no RL or weight updates",
-  "data_dir": "../../../../../runs/rrsi-math",
+  "data_dir": "runs/rrsi-math",
   "max_decision_steps": 24,
   "framework": {
     "method": {

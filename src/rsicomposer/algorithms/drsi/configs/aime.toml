@@ -1,5 +1,5 @@
 objective = "Measure the frozen DRSI solver on AIME 2024 and AIME 2025"
-data_dir = "../../../../../runs/drsi-aime"
+data_dir = "runs/drsi-aime"
 rounds = 1
 max_decision_steps = 4
 

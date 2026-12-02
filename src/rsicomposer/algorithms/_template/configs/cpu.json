@@ -1,0 +1,35 @@
+{
+  "objective": "Check the template wiring without a GPU; the mock model returns a fixed reply, so scores are not meaningful",
+  "max_decision_steps": 8,
+  "backends": {
+    "mock": {
+      "kind": "mock"
+    }
+  },
+  "roles": {
+    "actor": {
+      "backend_id": "mock",
+      "model_id": "mock-model",
+      "revision": "mock"
+    }
+  },
+  "data_dir": "runs/cpu-method-template",
+  "framework": {
+    "method": {
+      "name": "template_prompt_search",
+      "config": {
+        "controller": {
+          "max_evaluations": 3
+        },
+        "labs": {
+          "math": {
+            "datasets": {
+              "train": "src/rsicomposer/labs/_template/data/train.jsonl",
+              "dev": "src/rsicomposer/labs/_template/data/dev.jsonl"
+            }
+          }
+        }
+      }
+    }
+  }
+}

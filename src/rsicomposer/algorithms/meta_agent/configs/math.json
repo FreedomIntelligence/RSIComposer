@@ -1,6 +1,6 @@
 {
   "objective": "Improve the fixed-model math inference harness through search feedback. Inspect baseline, measure it, propose general harness changes and measure candidates. Choose whether to continue and which candidate to select using search evidence and token cost. Record selection and finish with an honest search report; the host then compares baseline and selected on heldout. No weight updates or validated self-reflection are installed.",
-  "data_dir": "../../../../../runs/meta-agent-math",
+  "data_dir": "runs/meta-agent-math",
   "max_decision_steps": 32,
   "backends": {
     "local": {

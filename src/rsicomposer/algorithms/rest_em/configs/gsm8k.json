@@ -1,6 +1,6 @@
 {
   "objective": "Two-round ReST^EM pilot with Qwen2.5-7B Base and GSM8K",
-  "data_dir": "../../../../../runs/rest-em-gsm8k",
+  "data_dir": "runs/rest-em-gsm8k",
   "max_decision_steps": 12,
   "framework": {
     "method": {

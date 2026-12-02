@@ -2,6 +2,7 @@ import argparse
 from contextlib import ExitStack
 from dataclasses import asdict, replace
 import json
+import shutil
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 import sys
@@ -46,12 +47,15 @@ def _load_launch(args):
     for path in args.plugin:
         registry.load_plugin(path)
     modules = registry.build(selection)
-    config = ApplicationConfig.from_dict(raw, base_dir=args.config.resolve().parent)
+    if args.data_dir is not None:
+        raw['data_dir'] = str(args.data_dir.resolve())
+    elif 'data_dir' not in raw:
+        raise ValueError('No output directory: pass --data-dir or set `data_dir` in the run config')
+    # Every relative path in a run config resolves from the directory the command runs in.
+    config = ApplicationConfig.from_dict(raw, base_dir=Path.cwd())
     limit_source = 'config' if config.max_decision_steps is not None else 'cli_default'
     if config.max_decision_steps is None:
         config = replace(config, max_decision_steps=_DEFAULT_CLI_DECISION_STEPS)
-    if args.data_dir is not None:
-        config = replace(config, data_dir=args.data_dir.resolve())
     permissions = (ActionPermissions.from_dict(json.loads(args.permissions.read_text()))
                    if args.permissions is not None else None)
     return config, modules, permissions, limit_source
@@ -153,6 +157,11 @@ def _run_and_save(app, args, limit_source):
                 output = _run_output(app, args, limit_source)
                 output['cleanup'] = {'status': 'pending'}
                 finalization.enter_context(app._hold_workspace_lock())
+                if args.command == 'resume' and path.is_file():
+                    # result.json describes one invocation. Keep the earlier ones beside it.
+                    number = 1 + sum(1 for _ in path.parent.glob('result.*.json'))
+                    path.replace(path.with_name(f'result.{number}.json'))
+                    output['earlier_results'] = [f'result.{index}.json' for index in range(1, number + 1)]
                 atomic_write(path, json_bytes(output))
                 pending = output
                 try:
@@ -183,14 +192,49 @@ def _run_and_save(app, args, limit_source):
     return output
 
 
+def _run_summary(output, path):
+    """One line for a person, and whether the run did what it was started for.
+
+    A run can end normally while its work failed, for example when the model
+    endpoint was never reachable. That is a failed run: say so and exit nonzero.
+    """
+    receipts = [event['operation_result'] for event in output['events'] if event.get('operation_result')]
+    failed = [receipt for receipt in receipts if receipt.get('status') == 'failed']
+    completed = sum(receipt.get('status') == 'completed' for receipt in receipts)
+    report = output.get('controller_report')
+    reported_failure = isinstance(report, dict) and report.get('status') == 'failed'
+    lines = [f"run {output['status']}" + (f" ({output['stop_reason']})" if output.get('stop_reason') else '')
+             + f": {len(receipts)} operation{'s' if len(receipts) != 1 else ''}, {len(failed)} failed; see {path}"]
+    if failed:
+        first = failed[0]
+        lines.append(f"first failure: {first.get('summary') or 'operation failed'}: {first.get('error')}")
+    if output['status'] == 'step_limit':
+        lines.append('stopped at the decision limit; raise --max-decision-steps, or continue a --durable run with '
+                     '`rsicomposer resume --data-dir`')
+    unsuccessful = reported_failure or (bool(failed) and completed == 0)
+    if unsuccessful:
+        lines.append('the Controller reported a failed run' if reported_failure
+                     else 'no operation completed')
+    return lines, unsuccessful
+
+
+def _fresh(path):
+    return not path.exists() or (path.is_dir() and not any(path.iterdir()))
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description='RSIComposer: RSI controllers, Labs and feedback')
+    parser = argparse.ArgumentParser(
+        description='RSIComposer: run recursive self-improvement experiments. A Controller decides what to try, '
+                    'Labs run the experiments, and the host stores every receipt in the run directory.',
+        epilog='First run (no GPU):\n  rsicomposer run --config src/rsicomposer/algorithms/rest_em/configs/cpu/rest_em.json '
+               '--data-dir runs/quickstart\nList what a config can select:\n  rsicomposer catalog',
+        formatter_class=argparse.RawDescriptionHelpFormatter)
     try:
         installed_version = version('rsicomposer')
     except PackageNotFoundError:
         installed_version = 'source checkout (not installed)'
     parser.add_argument('--version', action='version', version=f'rsicomposer {installed_version}')
-    commands = parser.add_subparsers(dest='command', required=True)
+    commands = parser.add_subparsers(dest='command')
     catalog = commands.add_parser('catalog', help='List methods and reusable components without running them')
     catalog.add_argument('--plugin', type=Path, action='append', default=[],
                          help='Explicitly trust a registration file or method package directory; repeatable')
@@ -198,22 +242,26 @@ def main() -> None:
     explain = commands.add_parser('explain', help='Describe effective configuration without starting a run')
     for command in (run, explain):
         command.add_argument('--config', type=Path, required=True, help='Run configuration (.toml or .json)')
-        command.add_argument('--data-dir', type=Path)
+        command.add_argument('--data-dir', type=Path,
+                             help='Output directory for this run; must be new or empty. Overrides data_dir in the config')
         command.add_argument('--plugin', type=Path, action='append', default=[],
                              help='Explicitly trust a registration file or method package directory; repeatable')
         command.add_argument('--permissions', type=Path, help='Host ActionPermissions JSON')
     for command in (run, explain):
-        command.add_argument('--rounds', type=int)
-        command.add_argument('--max-decision-steps', type=int)
+        command.add_argument('--rounds', type=int, help='Host rounds: how many times to restart the Controller loop (default 1)')
+        command.add_argument('--max-decision-steps', type=int,
+                             help='Stop after this many Controller decisions (default: the config value, else 64)')
     run.add_argument('--experiment-name', help='Name shown in RSIMonitor')
     run.add_argument('--parent-run-id', help='Declare ancestry only; does not restore model or memory state')
-    run.add_argument('--literature', type=Path, action='append', default=[])
+    run.add_argument('--literature', type=Path, action='append', default=[],
+                     help='A file to store as a literature artifact the Controller can read; repeatable')
     run.add_argument('--durable', action='store_true',
                      help='Checkpoint every step so `rsicomposer resume --data-dir` can continue this workspace')
     resume = commands.add_parser('resume', help='Continue a durable workspace, or restore a snapshot into a NEW one')
     resume.add_argument('--snapshot', type=Path,
                         help='Restore this quiescent snapshot into --data-dir; omit to continue a durable run')
-    resume.add_argument('--data-dir', type=Path, required=True)
+    resume.add_argument('--data-dir', type=Path, required=True,
+                        help='The durable run directory to continue, or a new directory to restore --snapshot into')
     # Keep parsing the former flag so callers get a specific unsupported error.
     resume.add_argument('--run-id', help=argparse.SUPPRESS)
     resume.add_argument('--plugin', type=Path, action='append', default=[],
@@ -222,11 +270,15 @@ def main() -> None:
         command.add_argument('--probe', type=Path, action='append', default=[],
                              help='Trusted Python observation plugin with register(observations); repeatable')
         command.add_argument('--no-monitor', action='store_true', help='Run without the optional Monitor publisher')
-    resume.add_argument('--rounds', type=int)
-    resume.add_argument('--max-decision-steps', type=int)
+    resume.add_argument('--rounds', type=int, help='Host rounds for this invocation')
+    resume.add_argument('--max-decision-steps', type=int, help='Stop after this many further Controller decisions')
     inspect = commands.add_parser('inspect', help='Validate and describe a local snapshot')
     inspect.add_argument('--snapshot', type=Path, required=True)
     args = parser.parse_args()
+    if args.command is None:
+        parser.print_help()
+        parser.exit(2)
+    unsuccessful = False
     try:
         if args.command == 'catalog':
             registry = Registry()
@@ -250,9 +302,17 @@ def main() -> None:
                 if args.parent_run_id is not None:
                     config = replace(config, parent_run_id=args.parent_run_id)
                 launch = json_bytes({'plugins': list(modules.plugin_paths)}) if args.durable else None
-                app = Application(config, modules=modules, action_permissions=permissions,
-                                  durable=args.durable, _cli_launch=launch,
-                                  _initial_literature=tuple(args.literature) if args.durable else ())
+                created = _fresh(config.data_dir)
+                try:
+                    app = Application(config, modules=modules, action_permissions=permissions,
+                                      durable=args.durable, _cli_launch=launch,
+                                      _initial_literature=tuple(args.literature) if args.durable else ())
+                except BaseException:
+                    # Nothing ran. Do not leave a half-initialized directory that blocks the next attempt.
+                    if created:
+                        shutil.rmtree(config.data_dir, ignore_errors=True)
+                    raise
+                print(f'rsicomposer: writing this run to {config.data_dir}', file=sys.stderr)
             elif args.snapshot is not None:
                 app = restore_snapshot(args.snapshot, args.data_dir, run_id=args.run_id, plugins=args.plugin)
             else:
@@ -260,14 +320,25 @@ def main() -> None:
                     raise ValueError('Durable resume preserves run identity; --run-id is not supported')
                 root = args.data_dir.resolve()
                 saved = root / 'framework.json'
+                if not root.is_dir():
+                    raise ValueError(f'{root} does not exist; pass the --data-dir of the run to continue')
                 if not saved.exists():
-                    raise ValueError(f'No CLI launch metadata in {root}; use the original CLI durable workspace')
+                    raise ValueError(f'{root} was not started with `rsicomposer run --durable`, so it cannot be continued. '
+                                     'Start a new run with --durable, or restore a snapshot with --snapshot')
                 if not (root / 'recovery' / 'checkpoint.json').is_file():
                     raise ValueError(f'Durable startup did not commit an initial checkpoint in {root}; '
                                      'start a new run in a fresh directory')
                 launch = json.loads(saved.read_text())
                 app = Application.resume(root, plugins=args.plugin or launch['plugins'])
             output = _run_and_save(app, args, limit_source)
+            lines, unsuccessful = _run_summary(output, app.config.data_dir / 'result.json')
         print(json.dumps(output, ensure_ascii=False, indent=2))
+        if args.command in ('run', 'resume'):
+            for line in lines:
+                print(f'rsicomposer: {line}', file=sys.stderr)
+    except KeyError as exc:
+        parser.exit(2, f'rsicomposer: {exc.args[0] if exc.args and isinstance(exc.args[0], str) else exc}\n')
     except (TypeError, ValueError, OSError, RuntimeError, ImportError) as exc:
         parser.exit(2, f'rsicomposer: {exc}\n')
+    if unsuccessful:
+        sys.exit(1)

@@ -10,6 +10,7 @@ The Controller owns phase ordering and model selection; it names a split in
 provenance: generated and accepted samples are files under the run directory
 that later stages must reference exactly as published.
 """
+from rsicomposer.api import reject_unknown_options
 import json
 import math
 import re
@@ -38,8 +39,9 @@ def validate_config(config):
                'inference_python', 'training_python', 'gpu_memory_utilization',
                'max_num_seqs', 'max_num_batched_tokens', 'train_gradient_checkpointing', 'trainer',
                'sealed_split'}
-    if set(config) - allowed or config.get('engine', config.get('mode', 'fixture')) not in ('fixture', 'transformers', 'vllm'):
-        raise ValueError('Unknown math Lab configuration or engine')
+    reject_unknown_options(config, allowed, 'the rest_em Lab config')
+    if config.get('engine', config.get('mode', 'fixture')) not in ('fixture', 'transformers', 'vllm'):
+        raise ValueError('rest_em Lab `engine` must be fixture, transformers or vllm')
     if config.get('engine', config.get('mode')) == 'vllm' and config.get('device', 'cuda') != 'cuda':
         raise ValueError('vllm requires CUDA')
     if 'trainer' in config:

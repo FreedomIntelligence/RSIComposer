@@ -1,5 +1,5 @@
 objective = "Search AIME solver instructions and compare changes to the proposal rule on development data"
-data_dir = "../../../../../runs/drsi-aime-search"
+data_dir = "runs/drsi-aime-search"
 max_decision_steps = 64
 
 # Three rounds: up to 240 actor requests (including sealed) and 9 proposer requests.

@@ -2,6 +2,7 @@
 Upstream (MIT): https://github.com/microsoft/RD-Agent/tree/484776c211e4fbbeef03e0ec00d6bbee7362a4f4
 Loaded from a separate clean checkout; no upstream implementation is bundled.
 """
+from rsicomposer.api import reject_unknown_options
 from copy import deepcopy
 from pathlib import Path
 import re
@@ -13,8 +14,7 @@ from rsicomposer.algorithms.ft_agent.upstream import FT_AGENT_REVISION
 
 def validate_config(config):
     allowed = {'upstream_root', 'python', 'iterations', 'lab', 'researcher', 'timeout', 'output_subdir'}
-    if not isinstance(config, dict) or set(config) - allowed:
-        raise ValueError('Unknown ft_agent controller option')
+    reject_unknown_options(config, allowed, 'the ft_agent Controller config')
     if not isinstance(config.get('upstream_root'), str) or not config['upstream_root'].strip():
         raise ValueError('ft_agent requires the pinned upstream_root')
     for key, default in (('iterations', 2), ('timeout', 3600)):

@@ -1,6 +1,6 @@
 {
   "objective": "OPRO GSM8K independent_candidates prompt optimization",
-  "data_dir": "../../../../../runs/opro-independent_candidates",
+  "data_dir": "runs/opro-independent_candidates",
   "max_decision_steps": 192,
   "backends": {
     "local": {

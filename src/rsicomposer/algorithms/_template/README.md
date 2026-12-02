@@ -14,7 +14,20 @@ changes the prompt configuration; the model weights stay fixed.
 | [`__init__.py`](__init__.py) | When the method is selected, it takes the public Lab definition from `registry.lab('template_math')`. The same factory and validator serve standalone pairing. Pass a private factory instead if your method needs its own environment. |
 | [`configs/run.json`](configs/run.json) | `framework.method` selects the registered method and passes the Controller and Lab options. `backends` and `roles.actor` select the GPU model. |
 
-Start the [GPU endpoint](../../labs/_template/README.md#connect-a-gpu-model). Then copy
+For the smallest possible Controller, a single file with one `decide` method,
+start from [Write a Controller and load it as a plugin](../../../../docs/compose.md#write-a-controller-and-load-it-as-a-plugin).
+This template is the fuller example: a Policy, Harness and Memory packaged as a method.
+
+To check the wiring without a model server, run [`configs/cpu.json`](configs/cpu.json).
+Its `mock` backend returns a fixed reply, so every score is 0 and the receipts are
+marked `simulated`:
+
+```sh
+rsicomposer run --plugin src/rsicomposer/labs/_template --plugin src/rsicomposer/algorithms/_template \
+  --config src/rsicomposer/algorithms/_template/configs/cpu.json --data-dir runs/cpu-method-template
+```
+
+For real scores, start the [GPU endpoint](../../labs/_template/README.md#connect-a-gpu-model). Then copy
 this package from the repository root and run it:
 
 ```sh

@@ -32,6 +32,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 """
+from rsicomposer.api import reject_unknown_options
 import math
 import re
 import string
@@ -92,8 +93,7 @@ def validate_config(config):
                'temperature', 'enforce_eager', 'gpu_memory_utilization', 'inference_cuda_home', 'training_cuda_home',
                'profile', 'split_newlines', 'adaptation_seeds', 'evaluation_seeds',
                'inner_max_length', 'outer_gradient_accumulation_steps'}
-    if set(config) - allowed:
-        raise ValueError('Unknown SEAL Lab option')
+    reject_unknown_options(config, allowed, 'the SEAL Lab config')
     validate_reference_engine(config)
     if config.get('profile', 'reference') not in {'reference', 'paper'}:
         raise ValueError('SEAL profile must be reference or paper')

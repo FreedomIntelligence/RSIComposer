@@ -1,5 +1,5 @@
 objective = "Measure the fixed solver on AIME 2024 development and AIME 2025 sealed questions"
-data_dir = "../../../../../runs/drsi-aime-static-chat"
+data_dir = "runs/drsi-aime-static-chat"
 rounds = 1
 max_decision_steps = 4
 

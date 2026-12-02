@@ -16,7 +16,7 @@
       "revision": "local-snapshot"
     }
   },
-  "data_dir": "../../../../../runs/gpu-method-template",
+  "data_dir": "runs/gpu-method-template",
   "framework": {
     "method": {
       "name": "template_prompt_search",

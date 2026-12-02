@@ -1,6 +1,6 @@
 {
   "objective": "TTRL native official verl: full-parameter MATH-500, 64 votes / 32 train, 10 epochs, 16-sample pass@1",
-  "data_dir": "../../../../../runs/ttrl-paper",
+  "data_dir": "runs/ttrl-paper",
   "max_decision_steps": 16,
   "framework": {
     "method": {

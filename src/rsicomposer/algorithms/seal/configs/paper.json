@@ -1,6 +1,6 @@
 {
   "objective": "SEAL paper protocol: disjoint 50-document rounds, 5 candidates, 3 inner seeds, semantic rewards",
-  "data_dir": "../../../../../runs/seal-paper",
+  "data_dir": "runs/seal-paper",
   "max_decision_steps": 12,
   "framework": {
     "method": {

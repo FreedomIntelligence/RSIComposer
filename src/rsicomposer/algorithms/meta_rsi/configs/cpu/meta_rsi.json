@@ -1,6 +1,6 @@
 {
   "objective": "Verify the MetaRSI operator and controller-adoption workflow (simulated, keyless)",
-  "data_dir": "../../../../../../runs/meta-rsi-fixture",
+  "data_dir": "runs/meta-rsi-fixture",
   "max_decision_steps": 120,
   "budget": {
     "seconds": 240,

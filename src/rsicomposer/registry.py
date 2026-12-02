@@ -12,6 +12,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from .components import _json, _name
+from .loops.contracts.options import unknown_name
 from .methods import ControllerDefinition, MethodCatalog, MethodDefinition, MethodIdentity
 from .methods import _FactoryDefinition as _Registration
 from .runtime.storage.files import file_hash
@@ -80,7 +81,7 @@ class Registry:
         try:
             return self._labs[name]
         except KeyError:
-            raise ValueError(f'Unknown Lab: {name}') from None
+            raise ValueError(unknown_name('Lab', name, self._labs)) from None
 
     def register_component(self, kind, name, factory, *, version, validate_config=None):
         """Register a Harness, Memory or backend by role for use inside a method."""
@@ -263,7 +264,7 @@ class Registry:
             return self._with_controller_catalog(replace(modules, method_identity=identity))
         name, options = selection['controller']['name'], selection['controller']['config']
         if name not in self._controllers:
-            raise ValueError(f'Unknown controller: {name}')
+            raise ValueError(unknown_name('controller', name, self._controllers))
         controller = self._controllers[name]
         modules = self._bind_labs(controller.factory, options, selection['labs'],
             version=controller.version, validate_controller=controller.validate_config)

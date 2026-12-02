@@ -1,6 +1,6 @@
 {
   "objective": "Run native AIDE search over fixed-model GSM8K inference programs.",
-  "data_dir": "../../../../../runs/aide-gsm8k",
+  "data_dir": "runs/aide-gsm8k",
   "max_decision_steps": 16,
   "framework": {
     "method": {

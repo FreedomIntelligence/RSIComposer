@@ -167,7 +167,7 @@ class ReflectionB8CLITest(unittest.TestCase):
             thread.start()
             try:
                 result = subprocess.run([sys.executable, '-B', '-m', 'rsicomposer', 'run', '--durable',
-                                         '--config', 'config.json', '--plugin', str(ten.PLUGIN), '--no-monitor'],
+                                         '--config', 'config.json', '--no-monitor'],
                                         cwd=root, env={**os.environ, 'PYTHONPATH': str(ten.ROOT / 'src'),
                                                        'PYTHONDONTWRITEBYTECODE': '1', 'no_proxy': '127.0.0.1'},
                                         timeout=180, text=True, capture_output=True)

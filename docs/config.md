@@ -23,7 +23,9 @@ manifests and saved run state still use JSON.
       "name": "template_prompt_search",
       "config": {
         "controller": {"max_evaluations": 3},
-        "labs": {"math": {"datasets": {"train": "data/train.jsonl", "dev": "data/dev.jsonl"}}}
+        "labs": {"math": {"datasets": {
+          "train": "src/rsicomposer/labs/_template/data/train.jsonl",
+          "dev": "src/rsicomposer/labs/_template/data/dev.jsonl"}}}
       }
     }
   }
@@ -38,7 +40,7 @@ This example runs the method template, so it needs
 | Field | Required | Meaning |
 | --- | --- | --- |
 | `objective` | yes | The run's goal in plain text. Model-driven Controllers receive it in their input. |
-| `data_dir` | yes | Output directory. A relative path is resolved from the config file's directory. `--data-dir` overrides it and is resolved from the current directory. |
+| `data_dir` | unless `--data-dir` is given | Output directory; it must be new or empty. `--data-dir` overrides it. A relative path is resolved from the current directory. |
 | `framework` | yes | What to run: a method, or a Controller with Labs. See [Compose a system](compose.md). |
 | `max_decision_steps` | no | Maximum number of Controller decisions. Default: 64. |
 | `backends` | no | Model endpoints, keyed by an ID that `roles` refers to. |
@@ -196,10 +198,11 @@ This adapter currently uses the local RSIComposer executor and a single GPU node
 
 ## Path conventions
 
-Run commands from the repository root. Built-in presets and documentation follow consistent path rules:
+Run commands from the repository root. There is one rule: a relative path in a run config or on the command line is resolved from the current working directory.
 
-- `data_dir` in a config file is resolved relative to the config file's directory; `--data-dir` on the CLI overrides it and is resolved relative to the current working directory.
-- Dataset manifests, task paths, and external checkouts (such as `manifest`, `source_dir`, `upstream_root`, `artifact_dir`, `dspy_dir`, `few_shot_data`) are resolved relative to the current working directory unless an absolute path is given. Entries inside a JSON dataset manifest resolve relative to that manifest file.
+- This covers `data_dir` and `--data-dir`, dataset manifests, task paths, and external checkouts (such as `manifest`, `source_dir`, `upstream_root`, `artifact_dir`, `dspy_dir`, `few_shot_data`). The run prints the resolved output directory when it starts.
+- The one exception is inside a JSON dataset manifest: its entries resolve relative to the manifest file, so a prepared dataset can be moved as a unit.
+- The Python API keeps an explicit base: `ApplicationConfig.from_dict(raw, base_dir=...)` resolves a relative `data_dir` from `base_dir`.
 - Example configs use `<placeholder>` or `/path/to/...` for machine-specific absolute paths (such as Python interpreters, local model directories, or benchmark manifests).
 
 ## Command-line options
