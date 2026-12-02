@@ -57,6 +57,8 @@ In the model-driven modes (with or without the paper kernel) the model under imp
 
 The Lab still calls the same model inside `propose` for the operators' own diagnosis, proposal and review text; those calls are not Controller decisions yet and do not pass through the host model service.
 
+A model-driven Lab also offers the operations a Controller needs to author that text itself; the shipped Controllers do not use them yet. `prepare` takes the `propose` arguments, plus `split` (`train` for Data, `search` for a paper-kernel Harness), runs and stores that proposal's one train or search rollout, and returns its *brief*: the aggregates, digests and bounds that every request is built from with `authoring.py`, and review items as artifact references, never labels or completions. `propose` then accepts `prepare_id` and `authored`, the replies keyed by request binding. A stored reply always wins over a supplied one, and the receipt reports the stored digests, any superseded replies, and any unused ones. With the paper kernel, `gate_authored` reports, for each authored Data draft, whether it still needs a review or a revision.
+
 ## Run with real weights
 
 1. Prepare the adjunct environment (e.g. an isolated Python 3.13 venv) with `torch==2.8.0`, `transformers==4.56.2`, and `peft==0.17.1` for the small CPU example. These are not required dependencies of RSIComposer.

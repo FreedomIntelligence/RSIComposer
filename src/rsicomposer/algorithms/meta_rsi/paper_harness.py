@@ -194,10 +194,14 @@ def _entry_origins(winner, entries, trials, candidates, prior, incumbent):
     return result
 
 
-def search(lab, call, parent, eligible, *, from_model):
-    """Freeze one full search baseline. Diagnosticians see scoped aggregates, never the answer key."""
+def search(lab, call, parent, eligible, *, from_model, before=None, shards_only=False):
+    """Freeze one full search baseline. Diagnosticians see scoped aggregates, never the answer key.
+
+    `before` replays a persisted baseline observation. With `shards_only`, return that observation and
+    the shard views the diagnosticians would see, before any authoring or replay."""
     problems = list(lab.datasets[lab.cohorts['search']])
-    before = _observe(lab, parent, problems)
+    if before is None:
+        before = _observe(lab, parent, problems)
     protocol = lab._protocols['search']
     base = parent['harness']
     parent_key = lab._id(parent)
@@ -256,11 +260,11 @@ def search(lab, call, parent, eligible, *, from_model):
             cache[key] = _observe(lab, value, [problems[i] for i in indices])
         return cache[key]
 
-    winners = []
+    shards = []
     for cause, indices in groups.items():
         local = [before[i] for i in indices]
         tags = [episodes[i] for i in indices]
-        view = {
+        shards.append((cause, indices, local, tags, {
             'cause': cause,
             'causal_role': SIGNATURES[cause][0],
             'measurement_sha256': digest([frozen, tags]),
@@ -269,7 +273,13 @@ def search(lab, call, parent, eligible, *, from_model):
             'invalid_format': sum(r['status'] == 'invalid_format' for r in local),
             'truncated': sum(r['status'] == 'truncated' for r in local),
             'prompt_overlength': sum(r['finish_reason'] == 'prompt_budget' for r in local),
-        }
+        }))
+    if shards_only:
+        return before, [{'view': view, 'removable_entries': sorted(resolved) if cause == 'checkpoint_reconciliation'
+                         else []} for cause, _, _, _, view in shards]
+
+    winners = []
+    for cause, indices, local, tags, view in shards:
         proposals, actor = lab._domain_proposal(
             call,
             parent,

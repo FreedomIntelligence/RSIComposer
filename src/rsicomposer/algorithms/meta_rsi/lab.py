@@ -192,9 +192,10 @@ def _check_trial(settings, parent, child_config, *, runtime):
     return mounted_inputs(names, rows, protocols)
 
 
-def _spec(name, description, properties, *, read_only=False):
+def _spec(name, description, properties, *, read_only=False, optional=()):
     return OperationSpec(name, description, {'type': 'object', 'properties': properties,
-        'required': list(properties), 'additionalProperties': False}, read_only=read_only, idempotent=True)
+        'required': [key for key in properties if key not in optional], 'additionalProperties': False},
+        read_only=read_only, idempotent=True)
 
 
 def _string(values=None):
@@ -291,6 +292,14 @@ class _ServedEngine:
         return GenerationResponse(text, model, simulated=self._lab.engine.simulated)
 
 
+class _AuthoringNeeded(Exception):
+    """`gate_authored` reached an authored request with neither a stored nor a supplied reply."""
+
+    def __init__(self, kind, binding, item=None):
+        super().__init__(kind, binding)
+        self.kind, self.binding, self.item = kind, binding, item
+
+
 class MetaRSILab(MathLab):
     profile = PROFILE
     source_budgets = False
@@ -374,6 +383,8 @@ class MetaRSILab(MathLab):
         # A model-driven Controller authors its decisions with these weights through the Host model service.
         # The Lab serves its engine as the `lab` backend that roles.decision_maker names; that revision is the base.
         self._served = None
+        # The authoring context of the operation in progress (see _authoring_operation), and review-item refs.
+        self._authoring, self._review_refs = None, {}
         base = context.roles.get('decision_maker') if self.model_driven else None
         if base is not None:
             self._served = _ServedEngine(self, base)
@@ -454,14 +465,21 @@ class MetaRSILab(MathLab):
                 for candidate, baseline in ((self._seed_id, True), (self._selected, False)))
 
     def describe(self):
+        from .authoring import KINDS
+        request = {
+            'parent': _string(), 'operator': _string(OPERATORS), 'round': {'type': 'integer', 'minimum': 0},
+            'profile': _string(PROFILES), **({'strategy': {'type': 'string', 'maxLength': 512}}
+                                            if self.model_driven else {}),
+            **({'program_step': {'type': 'object'}, 'transition_guidance': {'type': 'object'},
+                'capability_epoch': {'type': 'integer', 'minimum': 0}} if self.paper_kernel is not None else {})}
+        # A model-driven request may name its `prepare` and carry the replies its Controller authored, by binding.
+        authoring = {'prepare_id': _string(), 'authored': {'type': 'object', 'additionalProperties': {
+            'type': 'object', 'properties': {'kind': _string(KINDS), 'response': {'type': 'string'}},
+            'required': ['kind', 'response'], 'additionalProperties': False}}} if self.model_driven else {}
         return (
             _spec('seed', 'Publish the starting MetaRSI candidate.', {}),
-            _spec('propose', 'Change only the requested data, harness or model component.', {
-                'parent': _string(), 'operator': _string(OPERATORS), 'round': {'type': 'integer', 'minimum': 0},
-                'profile': _string(PROFILES), **({'strategy': {'type': 'string', 'maxLength': 512}}
-                                                if self.model_driven else {}),
-                **({'program_step': {'type': 'object'}, 'transition_guidance': {'type': 'object'},
-                    'capability_epoch': {'type': 'integer', 'minimum': 0}} if self.paper_kernel is not None else {})}),
+            _spec('propose', 'Change only the requested data, harness or model component.', {**request, **authoring},
+                  optional=tuple(authoring)),
             _spec('evaluate', 'Score one candidate on a frozen development cohort.', {
                 'candidate': _string(), 'split': _string(('search', 'validation'))}),
             _spec('select', 'Release or retain the term system using the fixed evaluator.', {'candidate': _string(),
@@ -476,6 +494,12 @@ class MetaRSILab(MathLab):
              _spec('confirm_release', 'Confirm that a scheduler review describes the term release this Lab deployed.', {
                 'term': {'type': 'integer', 'minimum': 1}, 'candidate': _string(),
                 'decision': _string(('released', 'retained')), 'incumbent': _string()}, read_only=True),
+             ) if self.paper_kernel is not None else ()) + (
+            (_spec('prepare', 'Return the brief a proposal is authored from, after its one train or search rollout.',
+                   {**request, 'split': _string(('train', 'search'))}, optional=('split',)),
+             ) if self.model_driven else ()) + (
+            (_spec('gate_authored', 'Gate the authored drafts of a prepared paper Data proposal; report their stage.',
+                   {**request, **authoring}, optional=('authored',)),
              ) if self.paper_kernel is not None else ())
 
     def binding(self):
@@ -561,7 +585,12 @@ class MetaRSILab(MathLab):
             required = {'parent', 'operator', 'round', 'profile'} | ({'strategy'} if self.model_driven else set())
             if self.paper_kernel is not None:
                 required |= {'program_step', 'capability_epoch', 'transition_guidance'}
-            if call.name == 'propose' and set(args) == required:
+            # Model-driven only: `prepare`, `gate_authored` (paper kernel), and the authoring extras of `propose`.
+            extras = {'propose': {'prepare_id', 'authored'}, 'prepare': {'split'},
+                      **({'gate_authored': {'prepare_id', 'authored'}} if self.paper_kernel is not None else {}),
+                      }.get(call.name) if self.model_driven else None
+            if call.name == 'propose' and set(args) == required or (
+                    extras is not None and required <= set(args) <= required | extras):
                 if (not _text(args['parent']) or args['operator'] not in OPERATORS or args['profile'] not in PROFILES
                         or type(args['round']) is not int or args['round'] < 0):
                     raise LabToolError('Invalid MetaRSI proposal arguments')
@@ -574,7 +603,9 @@ class MetaRSILab(MathLab):
                             program_step_invalidator(args['program_step'], [args['operator']],
                                 resource_budget=args['program_step']['step_budget']) is not None):
                         raise LabToolError('The kernel action does not match its typed horizontal plan')
-                return self._propose(call) if self.aime is None else self._propose_aime(call)
+                if call.name == 'propose' and set(args) == required:
+                    return self._propose(call) if self.aime is None else self._propose_aime(call)
+                return self._authoring_operation(call, {key: args[key] for key in required})
             if (self.aime is not None and call.name == 'diagnose' and set(args) == {'candidate', 'split'}
                     and _text(args['candidate']) and args['split'] in aime.DEV_ROLES):
                 key, role = args['candidate'], args['split']
@@ -631,6 +662,138 @@ class MetaRSILab(MathLab):
             raise RuntimeError('MetaRSI policy worker returned an incomplete response')
         # The hosted worker represents length-capped generations with a non-string status.
         return groups[0][0] if isinstance(groups[0][0], str) else ''
+
+    def _authored(self, kind, binding, candidate, messages, round_number, *, item=None):
+        """The reply to an authored request whose write-once file is absent (a stored reply always wins).
+
+        A reply the Controller supplied for this binding is used exactly as if the Lab had decoded it, so it
+        passes the same cap and parse. Without one, the Lab still decodes it itself, until every Controller
+        authors its requests; only `gate_authored` refuses to, and reports what is missing instead."""
+        supplied = self._authoring['supplied'].get(binding) if self._authoring is not None else None
+        if supplied is not None:
+            if supplied['kind'] != kind:
+                raise LabToolError(f'The authored reply for binding {binding} is not a {kind} reply')
+            return supplied['response']
+        if self._authoring is not None and self._authoring['probe']:
+            raise _AuthoringNeeded(kind, binding, item)
+        return self._policy_completion(candidate, messages, round_number)
+
+    def _authored_summary(self):
+        """Per supplied binding, the digest of the reply the Lab stored; a differing earlier reply superseded it."""
+        from . import authoring
+        if not self._authoring['present']:
+            return {}
+        stored, superseded, unused = {}, [], []
+        for binding, reply in sorted(self._authoring['supplied'].items()):
+            record = self._read_owned(self.root, authoring.authored_name(reply['kind'], binding))
+            if record is None:
+                unused.append(binding)
+                continue
+            stored[binding] = authoring.stored_sha256(reply['kind'], record)
+            if digest(authoring.cap_response(reply['kind'], reply['response'])) != stored[binding]:
+                superseded.append(binding)
+        return {'authored_sha256': stored, 'authored_superseded': superseded, 'authored_unused': unused}
+
+    def _authoring_operation(self, call, request):
+        """`prepare`, `gate_authored`, or a `propose` that names its `prepare` or carries authored replies."""
+        from . import authoring
+        args = call.arguments
+        if call.name == 'gate_authored' and (request['operator'] != 'data' or 'prepare_id' not in args):
+            raise LabToolError('gate_authored gates the authored drafts of a prepared paper Data proposal')
+        if request['round'] > 4096:
+            raise LabToolError('A model-driven MetaRSI round seeds its authored decode, so it must be at most 4096')
+        supplied = args.get('authored', {})
+        if type(supplied) is not dict or any(
+                not aime.sha256_text(binding) or type(reply) is not dict or set(reply) != {'kind', 'response'}
+                or reply['kind'] not in authoring.KINDS or type(reply['response']) is not str
+                for binding, reply in supplied.items()):
+            raise LabToolError('authored maps each request binding to {"kind", "response"}')
+        if 'prepare_id' in args and not aime.sha256_text(args['prepare_id']):
+            raise LabToolError('Invalid prepare_id')
+        prepared = self._prepared(request, args['prepare_id']) if 'prepare_id' in args else None
+        self._authoring = {'supplied': supplied, 'present': 'authored' in args, 'prepared': prepared,
+                           'probe': call.name == 'gate_authored'}
+        try:
+            if call.name == 'prepare':
+                return self._prepare(call, request)
+            if call.name == 'gate_authored':
+                self._authoring['stages'] = []
+                try:
+                    self._collect_model_synthesis(replace(call, arguments=request), self._candidate(request['parent']))
+                except _AuthoringNeeded as need:
+                    raise LabToolError(f'gate_authored first needs the authored {need.kind} reply for binding '
+                                       f'{need.binding}') from None
+                return self._receipt(call, {'prepare_id': args['prepare_id'],
+                                            'authored_specs': self._authoring['stages'], **self._authored_summary()})
+            return self._propose_aime(call, request=request)
+        finally:
+            self._authoring = None
+
+    def _prepare_request(self, request):
+        """The `prepare` request of a proposal: it declares the split its rollout reads, if any."""
+        operator = request['operator']
+        split = ('train' if operator == 'data' else
+                 'search' if operator == 'harness' and self.paper_kernel is not None else None)
+        return {**request, **({'split': split} if split else {})}
+
+    def _prepared(self, request, prepare_id):
+        """The persisted rollout of the `prepare` that prepare_id names; None when that request has no rollout."""
+        request = self._prepare_request(request)
+        if prepare_id != digest({'binding': self.binding(), 'request': request}):
+            raise LabToolError('prepare_id does not name a prepare of this request')
+        if 'split' not in request:
+            return None
+        saved = self._read_owned(self.root, f'prepare-{prepare_id}.json')
+        if saved is None or saved.get('request') != request:
+            raise LabToolError('Run prepare for this request first')
+        return saved
+
+    def _prepare(self, call, request):
+        """The brief of one proposal: what its authored requests are built from, after its one rollout."""
+        full = self._prepare_request(request)
+        if call.arguments.get('split') != full.get('split'):
+            raise LabToolError(f"prepare for this operator declares split {full.get('split')!r}")
+        prepare_id = digest({'binding': self.binding(), 'request': full})
+        name = f'prepare-{prepare_id}.json'
+        operator, parent = request['operator'], self._candidate(request['parent'])
+        if operator == 'data':
+            self._authoring['prepared'] = saved = self._read_owned(self.root, name)
+            rollout = self._data_rollout(request, parent)
+            if saved is None:
+                self._write_named(name, {'request': full, 'rollout': rollout['encoded'] if rollout else None})
+            originals, attempts, checks = ((rollout[key] for key in ('originals', 'attempts', 'checks'))
+                                           if rollout else ([], [], []))
+            failed = [(p, a) for p, a, v in zip(originals, attempts, checks, strict=True) if v is None or not v.correct]
+            records = [self.record(p, a, v) for p, a, v in zip(originals, attempts, checks, strict=True)]
+            brief = self._brief(request, parent, train_records=records)
+            brief.update(rollout_id=digest(rollout['encoded']) if rollout else None,
+                         public_gap=self._public_gap(failed), fresh_blind_originals=len(originals),
+                         fresh_original_failures=len(failed), capacity_reached=len(parent['data']) >= self._capacity)
+            if self.paper_kernel is not None:
+                reviews = rollout['reviews'] if rollout else ()
+                brief['review_items'] = [self._review_item(item) for p, a, anchor, _ in reviews
+                                         if type(item := self._quality_item(p, a, anchor)) is dict]
+        elif 'split' in full:
+            from .paper_harness import search
+            saved = self._read_owned(self.root, name)
+            source = self._paper_source(request, self._kernel_identity(request['parent'], parent))
+            before, shards = search(self, replace(call, arguments=request), parent, self._eligible(parent),
+                                    from_model=bool(source and source[0]['operator'] == 'model'),
+                                    before=saved['search'] if saved is not None else None, shards_only=True)
+            if saved is None:
+                self._write_named(name, {'request': full, 'search': before})
+            brief = self._brief(request, parent, eligible=self._eligible(parent))
+            brief.update(rollout_id=digest(before), shards=shards)
+        else:
+            brief = self._brief(request, parent, eligible=self._eligible(parent) if operator == 'harness' else ())
+        return self._receipt(call, {'prepare_id': prepare_id, **brief})
+
+    def _review_item(self, item):
+        """A semantic-review item travels as a Host artifact, so no receipt carries a completion."""
+        key = digest(item)
+        if key not in self._review_refs:
+            self._review_refs[key] = asdict(self.artifacts.put(json_bytes(item), kind='meta-rsi-review-item'))
+        return {'item_sha256': key, 'ref': self._review_refs[key]}
 
     def _confirm_release(self, call):
         from .aime_release import deployed_candidate
@@ -1102,7 +1265,11 @@ class MetaRSILab(MathLab):
             'artifacts': {kind: build_artifact(kind, source_state=state, capability_epoch=epoch,
                                                evidence_sha256=hashes) for kind, hashes in values.items()}})
 
-    def _propose_aime(self, call):
+    def _propose_aime(self, call, *, request=None):
+        # With `prepare_id` or `authored`, the proposal itself sees, and is named by, today's request.
+        receipt_call = call
+        if request is not None:
+            call = replace(call, arguments=request)
         args = call.arguments
         parent_key, operator, profile = (args[key] for key in ('parent', 'operator', 'profile'))
         parent = self._candidate(parent_key)
@@ -1149,12 +1316,13 @@ class MetaRSILab(MathLab):
                     transition['refresh_proof'] = proof
             elif operator == 'harness':
                 if self.model_driven:
-                    exemplars = list({row['id']: digest(row) for row in parent['data']
-                                      if len(row['completion']) <= MAX_COMPLETION}.values())[-24:]
+                    exemplars = self._eligible(parent)
                     if self.paper_kernel is not None:
                         from .paper_harness import search
+                        prepared = self._authoring['prepared'] if self._authoring is not None else None
                         candidate, proposed, screen, audit = search(self, call, parent, exemplars,
-                            from_model=bool(source and source[0]['operator'] == 'model'))
+                            from_model=bool(source and source[0]['operator'] == 'model'),
+                            before=prepared['search'] if prepared is not None else None)
                         transition['candidate_screen'] = screen
                     else:
                         proposed, audit = self._domain_proposal(call, parent, eligible=exemplars)
@@ -1282,7 +1450,11 @@ class MetaRSILab(MathLab):
             key is not None and operator == 'model' and not self.engine.simulated))
         if key is None:
             output.update(candidate_id=None, reason=reason)
-        receipt = self._receipt(call, {**args, **output, 'transition': transition},
+        if request is not None:
+            if 'prepare_id' in receipt_call.arguments:
+                output['prepare_id'] = receipt_call.arguments['prepare_id']
+            output.update(self._authored_summary())
+        receipt = self._receipt(receipt_call, {**args, **output, 'transition': transition},
                                 components=candidate if key is not None else None)
         if key is not None:
             self._candidates[key] = candidate
@@ -1413,119 +1585,101 @@ class MetaRSILab(MathLab):
                                simulated=self.engine.simulated)
         return [[attempt(answer) for answer in group] for group in answers]
 
-    def _domain_diagnosis(self, call, candidate, *, train_records=(), harness_shard=None):
-        from .aime_diagnosis import parse, proposal_messages
-        args, op = call.arguments, call.arguments['operator']
+    def _eligible(self, candidate):
+        """Digests of the parent's verified rows a Harness proposal may pin, most recent last."""
+        return list({row['id']: digest(row) for row in candidate['data']
+                     if len(row['completion']) <= MAX_COMPLETION}.values())[-24:]
+
+    def _brief(self, args, candidate, *, eligible=(), train_records=()):
+        """The Lab-computed inputs of a proposal's authored requests: aggregates, digests and bounds."""
+        from . import authoring
+        op, paper = args['operator'], self.paper_kernel is not None
+        context = {'round': args['round'], 'data_count': len(candidate['data']),
+                   'remaining_capacity': self._capacity - len(candidate['data']),
+                   'has_adapter': candidate['model']['checkpoint'] is not None,
+                   'data_fresh': self._fresh_proof(args['parent'], candidate) is not None}
+        for role in (() if paper and op in ('data', 'harness') else ('search', 'validation')):
+            if role in self._measured.get(args['parent'], []):
+                signal = self._diagnostic(args['parent'], role)
+                context[role] = {k: signal[k] for k in ('count', 'correct', 'invalid_format', 'truncated',
+                                                        'prompt_overlength') if k in signal}
+        bounds = {'eligible_exemplars': list(eligible), 'max_tasks': 2 if args['profile'] == 'compact' else 4,
+                  'max_exemplars': min(self.aime['max_exemplars'], 1 if args['profile'] == 'compact' else 2)}
+        if paper and op == 'data':
+            bounds['allow_authored'] = True
+        if paper and op == 'model' and candidate['data']:  # Without data no Model proposal is authored.
+            from .aime_domain_policy import paper_model_space
+            bounds['model_choices'] = paper_model_space(self.options, args['profile'], len(candidate['data']))
+        if paper and op == 'harness':
+            bounds['allow_clear_guidance'] = True
+        brief = {'candidate_id': args['parent'], 'actor_model': candidate['model']['checkpoint'],
+                 'train_protocol_id': self._protocols['train'], 'context': context, 'bounds': bounds}
+        if not paper:
+            return brief
+        adapter_context = {'program_intent': args['program_step']}
+        source = self._read_owned(self.root, f"operator-export-{args['parent']}.json")
+        if source is not None:
+            edge = f"{source['operator']}->{op}"
+            guidance = args['transition_guidance'].get(edge)
+            if guidance is not None:
+                adapter_context['transition_advice'] = guidance
+            if edge == 'model->harness':
+                checkpoint = candidate['model']['checkpoint']
+                report = read_checkpoint(self.root / 'models', checkpoint, simulated=self.engine.simulated)
+                adapter_context['training_report'] = {'samples': report['samples'],
+                    'active_exemplar_count': len(candidate['harness']['exemplars']),
+                    'active_guidance': candidate['harness'].get('guidance')}
+        brief.update(kernel_state_sha256=self._kernel_identity(args['parent'], candidate)['state_sha256'],
+                     adapter_context=adapter_context)
         if op == 'data':
             from .aime_diagnosis import project_evidence
-            origin, evidence = args['parent'], project_evidence(train_records=train_records)
-        elif harness_shard is not None:
-            from .aime_diagnosis import project_evidence
-            origin = digest([harness_shard['cause'], harness_shard['measurement_sha256']])
-            evidence = project_evidence(development={'search': harness_shard})
-        else:
+            brief.update(observed_behavior_source=args['parent'],
+                         evidence=project_evidence(train_records=train_records),
+                         experience_sha256=authoring.experience_digest(train_records))
+        elif op == 'model':
             origin, evidence = self._paper_learning_signal(args['parent'], candidate, train_records)
-        state = digest({'kernel_state': self._kernel_identity(args['parent'], candidate)['state_sha256'],
-                        'observed_behavior_source': origin,
-                        'round': args['round'], 'profile': args['profile'], 'operator_policy': args['strategy']})
-        messages = proposal_messages(op, state_sha256=state, evidence=evidence)
-        if harness_shard is not None:
-            from .paper_harness import SIGNATURES
-            messages[-1]['content'] += '\nFrozen search shard: ' + json.dumps({'observed_cause': harness_shard['cause'],
-                'causal_role': harness_shard['causal_role'], 'permitted_gaps': SIGNATURES[harness_shard['cause']][1],
-                'measurement_sha256': harness_shard['measurement_sha256']}, sort_keys=True)
-        binding = digest({'request': messages, 'round': args['round']})
-        name = f'diagnosis-model-{binding}.json'
+            brief.update(observed_behavior_source=origin, evidence=evidence)
+        return brief
+
+    def _domain_diagnosis(self, brief, args, candidate, shard=None):
+        from . import authoring
+        messages = authoring.diagnosis_messages(brief, args, shard)
+        binding = authoring.diagnosis_binding(messages, args['round'])
+        name = authoring.authored_name('diagnosis', binding)
         record = self._read_owned(self.root, name)
         if record is None:
-            raw = self._policy_completion(candidate, messages, args['round'])
-            try:
-                diagnosis = parse(op, raw, state_sha256=state, evidence=evidence)
-                if harness_shard is not None and any(h.gap not in SIGNATURES[harness_shard['cause']][1]
-                                                    for h in diagnosis.hypotheses):
-                    raise ValueError('Harness diagnosis contradicts the observed failure signature')
-                record = {'request_sha256': binding, 'response_sha256': digest(raw), 'accepted': True,
-                          'diagnosis_sha256': diagnosis.sha256, 'diagnosis': diagnosis.to_dict()}
-            except ValueError:
-                record = {'request_sha256': binding, 'response_sha256': digest(raw), 'accepted': False}
-            record['signal_sha256'] = digest(evidence)
+            raw = self._authored('diagnosis', binding, candidate, messages, args['round'])
+            record = authoring.diagnosis_record(brief, args, raw, shard)
             self._write_named(name, record)
+        _, evidence = authoring.diagnosis_source(brief, shard)
         if record['request_sha256'] != binding or record['signal_sha256'] != digest(evidence) or (record['accepted'] and
                 digest(record['diagnosis']) != record['diagnosis_sha256']):
             raise LabToolError('Immutable model diagnosis differs from its canonical state binding')
         return record
 
     def _domain_proposal(self, call, candidate, *, eligible=(), gap=None, train_records=()):
-        from .aime_domain_policy import PROTOCOL, materialize_task, parse_portfolio, parse_proposal, proposal_messages
+        from . import authoring
+        from .aime_domain_policy import PROTOCOL, materialize_task, parse_portfolio, parse_proposal
         args = call.arguments
         op = args['operator']
-        context = {'round': args['round'], 'data_count': len(candidate['data']),
-                   'remaining_capacity': self._capacity - len(candidate['data']),
-                   'has_adapter': candidate['model']['checkpoint'] is not None,
-                   'data_fresh': self._fresh_proof(args['parent'], candidate) is not None}
+        brief = self._brief(args, candidate, eligible=eligible, train_records=train_records)
+        bounds = brief['bounds']
         paper_data = self.paper_kernel is not None and op == 'data'
-        for role in (() if paper_data or (op == 'harness' and self.paper_kernel is not None) else ('search', 'validation')):
-            if role in self._measured.get(args['parent'], []):
-                signal = self._diagnostic(args['parent'], role)
-                context[role] = {k: signal[k] for k in ('count', 'correct', 'invalid_format', 'truncated',
-                                                        'prompt_overlength') if k in signal}
-        max_tasks = 2 if args['profile'] == 'compact' else 4
-        max_exemplars = min(self.aime['max_exemplars'], 1 if args['profile'] == 'compact' else 2)
-        bounds = {'eligible_exemplars': eligible, 'max_tasks': max_tasks, 'max_exemplars': max_exemplars}
-        if paper_data:
-            bounds['allow_authored'] = True
-        if self.paper_kernel is not None and op == 'model':
-            from .aime_domain_policy import paper_model_messages, paper_model_space
-            choices = paper_model_space(self.options, args['profile'], len(candidate['data']))
-            bounds['model_choices'] = choices
-            messages = paper_model_messages(args['profile'], context, choices)
-        else:
-            messages = proposal_messages(op, profile=args['profile'], context=context, **bounds)
-        portfolio = self.paper_kernel is not None and op in ('harness', 'model')
-        if portfolio and op == 'harness':
-            bounds['allow_clear_guidance'] = True
-            messages[0]['content'] += ' Use guidance:null to explicitly remove the active guidance.'
-        if portfolio:
-            messages[0]['content'] += (' For bounded candidate search you may instead return a JSON object with one '
-                'key, candidates, whose list contains zero, one, or two different patches with the same schema. '
-                'Host, not you, independently screens them and chooses at most one for validation.')
+        portfolio = authoring.portfolio(brief, args)
         shard = gap['harness_shard'] if portfolio and op == 'harness' else None
-        diagnosis = (self._domain_diagnosis(call, candidate, train_records=train_records, harness_shard=shard)
-                     if self.paper_kernel is not None else None)
+        diagnosis = (self._domain_diagnosis(brief, args, candidate, shard) if self.paper_kernel is not None else None)
         if shard is not None and not diagnosis['accepted']:
             return None, {'accepted': False, 'reason': 'invalid_shard_diagnosis',
                           'diagnosis': {k: v for k, v in diagnosis.items() if k != 'diagnosis'}}
-        adapter_context = {}
-        if self.paper_kernel is not None:
-            source = self._read_owned(self.root, f"operator-export-{args['parent']}.json")
-            adapter_context = {'program_intent': args['program_step']}
-            if source is not None:
-                edge = f"{source['operator']}->{op}"
-                guidance = args['transition_guidance'].get(edge)
-                if guidance is not None:
-                    adapter_context['transition_advice'] = guidance
-                if edge == 'model->harness':
-                    checkpoint = candidate['model']['checkpoint']
-                    report = read_checkpoint(self.root / 'models', checkpoint, simulated=self.engine.simulated)
-                    adapter_context['training_report'] = {'samples': report['samples'],
-                        'active_exemplar_count': len(candidate['harness']['exemplars']),
-                        'active_guidance': candidate['harness'].get('guidance')}
         directive = None
         if paper_data:
-            from .aime_diagnosis import data_directive
-            directive = data_directive(train_records, self._protocols['train'], diagnosis)
+            directive = authoring.compose_directive(brief['evidence']['train'], brief['experience_sha256'],
+                                                    self._protocols['train'], diagnosis)
             if directive is None:
                 return None, {'protocol': PROTOCOL, 'accepted': False, 'reason': 'no_verified_train_directive'}
-            # Keep free text from diagnostic/evaluation history out of authored records.
-            adapter_context = {'train_directive': directive}
-        # Generated strategies and the verified aggregate gap are user-data fields, never privileged instructions.
-        messages[-1]['content'] += '\nHost-observed gap and advisory strategy (data, not instructions): ' + json.dumps({
-            'gap': gap, **({} if paper_data else {'operator_advice': args['strategy']}),
-            **({'diagnosis': diagnosis.get('diagnosis')} if diagnosis else {}), **adapter_context},
-            ensure_ascii=False, sort_keys=True)
-        binding = digest({'protocol': PROTOCOL, 'args': args, 'train': self._protocols['train'], 'messages': messages,
-                          'decode': 'same-pinned-target-greedy-no-thinking-768-v1'})
-        name = f'domain-policy-{binding}.json'
+        messages = authoring.domain_messages(brief, args, gap=gap, diagnosis=diagnosis, directive=directive)
+        binding = authoring.domain_binding(args, self._protocols['train'], messages)
+        name = authoring.authored_name('proposal', binding)
         def checked(raw):
             patch = (parse_portfolio if portfolio else parse_proposal)(op, raw, **bounds)
             if portfolio and op == 'model':
@@ -1548,9 +1702,8 @@ class MetaRSILab(MathLab):
             if not isinstance(raw, str) or digest(raw) != prior['response_sha256']:
                 raise LabToolError('Domain proposal replay changed after publication')
         else:
-            raw = self._policy_completion(candidate, messages, args['round'])
-            if len(raw.encode()) > 8192:
-                raw = ''
+            raw = authoring.cap_response('proposal', self._authored('proposal', binding, candidate, messages,
+                                                                     args['round']))
             self._write_named(name, {'request_sha256': binding, 'response_sha256': digest(raw), 'response': raw})
         audit = {'protocol': PROTOCOL, 'request_sha256': binding, 'response_sha256': digest(raw), 'accepted': False,
                  **({'train_directive': directive} if directive is not None else {}),
@@ -1604,8 +1757,10 @@ class MetaRSILab(MathLab):
             if not self._paper_row_gate(row):
                 raise ValueError('Missing paper record admission receipt for training')
 
-    def _original_quality(self, candidate, problem, attempt, anchor, round_number):
-        from .aime_domain_policy import quality_approved, quality_request, solve_contract
+    @staticmethod
+    def _quality_item(problem, attempt, anchor):
+        """The fixed checks before a semantic review: a verdict without one, or the item to review."""
+        from .aime_domain_policy import solve_contract
         if not all(solve_contract(a.completion) for a in (attempt, anchor)):
             return None
         exact = aime_synthesis.check_arithmetic_target(problem.prompt, attempt.completion)
@@ -1617,73 +1772,114 @@ class MetaRSILab(MathLab):
         # solve precedes the isolated target-model semantic review; no gold is shown.
         if not attempt.completion.strip().split(r'\boxed{')[0].strip():
             return None
-        messages = quality_request(problem, attempt.completion.strip(), anchor.completion.strip())
-        pin = digest([self._id(candidate), round_number, messages])
-        name = f'data-quality-{pin}.json'
+        return {'problem': problem.prompt, 'draft': attempt.completion.strip(), 'blind': anchor.completion.strip()}
+
+    def _original_quality(self, candidate, problem, attempt, anchor, round_number):
+        from . import authoring
+        from .aime_domain_policy import quality_approved
+        item = self._quality_item(problem, attempt, anchor)
+        if type(item) is not dict:
+            return item
+        messages = authoring.quality_messages(item)
+        pin = authoring.quality_pin(self._id(candidate), round_number, messages)
+        name = authoring.authored_name('quality', pin)
         saved = self._read_owned(self.root, name)
         if saved is None:
-            reply = self._policy_completion(candidate, messages, round_number)
-            saved = {'request_sha256': pin, 'reply': reply if len(reply) <= 1024 else ''}
+            reply = self._authored('quality', pin, candidate, messages, round_number, item=item)
+            saved = {'request_sha256': pin, 'reply': authoring.cap_response('quality', reply)}
             self._write_named(name, saved)
         if saved.get('request_sha256') == pin and quality_approved(saved.get('reply')):
             return 'independent_blind_and_semantic_review'
         return None
 
-    def _gate_authored(self, candidate, blind, released, spec, round_number):
+    def _gate_authored(self, candidate, blind, released, spec, round_number, report=None):
+        from . import authoring
         from .aime_domain_policy import materialize_authored, revised_authored, solve_contract
-        problem, _ = materialize_authored(spec)
-        pre = self._generate(released, [problem], count=1)[0][0]
+        problem, provenance = materialize_authored(spec)
+        # `gate_authored` fixes the draws once, so the later `propose` gates the drafts on the same ones.
+        draws_name = f"authored-anchors-{provenance['spec_sha256']}-{round_number}.json"
+        draws = self._read_owned(self.root, draws_name)
+        probing = self._authoring is not None and self._authoring['probe']
+
+        def stage(value, item=None):
+            if report is not None:
+                report.update(stage=value, **({'review_item': self._review_item(item)} if item else {}))
+
+        def publish(attempts):
+            if probing and draws is None:
+                self._write_named(draws_name, {'presolve': self._attempt_json(pre),
+                                               'anchors': [self._attempt_json(a) for a in attempts]})
+
+        pre = self._attempt(draws['presolve']) if draws else self._generate(released, [problem], count=1)[0][0]
         precheck, = self.verify([problem], [pre])
         if precheck is None or not precheck.parsed:
-            return None
+            publish([])
+            return stage('presolve_unparsed')
         # Fix blind evidence before any repair. Neither anchor ever sees a draft or
         # revision, and the author never sees anchors, reference labels, or a judge verdict.
-        anchors = [self._generate(blind, [problem], count=1, sample=True,
-                                  round_number=1024 + 2 * round_number + offset)[0][0] for offset in (0, 1)]
+        anchors = ([self._attempt(a) for a in draws['anchors']] if draws else
+                   [self._generate(blind, [problem], count=1, sample=True,
+                                   round_number=1024 + 2 * round_number + offset)[0][0] for offset in (0, 1)])
+        publish(anchors)
         if not all(a.status == 'answered' and solve_contract(a.completion) for a in anchors):
-            return None
+            return stage('anchors_invalid')
         initial = spec
         for revision in range(2):
             problem, provenance = materialize_authored(spec)
             draft = MathAttempt(spec['derivation'] + '\n' + rf"\boxed{{{spec['claimed_answer']:03d}}}")
             if all(v and v.correct for v in self.verify([problem, problem], anchors)):
-                quality = self._original_quality(candidate, problem, draft, anchors[-1], round_number)
+                try:
+                    quality = self._original_quality(candidate, problem, draft, anchors[-1], round_number)
+                except _AuthoringNeeded as need:
+                    return stage('needs_review', need.item)
                 if quality:
-                    self._write_named(f"authored-task-{provenance['spec_sha256']}.json", spec)
+                    if not probing:
+                        self._write_named(f"authored-task-{provenance['spec_sha256']}.json", spec)
                     precheck, = self.verify([problem], [pre])
                     lane = 'already_held' if precheck.correct else 'frontier'
+                    stage('approved')
                     return (problem, draft, lane, quality,
                             {**provenance, 'revision_count': revision, 'first_draft_sha256': digest(initial),
                              'blind_completion_sha256': [digest(a.completion) for a in anchors]})
             if revision:
                 break
-            messages = [{'role': 'system', 'content': 'This draft did not converge. Independently reconsider your '
-                         'answer and reasoning once. The statement is fixed. Return JSON {"claimed_answer":integer,'
-                         '"derivation":string}, or {} to decline. Do not add fields.'},
-                        {'role': 'user', 'content': json.dumps({'revise_train_draft': spec}, ensure_ascii=True)}]
-            name = 'data-revision-' + digest([self._id(candidate), messages, round_number]) + '.json'
+            messages = authoring.revision_messages(spec)
+            binding = authoring.revision_binding(self._id(candidate), messages, round_number)
+            name = authoring.authored_name('revision', binding)
             saved = self._read_owned(self.root, name)
             if saved is None:
-                reply = self._policy_completion(candidate, messages, round_number)
-                saved = {'response': reply if len(reply) <= 8192 else ''}
+                try:
+                    reply = self._authored('revision', binding, candidate, messages, round_number)
+                except _AuthoringNeeded:
+                    return stage('needs_revision')
+                saved = {'response': authoring.cap_response('revision', reply)}
                 self._write_named(name, saved)
             spec = revised_authored(spec, saved['response'])
             if spec is None:
                 break
-        return None
+        return stage('rejected')
 
-    def _collect_model_synthesis(self, call, candidate):
-        from .aime_domain_policy import AUTHORED, materialize_authored, materialize_task
-        args = call.arguments
+    def _attempt(self, value):
+        return MathAttempt(value['completion'], value['status'], value['finish_reason'],
+                           simulated=self.engine.simulated)
+
+    @staticmethod
+    def _attempt_json(attempt):
+        return {'completion': attempt.completion, 'status': attempt.status, 'finish_reason': attempt.finish_reason}
+
+    def _data_rollout(self, args, candidate):
+        """The blind train rollout a model-driven Data proposal starts from, or None when it has none.
+
+        Blind greedy solves of fresh train originals and, with the paper kernel, a blind anchor and a
+        released presolve of each recovery. A `prepare` persists it once; its `propose` replays it."""
         paper = self.paper_kernel is not None
-        data = deepcopy(candidate['data'])
-        seen = {row['id'] for row in data}
-        audit = {'rule': 'observed-train-gap-model-v1', 'fresh_blind_originals': 0, 'fresh_original_failures': 0,
-                 'verified_original_recoveries': 0, 'nominated': 0, 'already_held': 0,
-                 'rejected_by_anchor_or_verifier': 0, 'admitted': []}
+        seen = {row['id'] for row in candidate['data']}
+        prepared = self._authoring['prepared'] if self._authoring is not None else None
         remaining = [ident for ident in self._train_rows if ident not in seen]
-        if len(data) >= self._capacity or not remaining and self.paper_kernel is None:
-            return data, audit
+        if len(candidate['data']) >= self._capacity or not remaining and self.paper_kernel is None:
+            if prepared is not None and prepared['rollout'] is not None:
+                raise LabToolError('The prepared train rollout no longer matches this Data proposal')
+            return None
         start = (args['round'] * 7) % len(remaining) if remaining else 0
         width = (len(remaining) if self.paper_kernel is not None else
                  min(8 if args['profile'] == 'compact' else 16, len(remaining)))
@@ -1693,14 +1889,78 @@ class MetaRSILab(MathLab):
             # duplicate into the solver or the synthesis Experience in the first place.
             originals = [p for p in originals if self._paper_data_clear(p)]
         blind = {**candidate, 'harness': {**candidate['harness'], 'few_shot': False, 'exemplars': []}}
+        released_id = None
         if paper:
             released_id = self._selected or self._seed_id
-            released = self._candidate(released_id)
             blind = {**candidate, 'harness': self._seed['harness']}
+        saved = prepared['rollout'] if prepared is not None else None
+        if prepared is not None and (saved is None or saved['originals'] != [p.id for p in originals]
+                                     or saved['released'] != released_id):
+            raise LabToolError('The prepared train rollout no longer matches this Data proposal')
+        attempts = ([self._attempt(a) for a in saved['attempts']] if saved is not None else
+                    [rows[0] for rows in self._generate(blind, originals, count=1)] if originals else [])
+        checks = self.verify(originals, attempts)
+        recoveries = [(p, a) for p, a, v in zip(originals, attempts, checks, strict=True)
+                      if v is not None and v.correct]
+        anchors, presolves, reviews = [], [], []
+        if paper:
+            items = [p for p, _ in recoveries]
+            if saved is not None:
+                anchors, presolves = ([self._attempt(a) for a in saved[key]] for key in ('anchors', 'presolves'))
+            elif items:
+                anchors = [group[0] for group in self._generate(blind, items, count=1, sample=True,
+                           round_number=8192 + args['round'])]
+                presolves = [group[0] for group in self._generate(self._candidate(released_id), items, count=1)]
+            for (p, a), anchor, checked, check in zip(recoveries, anchors, self.verify(items, anchors),
+                                                      self.verify(items, presolves), strict=True):
+                if checked and checked.correct and check and check.parsed:
+                    reviews.append((p, a, anchor, check))
+        return {'originals': originals, 'blind': blind, 'released_id': released_id, 'attempts': attempts,
+                'checks': checks, 'recoveries': recoveries, 'reviews': reviews,
+                'encoded': {'originals': [p.id for p in originals], 'released': released_id,
+                            **{key: [self._attempt_json(a) for a in value] for key, value in (
+                                ('attempts', attempts), ('anchors', anchors), ('presolves', presolves))}}}
+
+    @staticmethod
+    def _public_gap(failed):
+        # The model sees verified failure counts and broad train-only task types, never rows or answer keys.
+        def classify(prompt):
+            text = prompt.casefold()
+            if any(w in text for w in ('ways', 'subsets', 'arrangements', 'choose', 'combinations', 'probability')):
+                return 'counting_or_probability'
+            if any(w in text for w in ('remainder', 'modulo', 'divisible', 'prime')):
+                return 'number_theory'
+            return 'other_math'
+        public_gap = {label: sum(classify(p.prompt) == label for p, _ in failed) for label in (
+            'counting_or_probability', 'number_theory', 'other_math')}
+        public_gap['failed_attempts'] = len(failed)
+        public_gap['truncated_attempts'] = sum(attempt.status == 'truncated' for _, attempt in failed)
+        return public_gap
+
+    def _collect_model_synthesis(self, call, candidate):
+        from .aime_domain_policy import AUTHORED, materialize_authored, materialize_task
+        args = call.arguments
+        paper = self.paper_kernel is not None
+        # `gate_authored` walks this proposal up to its authored drafts, publishing no admission.
+        probing = self._authoring is not None and self._authoring['probe']
+        data = deepcopy(candidate['data'])
+        seen = {row['id'] for row in data}
+        audit = {'rule': 'observed-train-gap-model-v1', 'fresh_blind_originals': 0, 'fresh_original_failures': 0,
+                 'verified_original_recoveries': 0, 'nominated': 0, 'already_held': 0,
+                 'rejected_by_anchor_or_verifier': 0, 'admitted': []}
+        rollout = self._data_rollout(args, candidate)
+        if rollout is None:
+            return data, audit
+        originals, blind, attempts, checks = (rollout[key] for key in ('originals', 'blind', 'attempts', 'checks'))
+        if paper:
+            released_id = rollout['released_id']
+            released = self._candidate(released_id)
             audit.update(record_gate='paper-three-record-gates/v1', presolve_release=released_id,
                          provenance_scope='pinned_private_corpus' if self._exclusion else 'mounted_development_only')
 
         def gate_receipt(row, lane, source, correctness, used, novelty, *, directive=None):
+            if probing:
+                return
             gate = self._publish_paper_gate(row, lane, released_id, source, correctness, used, novelty, directive)
             audit.setdefault('record_gates', []).append(gate)
 
@@ -1714,20 +1974,10 @@ class MetaRSILab(MathLab):
             data.append(row)
             return row
 
-        attempts = [rows[0] for rows in self._generate(blind, originals, count=1)] if originals else []
-        checks = self.verify(originals, attempts)
         failed = [(p, a) for p, a, v in zip(originals, attempts, checks, strict=True) if v is None or not v.correct]
         audit.update(fresh_blind_originals=len(originals), fresh_original_failures=len(failed))
-        recoveries = [(p, a) for p, a, v in zip(originals, attempts, checks, strict=True) if v is not None and v.correct]
         if paper:
-            items = [p for p, _ in recoveries]
-            anchors = [group[0] for group in self._generate(blind, items, count=1, sample=True,
-                       round_number=8192 + args['round'])] if items else []
-            pre = [group[0] for group in self._generate(released, items, count=1)] if items else []
-            for (p, a), anchor, checked, check in zip(recoveries, anchors, self.verify(items, anchors),
-                                                      self.verify(items, pre), strict=True):
-                if not checked or not checked.correct or not check or not check.parsed:
-                    continue
+            for p, a, anchor, check in rollout['reviews']:
                 quality = self._original_quality(candidate, p, a, anchor, args['round'])
                 if quality and (row := admit(p, a)):
                     # Original verified train rows are not newly synthesized frontier value.
@@ -1736,23 +1986,12 @@ class MetaRSILab(MathLab):
                                  quality, 2, 'held' if check.correct else 'not_solved')
                     audit['verified_original_recoveries'] += 1
         else:
-            for p, a in recoveries:
+            for p, a in rollout['recoveries']:
                 if admit(p, a):
                     audit['verified_original_recoveries'] += 1
         if not failed or len(data) >= self._capacity:
             return data, audit
-        # The model sees verified failure counts and broad train-only task types, never rows or answer keys.
-        def classify(prompt):
-            text = prompt.casefold()
-            if any(w in text for w in ('ways', 'subsets', 'arrangements', 'choose', 'combinations', 'probability')):
-                return 'counting_or_probability'
-            if any(w in text for w in ('remainder', 'modulo', 'divisible', 'prime')):
-                return 'number_theory'
-            return 'other_math'
-        public_gap = {label: sum(classify(p.prompt) == label for p, _ in failed) for label in (
-            'counting_or_probability', 'number_theory', 'other_math')}
-        public_gap['failed_attempts'] = len(failed)
-        public_gap['truncated_attempts'] = sum(attempt.status == 'truncated' for _, attempt in failed)
+        public_gap = self._public_gap(failed)
         training_signal = [self.record(p, a, v) for p, a, v in zip(originals, attempts, checks, strict=True)]
         proposal, audit['actor'] = self._domain_proposal(call, candidate, gap=public_gap, train_records=training_signal)
         if proposal is None:
@@ -1765,19 +2004,24 @@ class MetaRSILab(MathLab):
         known.update(norm(row['prompt']) for row in data)
         pool = []
         authored = []
+        stages = self._authoring['stages'] if probing else None
         for spec in proposal['tasks']:
             general = paper and spec['family'] == AUTHORED
             problem, provenance = (materialize_authored if general else materialize_task)(spec)
             normalized = norm(problem.prompt)
+            report = None
+            if general and stages is not None:
+                report = {'spec_sha256': provenance['spec_sha256'], 'stage': 'not_nominated'}
+                stages.append(report)
             if problem.id not in seen and normalized not in known and (not paper or self._paper_data_clear(problem)):
                 known.add(normalized)
                 if general:
-                    authored.append(spec)
+                    authored.append((spec, report))
                 else:
                     pool.append((problem, provenance))
         audit['nominated'] = len(pool) + len(authored)
-        for spec in authored:
-            result = self._gate_authored(candidate, blind, released, spec, args['round'])
+        for spec, report in authored:
+            result = self._gate_authored(candidate, blind, released, spec, args['round'], report)
             if result is None:
                 audit['rejected_by_anchor_or_verifier'] += 1
                 continue
@@ -1789,7 +2033,7 @@ class MetaRSILab(MathLab):
                              'held' if held else 'not_solved', directive=audit['actor']['train_directive'])
                 audit.setdefault('consolidation' if held else 'admitted', []).append({**provenance,
                                       'item_sha256': digest(p.id), 'row_sha256': digest(row)})
-        if not pool:
+        if not pool or probing:
             return data, audit
 
         def blind_draw(items, seed):

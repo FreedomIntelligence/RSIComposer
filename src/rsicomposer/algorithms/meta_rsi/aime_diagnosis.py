@@ -157,26 +157,6 @@ def project_evidence(*, development=None, train_records=(), held_records=()):
             **{role: _dev_counts(development[role]) if role in development else None for role in _DEV_ROLES}}
 
 
-def data_directive(train_records, train_protocol, diagnosis):
-    """Bind typed synthesis to observed train episodes, never to a scored diagnostic problem."""
-    evidence = project_evidence(train_records=train_records)['train']
-    if not evidence or not diagnosis or diagnosis.get('accepted') is not True:
-        return None
-    failed = sorted((_hash([row['id'], row['question'], row.get('completion')]), row['status'])
-                    for row in train_records if row['status'] != 'correct')
-    if not failed:
-        return None
-    hypotheses = diagnosis['diagnosis']['hypotheses']
-    signature = {axis: [h['focus'] for h in hypotheses if h['gap'] == axis] or None
-                 for axis in ('knowledge', 'reasoning', 'verification', 'distractor')}
-    return {'source': 'pinned_train_rollouts', 'train_protocol': train_protocol,
-            'experience_sha256': _hash(failed), 'signature_sha256': _hash([evidence, hypotheses]),
-            'learning_signature': signature,
-            'target_capability': hypotheses[0]['focus'] if hypotheses else 'probe_observed_train_failure',
-            'verification': 'blind_resolve_and_independent_semantic_or_executable_check',
-            'diagnosis_sha256': diagnosis['diagnosis_sha256']}
-
-
 def _safe_evidence(evidence):
     # A caller cannot bypass the projection by handing proposal_messages a raw
     # or augmented dict. Reconstruct a bounded primitive snapshot for hashing.
