@@ -10,11 +10,12 @@ from unittest.mock import patch
 
 from rsicomposer.api import Application, ArtifactRef, LabToolError, OperationCall, Registry
 from rsicomposer.algorithms.meta_rsi import aime_synthesis, authoring
-from rsicomposer.algorithms.meta_rsi.aime_domain_policy import AUTHORED, FAMILY, materialize_authored, materialize_task
+from rsicomposer.algorithms.meta_rsi.aime_domain_policy import FAMILY, materialize_authored, materialize_task
 from rsicomposer.algorithms.meta_rsi.engine import FixtureEngine, digest
 from verification import test_meta_rsi_model_loop as loop
 from verification import test_paper_data_contract as paper_data
 from verification import test_paper_harness_contract as paper_harness
+from verification import meta_rsi_driver as driver
 
 
 # Recorded by running these scenarios on commit 6ecffcc, before authoring.py existed (see the module docstring
@@ -153,7 +154,8 @@ PAPER = COMMON | {'kernel_state_sha256', 'adapter_context'}
 DATA = {'rollout_id', 'public_gap', 'fresh_blind_originals', 'fresh_original_failures', 'capacity_reached'}
 BRIEF_KEYS = {
     ('model', 'data'): COMMON | DATA, ('model', 'harness'): COMMON, ('model', 'model'): COMMON,
-    ('paper', 'data'): PAPER | DATA | {'observed_behavior_source', 'evidence', 'experience_sha256', 'review_items'},
+    ('paper', 'data'): PAPER | DATA | {'observed_behavior_source', 'evidence', 'experience_sha256', 'review_items',
+                                       'recovery_admission'},
     ('paper', 'harness'): PAPER | {'rollout_id', 'shards'},
     ('paper', 'model'): PAPER | {'observed_behavior_source', 'evidence'},
 }
@@ -249,7 +251,7 @@ def _synthetic_solver(problem):
 
 
 class PrepareAndAuthoredTests(unittest.TestCase):
-    """`prepare`, `gate_authored` and authored replies, against today's `propose` on the same scripted model."""
+    """`prepare`, `gate_authored` and authored replies on the same scripted model, with no decode in the Lab."""
 
     def setUp(self):
         # Each launch replaces the model; Labs of earlier runs are not called again.
@@ -276,123 +278,45 @@ class PrepareAndAuthoredTests(unittest.TestCase):
                 'step_budget': 1})
         return args
 
-    @staticmethod
-    def split(lab, operator):
-        return ({'split': 'train'} if operator == 'data' else
-                {'split': 'search'} if operator == 'harness' and lab.paper_kernel is not None else {})
+    split = staticmethod(driver.split)
 
     def prepare(self, lab, args):
-        with patch.object(lab, '_policy_completion', side_effect=AssertionError('prepare decoded a reply')):
-            return lab.execute(OperationCall('prepare', {**args, **self.split(lab, args['operator'])})).data
+        return driver.prepare(lab, args)
 
     def author(self, lab, args):
-        """A Controller's part: build every request from the brief alone, decode it outside the Lab, then gate
-        authored drafts and propose with the replies. The Lab itself must never decode inside these operations."""
-        brief = self.prepare(lab, args)
-        view = lab._candidate(args['parent'])
-        authored, specs = {}, {}
-
-        def ask(kind, binding, messages):
-            if binding not in authored:
-                authored[binding] = {'kind': kind, 'response': lab._policy_completion(view, messages, args['round'])}
-            return authored[binding]['response']
-
-        def review(entry):
-            item = json.loads(lab.artifacts.read(ArtifactRef(**entry['ref'])))
-            self.assertEqual(digest(item), entry['item_sha256'])
-            messages = authoring.quality_messages(item)
-            ask('quality', authoring.quality_pin(brief['candidate_id'], args['round'], messages), messages)
-
-        op, paper = args['operator'], lab.paper_kernel is not None
-        for entry in brief.get('review_items', ()):
-            review(entry)
-        wanted = (brief['fresh_original_failures'] and not brief['capacity_reached'] if op == 'data' else
-                  brief['context']['data_fresh'] if op == 'model' else True)
-        for shard in (brief['shards'] if 'shards' in brief else [None]) if wanted else ():
-            view_ = shard['view'] if shard else None
-            diagnosis = directive = None
-            if paper:
-                messages = authoring.diagnosis_messages(brief, args, view_)
-                raw = ask('diagnosis', authoring.diagnosis_binding(messages, args['round']), messages)
-                diagnosis = authoring.diagnosis_record(brief, args, raw, view_)
-                if shard and not diagnosis['accepted']:
-                    continue
-            gap = ({'harness_shard': view_, 'removable_entries': shard['removable_entries']} if shard else
-                   brief['public_gap'] if op == 'data' else None)
-            if paper and op == 'data':
-                directive = authoring.compose_directive(brief['evidence']['train'], brief['experience_sha256'],
-                                                        brief['train_protocol_id'], diagnosis)
-                if directive is None:
-                    continue
-            messages = authoring.domain_messages(brief, args, gap=gap, diagnosis=diagnosis, directive=directive)
-            raw = ask('proposal', authoring.domain_binding(args, brief['train_protocol_id'], messages), messages)
-            if op == 'data':
-                for spec in json.loads(raw).get('tasks', ()):
-                    if spec.get('family') == AUTHORED:
-                        specs[materialize_authored(spec)[1]['spec_sha256']] = spec
-        extra = {'prepare_id': brief['prepare_id'], 'authored': authored}
-        stages = []
-        while paper and op == 'data' and specs:
-            with patch.object(lab, '_policy_completion', side_effect=AssertionError('gate_authored decoded')):
-                gated = lab.execute(OperationCall('gate_authored', {**args, **extra})).data
-            stages.append([entry['stage'] for entry in gated['authored_specs']])
-            before = len(authored)
-            for entry in gated['authored_specs']:
-                if entry['stage'] == 'needs_review':
-                    review(entry['review_item'])
-                elif entry['stage'] == 'needs_revision':
-                    messages = authoring.revision_messages(specs[entry['spec_sha256']])
-                    ask('revision', authoring.revision_binding(brief['candidate_id'], messages, args['round']),
-                        messages)
-            if len(authored) == before:
-                break
-        with patch.object(lab, '_policy_completion', side_effect=AssertionError('propose decoded a reply')):
-            receipt = lab.execute(OperationCall('propose', {**args, **extra})).data
-        self.assertEqual((receipt['authored_superseded'], receipt['authored_unused']), ([], []))
-        self.assertEqual(set(receipt['authored_sha256']), set(authored))
-        return receipt, brief, stages
+        return driver.author(self, lab, args)
 
     def compare(self, mode, steps, actor, **options):
-        """The same steps through today's `propose`, through `prepare` then `propose`, and authored outside."""
-        runs = {}
-        for path in ('legacy', 'prepared', 'authored'):
-            model = deepcopy(actor)
-            lab = self.launch(mode, model)
-            receipts, parent = [], None
-            with (patch.object(aime_synthesis, 'check_arithmetic_target', return_value=None)
-                  if options.get('semantic') else nullcontext()):
-                for operator in steps:
-                    args = self.request(lab, mode, operator, parent)
-                    if path == 'legacy':
-                        receipt = lab.execute(OperationCall('propose', args)).data
-                    elif path == 'prepared':
-                        brief = lab.execute(OperationCall('prepare', {**args, **self.split(lab, operator)})).data
-                        prepared = {**args, 'prepare_id': brief['prepare_id']}
-                        if lab._controller_authors(operator):
-                            # The Controller authors this operator: a prepared `propose` never decodes, so
-                            # without the replies it is refused, naming what is missing.
-                            with self.assertRaisesRegex(LabToolError, 'supply the authored (proposal|diagnosis) '
-                                                                      'reply for binding [0-9a-f]{64}'):
-                                lab.execute(OperationCall('propose', prepared))
-                            receipt, _, _ = self.author(lab, args)
-                        else:
-                            receipt = lab.execute(OperationCall('propose', prepared)).data
-                        self.assertEqual(receipt['prepare_id'], brief['prepare_id'])
-                    else:
-                        receipt, _, stages = self.author(lab, args)
-                        runs.setdefault('stages', []).append(stages)
-                    receipts.append(receipt)
-                    parent = receipt['candidate_id'] or parent
-            files = {name: value for name, value in manifest(lab.root).items() if not name.startswith(PREPARED)}
-            runs[path] = ([(r['candidate_id'], r.get('reason'), r['transition']) for r in receipts], files,
-                          model.policy_calls)
-        legacy = runs['legacy']
-        for path in ('prepared', 'authored'):
-            with self.subTest(path=path):
-                self.assertEqual(runs[path][0], legacy[0])
-                self.assertEqual(runs[path][1], legacy[1])
-                self.assertEqual(runs[path][2], legacy[2])  # The same number of decodes, wherever they ran.
-        return legacy, runs.get('stages')
+        """The same steps authored outside the Lab (the Controller's part) on a fresh Lab.
+
+        Before E7 this compared against the Lab decoding the same requests inside `propose`; that path is gone
+        (a bare model-driven `propose` is refused), and the goldens recorded from it remain the evidence that
+        authored runs keep every candidate id and write-once file."""
+        model = deepcopy(actor)
+        lab = self.launch(mode, model)
+        receipts, parent, stages = [], None, []
+        with (patch.object(aime_synthesis, 'check_arithmetic_target', return_value=None)
+              if options.get('semantic') else nullcontext()):
+            for operator in steps:
+                args = self.request(lab, mode, operator, parent)
+                # The Lab decodes nothing itself: a bare `propose` is refused, and so is a prepared one that
+                # lacks a reply it needs, naming the reply's kind and binding.
+                with self.assertRaisesRegex(LabToolError, 'decodes no authored request'):
+                    lab.execute(OperationCall('propose', args))
+                prepared = {**args, 'prepare_id': self.prepare(lab, args)['prepare_id'], 'authored': {}}
+                with self.assertRaisesRegex(LabToolError, 'supply the authored (quality|diagnosis|proposal) reply '
+                                                          'for binding [0-9a-f]{64}'):
+                    lab.execute(OperationCall('propose', prepared))
+                receipt, brief, gated = self.author(lab, args)
+                self.assertEqual(receipt['prepare_id'], brief['prepare_id'])
+                stages.append(gated)
+                receipts.append(receipt)
+                parent = receipt['candidate_id'] or parent
+        # One decode per authored reply, all of them outside the Lab, and none repeated.
+        self.assertEqual(model.policy_calls, sum(len(receipt['authored_sha256']) for receipt in receipts))
+        files = {name: value for name, value in manifest(lab.root).items() if not name.startswith(PREPARED)}
+        return ([(r['candidate_id'], r.get('reason'), r['transition']) for r in receipts], files,
+                model.policy_calls), stages
 
     def test_model_mode_data_harness_and_model_match_today(self):
         problem, _ = materialize_task(SPEC)
@@ -438,7 +362,7 @@ class PrepareAndAuthoredTests(unittest.TestCase):
             lab = self.launch(mode, actor)
             with patch.object(aime_synthesis, 'check_arithmetic_target', return_value=None):
                 data = self.request(lab, mode, 'data')
-                parent = lab.execute(OperationCall('propose', data)).data['candidate_id']
+                parent = self.author(lab, data)[0]['candidate_id']
                 for operator in ('data', 'harness', 'model'):
                     with self.subTest(mode=mode, operator=operator):
                         args = self.request(lab, mode, operator, parent if operator == 'model' else None)
@@ -448,6 +372,11 @@ class PrepareAndAuthoredTests(unittest.TestCase):
                         self.assertEqual(self.prepare(lab, args), brief)
                         if (mode, operator) == ('paper', 'data'):
                             self.assertTrue(brief['review_items'])
+                            # Counts and flags only: one admissibility flag per review item.
+                            admission = brief['recovery_admission']
+                            self.assertEqual(set(admission), {'without_review', 'admissible_if_approved'})
+                            self.assertEqual(len(admission['admissible_if_approved']), len(brief['review_items']))
+                            self.assertTrue(all(type(flag) is bool for flag in admission['admissible_if_approved']))
                         if 'rollout_id' in brief:
                             self.assertEqual(len(list(lab.root.glob('prepare-*.json'))),
                                              1 + (mode == 'paper' and operator == 'harness'))
@@ -482,6 +411,34 @@ class PrepareAndAuthoredTests(unittest.TestCase):
             lab.execute(OperationCall('propose', {**args, 'prepare_id': unprepared}))
         with self.assertRaisesRegex(LabToolError, 'does not name a prepare'):
             lab.execute(OperationCall('propose', {**args, 'prepare_id': '0' * 64}))
+
+    def test_the_lab_decodes_no_authored_request_and_names_each_missing_reply(self):
+        actor = _Model(solver=_worked_solver(FixtureEngine()))
+        lab = self.launch('paper', actor)
+        args = self.request(lab, 'paper', 'data')
+        with (patch.object(aime_synthesis, 'check_arithmetic_target', return_value=None),
+              patch.object(lab, '_policy_completion', side_effect=AssertionError('the Lab decoded a reply'))):
+            with self.assertRaisesRegex(LabToolError, 'decodes no authored request'):
+                lab.execute(OperationCall('propose', args))
+            brief = lab.execute(OperationCall('prepare', {**args, 'split': 'train'})).data
+            item = json.loads(lab.artifacts.read(ArtifactRef(**brief['review_items'][0]['ref'])))
+            pin = authoring.quality_pin(brief['candidate_id'], args['round'], authoring.quality_messages(item))
+            prepared = {**args, 'prepare_id': brief['prepare_id'], 'authored': {}}
+            with self.assertRaisesRegex(LabToolError, f'gate_authored first needs the authored quality reply for '
+                                                      f'binding {pin}'):
+                lab.execute(OperationCall('gate_authored', prepared))
+            with self.assertRaisesRegex(LabToolError, f'supply the authored quality reply for binding {pin}'):
+                lab.execute(OperationCall('propose', prepared))
+            # A reply of another kind under that binding is not taken for the review.
+            wrong = {**prepared, 'authored': {pin: {'kind': 'revision', 'response': '{}'}}}
+            with self.assertRaisesRegex(LabToolError, f'binding {pin} is not a quality reply'):
+                lab.execute(OperationCall('propose', wrong))
+        self.assertEqual(actor.policy_calls, 0)
+        self.assertFalse(list(lab.root.glob('data-quality-*.json')))
+        # The operation schema says so too: a model-driven `propose` carries the authored replies.
+        propose, = [spec for spec in lab.describe() if spec.name == 'propose']
+        self.assertEqual(set(propose.input_schema['properties']) - set(propose.input_schema['required']),
+                         {'prepare_id'})
 
     def test_supplied_reply_that_differs_from_a_stored_one_is_superseded(self):
         problem, _ = materialize_task(SPEC)

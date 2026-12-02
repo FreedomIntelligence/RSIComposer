@@ -1,6 +1,7 @@
 """MetaRSI proposal authoring by the model-driven Controller: `prepare`, its own model calls, then `propose`."""
 from contextlib import redirect_stderr, redirect_stdout
 import io
+from itertools import count
 import json
 from pathlib import Path
 import sys
@@ -10,12 +11,16 @@ import unittest
 from unittest.mock import patch
 
 from rsicomposer.api import Application, ExecutionStatus, OperationCall, Registry
-from rsicomposer.algorithms.meta_rsi import authoring
+from rsicomposer.algorithms import meta_rsi
+from rsicomposer.algorithms.meta_rsi import aime_synthesis, authoring
+from rsicomposer.algorithms.meta_rsi.aime_domain_policy import materialize_authored
 from rsicomposer.algorithms.meta_rsi.engine import FixtureEngine, digest
 from rsicomposer.algorithms.meta_rsi.lab import MetaRSILab, _ServedEngine
+from rsicomposer.algorithms.meta_rsi.model_controller import MAX_GATES
 from verification import test_meta_rsi_model_loop as loop
 from verification.test_meta_rsi_decision_model import KEEP, TRAIN_THEN_HARNESS
 from verification.test_meta_rsi_model_config import model_config
+from verification.test_paper_data_contract import GEOMETRY
 
 
 GUIDANCE = {'instruction': 'compact', 'exemplars': [], 'guidance': 'Check the sign of each intermediate result.'}
@@ -28,25 +33,78 @@ def _valid_diagnosis(request):
     return {'request_sha256': request['request_sha256'], 'hypotheses': [], 'protected_checks': request['protected_checks']}
 
 
+# Paper Data: an authored draft whose claimed answer the blind anchors contradict, repaired once by its author.
+BAD = {**GEOMETRY, 'claimed_answer': 55}
+REPAIR = {key: GEOMETRY[key] for key in ('claimed_answer', 'derivation')}
+WITNESS = r'Double count the vertex incidences. \boxed{54}'
+FAILED = 'Compute 3 * 7.'  # The one train original the blind solve misses.
+TRAIN = {json.loads(line)['prompt'] for line in (loop.PRESET.parent / 'data/train.jsonl').read_text().splitlines()}
+APPROVE = dict.fromkeys(('self_contained', 'unambiguous', 'gold_correct', 'derivation_consistent'), True)
+PAPER_DATA = [('route', loop._routed('data')), ('diagnose:data', _valid_diagnosis), ('domain:data', {'tasks': [BAD]}),
+              STOP, KEEP]
+
+
+class _PaperDataModel(loop._ScriptedModel):
+    """Scripted decisions, diagnosis and proposal; semantic reviews and revisions answered by request content.
+
+    Every train original is solved with a worked line (so each recovery needs a semantic review) except FAILED.
+    The authored statement's blind draws agree on WITNESS while the released greedy presolve misses it."""
+
+    def __init__(self, test, script, *, reject=(), revision=REPAIR):
+        super().__init__(test, script, reject_questions=())
+        self.reject, self.revision = set(reject), revision
+        self.statement = materialize_authored(BAD)[0].prompt
+
+    def complete(self, engine, rows, count, **options):
+        if rows[0]['question'] == '':
+            request = json.JSONDecoder().raw_decode(rows[0]['prompt'][-1]['content'])[0]
+            if 'draft' not in request and 'revise_train_draft' not in request:
+                return super().complete(engine, rows, count, **options)
+            kind = 'review' if 'draft' in request else 'revision'
+            reply = json.dumps({**APPROVE, 'derivation_consistent': request['problem'] not in self.reject}
+                               if kind == 'review' else self.revision)
+            self.requests.append((kind, request, '', options['model']['checkpoint'], reply))
+            return [[reply]]
+        out = []
+        for row in rows:
+            if row['question'] == self.statement:
+                out.append([WITNESS if options['sample'] else r'\boxed{998}'] * count)
+            elif row['question'] == FAILED:
+                out.append(['No verified answer.'] * count)
+            elif row['question'] in TRAIN:
+                a, op, b = row['question'].removeprefix('Compute ').rstrip('.').split()
+                answer = {'+': int(a) + int(b), '-': int(a) - int(b), '*': int(a) * int(b)}[op]
+                out.append([f'Work it out. \\boxed{{{answer}}}'] * count)
+            else:
+                out.extend(SOLVE(engine, [row], count, **options))
+        return out
+
+
 def _journal(root):
     accounts = root / 'model_accounts'
     return [json.loads(line) for account in accounts.iterdir()
             for line in (account / 'model_requests.jsonl').read_text().splitlines()] if accounts.exists() else []
 
 
-class ControllerAuthoringTests(unittest.TestCase):
+class _Campaigns:
     def setUp(self):
         # Each campaign replaces the scripted model; the engine reaches whichever is current.
         self.actor = None
         self.enterContext(patch.object(FixtureEngine, 'generate', autospec=True,
                                        side_effect=lambda *args, **options: self.actor.complete(*args, **options)))
 
-    def start(self, script, *, durable=False, **options):
+    def start(self, script, *, durable=False, actor=None, **options):
         """A model-driven campaign whose model replies are scripted at the engine; everything else is real."""
         self.root = Path(self.enterContext(TemporaryDirectory())) / 'run'
         self.config, self.selection = loop._configuration(self.root, terms=1, **options)
-        self.actor = self.scripted(script)
+        self.actor = actor(self, script) if actor is not None else self.scripted(script)
         return self.open(Application(self.config, modules=Registry().build(self.selection), durable=durable))
+
+    def paper_data(self, script=PAPER_DATA, *, durable=False, **options):
+        """A paper-kernel campaign whose Data proposal reviews its recoveries and gates an authored draft."""
+        self.enterContext(patch.object(aime_synthesis, 'check_arithmetic_target', return_value=None))
+        return self.start(script, durable=durable, paper_kernel=True,
+                          actor=lambda test, script: _PaperDataModel(test, script, **options))
 
     def scripted(self, script):
         actor = loop._ScriptedModel(self, script, reject_questions=())
@@ -68,6 +126,8 @@ class ControllerAuthoringTests(unittest.TestCase):
         brief = self.lab.execute(OperationCall('prepare', self.policy.s['pending']['args'])).data
         return job['request'], brief
 
+
+class ControllerAuthoringTests(_Campaigns, unittest.TestCase):
     def test_model_calls_run_only_through_the_host_in_every_authored_mode(self):
         """The Lab decodes nothing itself: every model call is a Host call that the Lab's transport serves."""
         served, direct = _ServedEngine.generate, []
@@ -83,13 +143,17 @@ class ControllerAuthoringTests(unittest.TestCase):
             del direct[calls:]  # served for a Host call
             return response
 
-        scripts = {False: TRAIN_THEN_HARNESS, True: [
+        scripts = {'model': TRAIN_THEN_HARNESS, 'paper harness': [
             ('route', loop._routed('harness')), ('diagnose:harness', _valid_diagnosis), ('domain:harness', {
-                'candidates': [GUIDANCE]}), STOP, KEEP]}
-        for paper_kernel, script in scripts.items():
-            with (self.subTest(paper_kernel=paper_kernel), patch.object(MetaRSILab, '_policy_completion', watched),
+                'candidates': [GUIDANCE]}), STOP, KEEP], 'paper data and model': [
+            ('route', loop.DATA_MODEL), ('diagnose:data', _valid_diagnosis), ('domain:data', {'tasks': []}),
+            ('diagnose:model', _valid_diagnosis), ('domain:model', {'candidates': [loop.MODEL_PROPOSAL]}), STOP, KEEP],
+            'paper data': PAPER_DATA}
+        for mode, script in scripts.items():
+            with (self.subTest(mode=mode), patch.object(MetaRSILab, '_policy_completion', watched),
                   patch.object(_ServedEngine, 'generate', through_host)):
-                with self.start(script, paper_kernel=paper_kernel) as app:
+                with (self.paper_data() if mode == 'paper data' else
+                      self.start(script, paper_kernel=mode != 'model')) as app:
                     self.assertEqual(app.run(wait_for_jobs=True).status, 'finished')
                     report = app.controller_report()
                 self.assertFalse(self.actor.script)
@@ -224,13 +288,15 @@ class ControllerAuthoringTests(unittest.TestCase):
 
     def test_cli_runs_emitted_model_driven_and_paper_configs_through_authored_proposals(self):
         from rsicomposer import cli
-        scripts = {False: [('route', loop._program(('data', 'Collect on fresh train failures.'),
-                                                   ('harness', 'Propose solving guidance.'))),
-                           ('domain:data', {'tasks': []}), ('domain:harness', GUIDANCE), STOP, KEEP],
-                   True: [('route', loop._routed('harness')), ('diagnose:harness', _valid_diagnosis),
-                          ('domain:harness', {'candidates': [GUIDANCE]}), STOP, KEEP]}
-        for paper_kernel, script in scripts.items():
-            with self.subTest(paper_kernel=paper_kernel), TemporaryDirectory() as directory:
+        scripts = [(False, [('route', loop._program(('data', 'Collect on fresh train failures.'),
+                                                    ('harness', 'Propose solving guidance.'))),
+                            ('domain:data', {'tasks': []}), ('domain:harness', GUIDANCE), STOP, KEEP]),
+                   (True, [('route', loop._routed('harness')), ('diagnose:harness', _valid_diagnosis),
+                           ('domain:harness', {'candidates': [GUIDANCE]}), STOP, KEEP]),
+                   (True, [('route', loop._routed('data')), ('diagnose:data', _valid_diagnosis),
+                           ('domain:data', {'tasks': []}), STOP, KEEP])]
+        for paper_kernel, script in scripts:
+            with self.subTest(paper_kernel=paper_kernel, first=script[0][1]), TemporaryDirectory() as directory:
                 run, path = Path(directory) / 'run', Path(directory) / 'launch.json'
                 path.write_text(json.dumps(model_config(run, paper_kernel=paper_kernel)))
                 self.actor = actor = self.scripted(script)
@@ -245,6 +311,143 @@ class ControllerAuthoringTests(unittest.TestCase):
                 self.assertEqual(len(_journal(run)), len(report['policy_decisions']) + len(report['authored_calls']))
 
 
+class PaperDataAuthoringTests(_Campaigns, unittest.TestCase):
+    """The paper kernel's Data proposal, authored by the Controller: reviews, diagnosis, proposal, gate loop."""
+
+    def kinds(self, report):
+        return [row['kind'] for row in report['authored_calls']]
+
+    def data_operations(self, app):
+        return [name for name, args in loop._operations(app)
+                if name in ('math.prepare', 'math.gate_authored', 'math.propose')]
+
+    def test_paper_data_is_authored_end_to_end_with_one_revision(self):
+        with self.paper_data() as app:
+            result = app.run(wait_for_jobs=True)
+            report = app.controller_report()
+            operations = loop._operations(app)
+        self.assertEqual((result.status, report['status']), ('finished', 'done'))
+        self.assertFalse(self.actor.script)
+        # Two reviewed recoveries, the diagnosis and the proposal; then one gate report per step of the draft:
+        # it needs a revision, the revised draft needs a review, and the approved draft is admitted.
+        self.assertEqual(self.kinds(report), ['quality', 'quality', 'diagnosis', 'proposal', 'revision', 'quality'])
+        lab = [name for name, _ in operations if name in ('math.prepare', 'math.gate_authored', 'math.propose')]
+        self.assertEqual(lab, ['math.prepare', *['math.gate_authored'] * 3, 'math.propose'])
+        propose, = [args for name, args in operations if name == 'math.propose']
+        self.assertEqual(set(propose['authored']), {row['binding'] for row in report['authored_calls']})
+        self.assertTrue(all(row['stored'] for row in report['authored_calls']))
+        # Every scripted reply (decisions, reviews, diagnosis, proposal, revision) is one Host-journaled call.
+        journal = _journal(self.root)
+        self.assertEqual(len(journal), len(self.actor.requests))
+        self.assertEqual(len(journal), len(report['policy_decisions']) + len(report['authored_calls']))
+        self.assertLessEqual({row['request_sha256'] for row in report['authored_calls']},
+                             {digest(row['request']['messages']) for row in journal})
+        data, = report['attempts']
+        synthesis = data['transition']['synthesis']
+        admitted, = synthesis['admitted']
+        self.assertEqual((admitted['revision_count'], admitted['first_draft_sha256']), (1, digest(BAD)))
+        self.assertEqual(synthesis['verified_original_recoveries'], 2)
+        self.assertEqual(data['stage_disposition'], 'not_consumed_before_release')
+        # The revision request is exactly the draft; no review shows a reference label.
+        revision, = [request for kind, request, *_ in self.actor.requests if kind == 'revision']
+        self.assertEqual(revision, {'revise_train_draft': BAD})
+
+    def test_paper_data_proposal_is_not_requested_when_recoveries_fill_capacity(self):
+        # Two reviewed recoveries fill the remaining capacity: the Lab asks for no diagnosis or proposal, and the
+        # Controller knows it from the brief's recovery admission facts and its own review verdicts.
+        with self.paper_data([('route', loop._routed('data')), STOP, KEEP]) as app:
+            self.lab._capacity = 2
+            self.assertEqual(app.run(wait_for_jobs=True).status, 'finished')
+            report = app.controller_report()
+            operations = self.data_operations(app)
+        self.assertFalse(self.actor.script)
+        self.assertEqual(self.kinds(report), ['quality', 'quality'])
+        self.assertEqual(operations, ['math.prepare', 'math.propose'])
+        self.assertTrue(all(row['stored'] for row in report['authored_calls']))
+        data, = report['attempts']
+        self.assertEqual((data['data_count'], data['transition']['synthesis']['verified_original_recoveries']), (2, 2))
+        self.assertNotIn('actor', data['transition']['synthesis'])
+        # A review that rejects leaves one slot: now the Lab asks for both, and the Controller authors them.
+        with self.paper_data([('route', loop._routed('data')), ('diagnose:data', _valid_diagnosis),
+                              ('domain:data', {'tasks': []}), STOP, KEEP], reject=('Compute 2 + 4.',)) as app:
+            self.lab._capacity = 2
+            self.assertEqual(app.run(wait_for_jobs=True).status, 'finished')
+            report = app.controller_report()
+        self.assertFalse(self.actor.script)
+        self.assertEqual(self.kinds(report), ['quality', 'quality', 'diagnosis', 'proposal'])
+        self.assertTrue(all(row['stored'] for row in report['authored_calls']))
+        self.assertEqual(report['attempts'][0]['transition']['synthesis']['verified_original_recoveries'], 1)
+
+    def test_a_lab_that_never_settles_its_drafts_stops_at_the_gate_bound(self):
+        fresh = count()
+
+        def never_settles(lab, candidate, blind, released, spec, round_number, report=None):
+            if report is not None:  # Every report asks for the review of a draft it never named before.
+                report.update(stage='needs_review', review_item=lab._review_item({
+                    'problem': f'Draft {next(fresh)}.', 'draft': r'Work. \boxed{1}', 'blind': r'\boxed{1}'}))
+
+        with patch.object(MetaRSILab, '_gate_authored', never_settles), self.paper_data() as app:
+            with self.assertRaisesRegex(ValueError, f'did not settle the authored drafts within {MAX_GATES} reports'):
+                app.run(wait_for_jobs=True)
+            gates = self.data_operations(app).count('math.gate_authored')
+        self.assertEqual(gates, MAX_GATES)
+        self.assertEqual(next(fresh), MAX_GATES)  # The last report was not answered.
+
+    def test_decision_steps_and_host_model_calls_of_paper_kernel_runs(self):
+        # Measured with the same scripted model on the previous revision (0ab2f2d), where the Lab decoded paper
+        # Data inside `propose`: Data with two reviewed recoveries and one revised draft took 7 decision steps and
+        # 3 Host model calls (the decisions); Data then a Model portfolio took 14 steps and 5 calls. Both gave the
+        # same candidate ids as now. Now Data costs `prepare` and one step per gate report, and each review,
+        # diagnosis, proposal and revision is a Host model call of the Controller.
+        data_then_model = [('route', loop.DATA_MODEL), ('diagnose:data', _valid_diagnosis), ('domain:data', {'tasks': []}),
+                           ('diagnose:model', _valid_diagnosis), ('domain:model', {'candidates': [
+                               loop.MODEL_PROPOSAL, {'learning_rate_scale': 'base'}]}), STOP, KEEP]
+        for name, script, steps, calls, lab in (
+                ('data', PAPER_DATA, 11, 9, ['math.prepare', *['math.gate_authored'] * 3, 'math.propose']),
+                ('data then model', data_then_model, 15, 9, ['math.prepare', 'math.propose'] * 2)):
+            with self.subTest(run=name), self.paper_data(script) as app:
+                result = app.run(wait_for_jobs=True)
+                report = app.controller_report()
+                operations = self.data_operations(app)
+                self.assertFalse(self.actor.script)
+                self.assertEqual((result.status, result.decision_steps, len(_journal(self.root))), ('finished', steps, calls))
+                self.assertEqual(len(report['policy_decisions']) + len(report['authored_calls']), calls)
+                self.assertEqual(operations, lab)
+
+    def resumed(self, pending, nth):
+        """Run the paper Data campaign durably until the nth `pending` operation was sent, then resume it."""
+        with self.paper_data() as app:
+            self.assertEqual(app.run(wait_for_jobs=True).status, 'finished')
+            uninterrupted = app.controller_report()
+            names = [name for name, _ in loop._operations(app)]
+        steps = [index for index, name in enumerate(names) if name == pending][nth] + 1
+        with self.paper_data(durable=True) as app:
+            self.assertEqual(app.run(wait_for_jobs=True, max_decision_steps=steps).status, 'step_limit')
+            self.assertEqual(self.policy.s['pending']['name'], pending)
+            before = len(self.policy.s['authoring_log'])
+        with self.open(Application.resume(self.root, modules=Registry().build(self.selection))) as app:
+            self.assertEqual(app.run(wait_for_jobs=True).status, 'finished')
+            resumed = app.controller_report()
+        self.assertFalse(self.actor.script)
+        self.assertEqual([row['candidate'] for row in resumed['attempts']],
+                         [row['candidate'] for row in uninterrupted['attempts']])
+        self.assertEqual([(row['binding'], row['response_sha256'], row['stored']) for row in resumed['authored_calls']],
+                         [(row['binding'], row['response_sha256'], row['stored'])
+                          for row in uninterrupted['authored_calls']])
+        # Each authored request was one Host call, before or after the interruption.
+        requests = {row['request_sha256'] for row in resumed['authored_calls']}
+        self.assertEqual(sum(digest(row['request']['messages']) in requests for row in _journal(self.root)),
+                         len(resumed['authored_calls']))
+        return before
+
+    def test_durable_resume_after_prepare_keeps_the_data_candidate(self):
+        self.assertEqual(self.resumed('math.prepare', 0), 0)
+
+    def test_durable_resume_after_a_gate_report_keeps_the_data_candidate(self):
+        # Interrupted while the second report is pending: reviews, diagnosis, proposal and revision are authored.
+        self.assertEqual(self.resumed('math.gate_authored', 1), 5)
+
+
 class RuleBasedModeTests(unittest.TestCase):
     def test_rule_based_mode_still_sends_one_bare_propose_per_proposal(self):
         from verification import test_meta_rsi
@@ -253,13 +456,28 @@ class RuleBasedModeTests(unittest.TestCase):
             method['controller']['meta_targets'] = []
         with TemporaryDirectory() as temp:
             config, modules = test_meta_rsi.launch(Path(temp) / 'run', customize)
-            with Application(config, modules=modules) as app:
+            # The rule-based Lab never calls a model to author anything.
+            with (patch.object(MetaRSILab, '_policy_completion', side_effect=AssertionError('decoded')),
+                  Application(config, modules=modules) as app):
                 self.assertEqual(app.run(wait_for_jobs=True).status, 'finished')
                 operations = loop._operations(app)
+                names = {spec.name for spec in app.assembly.lab_execution._labs['math'].describe()}
+        self.assertFalse(names & {'prepare', 'gate_authored'})
         proposals = [args for name, args in operations if name == 'math.propose']
         self.assertEqual(len(proposals), 4)
         self.assertTrue(all(set(args) == {'parent', 'operator', 'round', 'profile'} for args in proposals))
         self.assertNotIn('math.prepare', [name for name, _ in operations])
+
+
+class VersionTests(unittest.TestCase):
+    def test_metarsi_definitions_are_version_4(self):
+        # Version 4: paper Data is authored by the Controller (`gate_authored`), a model-driven `propose` must carry
+        # its authored replies, and the Controller's authoring state holds the gate loop.
+        self.assertEqual(meta_rsi.VERSION, '4')
+        catalog = Registry().describe()
+        self.assertEqual({catalog[kind][name]['version'] for kind, name in (
+            ('labs', 'meta_rsi'), ('methods', 'meta_rsi'), ('controllers', 'meta_rsi'),
+            ('controllers', 'meta_rsi_model'))}, {'4'})
 
 
 if __name__ == '__main__':

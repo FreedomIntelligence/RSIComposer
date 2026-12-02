@@ -159,34 +159,40 @@ class ModelMetaRSILoopTests(unittest.TestCase):
         return root / 'meta-rsi', operations, report, actor.requests, adoptions
 
     def _check_authoring(self, root, operations, report, requests, *, paper_kernel):
-        """Every proposal the Controller authors is `prepare` then `propose` with the replies, and every scripted
-        reply but the paper Data ones (still decoded inside the Lab) is a Host-journaled call of the Controller."""
+        """Every proposal the Controller authors is `prepare`, then (paper Data with authored drafts) its
+        `gate_authored` reports, then `propose` with the replies; every scripted reply is a Host-journaled call
+        of the Controller (the Lab decodes no authored request)."""
         lab = [(name, args) for name, args in operations if name.startswith('math.')]
         authored = 0
         for index, (name, args) in enumerate(lab):
             if name != 'math.propose':
                 continue
             request = {key: value for key, value in args.items() if key not in ('prepare_id', 'authored')}
-            if paper_kernel and args['operator'] == 'data':
-                self.assertEqual(args, request)
-                continue
             authored += 1
-            prepared, brief = lab[index - 1]
+            back = index - 1
+            while lab[back][0] == 'math.gate_authored':
+                # A gate report carries the replies authored so far, each of them also sent to `propose`.
+                gated = lab[back][1]
+                self.assertTrue(paper_kernel and args['operator'] == 'data')
+                self.assertEqual({key: value for key, value in gated.items() if key != 'authored'},
+                                 {**request, 'prepare_id': args['prepare_id']})
+                self.assertLessEqual(gated['authored'].items(), args['authored'].items())
+                back -= 1
+            prepared, brief = lab[back]
             self.assertEqual(prepared, 'math.prepare')
             self.assertEqual({key: value for key, value in brief.items() if key != 'split'}, request)
             self.assertEqual(brief.get('split'), 'train' if args['operator'] == 'data' else
                              'search' if paper_kernel and args['operator'] == 'harness' else None)
             self.assertEqual(set(args) - set(request), {'prepare_id', 'authored'})
         self.assertEqual(sum(name == 'math.prepare' for name, _ in lab), authored)
-        in_lab = [row for row in requests if paper_kernel and row[0] in ('diagnose:data', 'domain:data')]
         journal = root / 'model_accounts'
         calls = ([json.loads(line) for account in journal.iterdir()
                   for line in (account / 'model_requests.jsonl').read_text().splitlines()] if journal.exists() else [])
-        self.assertEqual(len(calls), len(requests) - len(in_lab))
+        self.assertEqual(len(calls), len(requests))
         self.assertEqual({row['component'] for row in calls}, {'controller'} if calls else set())
         # One authoring record per binding, each for a reply the Lab stored, each one of those journaled calls.
         log = report['authored_calls']
-        self.assertEqual(len(log), len(requests) - len(in_lab) - len(report['policy_decisions']))
+        self.assertEqual(len(log), len(requests) - len(report['policy_decisions']))
         self.assertEqual(len({row['binding'] for row in log}), len(log))
         self.assertTrue(all(row['stored'] for row in log))
         self.assertLessEqual({row['request_sha256'] for row in log},

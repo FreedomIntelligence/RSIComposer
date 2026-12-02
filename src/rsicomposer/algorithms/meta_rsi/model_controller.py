@@ -5,12 +5,15 @@ import json
 from itertools import permutations
 from time import monotonic
 
-from rsicomposer.api import ExecutionStatus, GenerationRequest, ModelRef
+from rsicomposer.api import ArtifactRef, ExecutionStatus, GenerationRequest, ModelRef
 
 from .controller import MetaRSIController, OPERATORS, _hash, validate_config
 from .engine import POLICY_DECODE, POLICY_MAX_NEW_TOKENS, digest
 
 NAME = 'meta_rsi_model'
+# `gate_authored` reports per paper Data proposal: a draft needs at most a review, one revision and a review of
+# that revision, and one more report finds every draft settled.
+MAX_GATES = 4
 
 
 def validate_model_config(config):
@@ -60,7 +63,7 @@ class ModelMetaRSIController(MetaRSIController):
 
     def required_operations(self):
         return (*super().required_operations(), 'reflect.build_candidate', 'math.prepare',
-                *(('math.compare', 'math.confirm_release') if self.paper_kernel else ()))
+                *(('math.compare', 'math.confirm_release', 'math.gate_authored') if self.paper_kernel else ()))
 
     def required_lab_bindings(self):
         # The Math Lab must serve the exact model this Controller will call for its decisions.
@@ -326,12 +329,12 @@ class ModelMetaRSIController(MetaRSIController):
                    'strategy': policy['instruction'],
                    **({'program_step': step, 'capability_epoch': s['capability_epoch'],
                        'transition_guidance': self.scheduler['transition_guidance']} if self.paper_kernel else {})}
-        if self.paper_kernel and operator == 'data':
-            # Paper Data still decodes its reviews, diagnosis, proposal and revisions inside the Lab's `propose`.
-            return self._send('propose', 'math.propose', **request)
         # The Lab prepares the proposal (its one rollout, if any) and returns the brief this Controller authors
-        # the proposal's model requests from; `propose` then carries the replies.
-        s['authoring'] = {'request': request, 'brief': None, 'replies': {}, 'optional': []}
+        # the proposal's model requests from; `propose` then carries the replies. A paper Data proposal's
+        # authored drafts are gated first (`gate_authored`), until their reviews and revisions are authored:
+        # drafts maps each draft's spec digest to its spec, gated holds the last gate report, gates counts them.
+        s['authoring'] = {'request': request, 'brief': None, 'replies': {}, 'optional': [], 'drafts': {},
+                          'gated': None, 'gates': 0}
         split = 'train' if operator == 'data' else 'search' if self.paper_kernel and operator == 'harness' else None
         return self._send('prepare', 'math.prepare', **request, **({'split': split} if split else {}))
 
@@ -340,10 +343,11 @@ class ModelMetaRSIController(MetaRSIController):
 
         The requests are built from the Lab's brief alone (authoring.py) and run in the
         order the Lab consumes them: per paper Harness shard a diagnosis and then, if the
-        diagnosis parses, a proposal; for a paper Model diagnosis then proposal; otherwise
-        one proposal, when the Lab will ask for one. The Lab caps, parses and gates each
-        reply again under its own bounds and stores it write-once (the first writer wins).
-        A decide() repeated before its checkpoint repeats these calls.
+        diagnosis parses, a proposal; for a paper Model diagnosis then proposal; for paper
+        Data see _author_paper_data; otherwise one proposal, when the Lab will ask for one.
+        The Lab caps, parses and gates each reply again under its own bounds and stores it
+        write-once (the first writer wins). A decide() repeated before its checkpoint
+        repeats these calls.
         """
         from . import authoring
         s, job = self.s, self.s['authoring']
@@ -374,6 +378,8 @@ class ModelMetaRSIController(MetaRSIController):
                 job['optional'].append(binding)
             return response
 
+        if self.paper_kernel and op == 'data':
+            return self._author_paper_data(ask)
         context, optional = brief['context'], False
         if op == 'data':
             wanted = brief['fresh_original_failures'] > 0 and not brief['capacity_reached']
@@ -399,6 +405,71 @@ class ModelMetaRSIController(MetaRSIController):
             messages = authoring.domain_messages(brief, request, gap=gap, diagnosis=diagnosis)
             ask('proposal', authoring.domain_binding(request, brief['train_protocol_id'], messages), messages,
                 optional=optional)
+        return self._send('propose', 'math.propose', **request, prepare_id=brief['prepare_id'],
+                          authored=deepcopy(job['replies']))
+
+    def _author_paper_data(self, ask):
+        """Author one step of a paper Data proposal, then send `gate_authored` or `propose`.
+
+        First pass, in the Lab's admission order: one semantic review per review item; then,
+        when the Lab will ask for them (authoring.data_proposal_requested, from the brief and
+        the review verdicts), the diagnosis and, when the diagnosis yields a train directive,
+        the proposal. If the proposal holds authored drafts, the Lab gates them
+        (`gate_authored`) and reports each draft's stage; each later pass authors what the
+        report asks for (a review of a `needs_review` draft, a revision of a `needs_revision`
+        one) and gates again. A draft needs at most a review, one revision and a review of
+        the revision, so the Lab must settle every draft by the MAX_GATES-th report; a Lab
+        that asks for more stops the run.
+        """
+        from . import authoring
+        job = self.s['authoring']
+        brief, request = job['brief'], job['request']
+        seed = request['round']
+
+        def review(entry):
+            item = json.loads(self.context.artifacts.read(ArtifactRef(**entry['ref'])))
+            if digest(item) != entry['item_sha256']:
+                raise ValueError('MetaRSI review item does not match the digest the Lab reported')
+            messages = authoring.quality_messages(item)
+            return ask('quality', authoring.quality_pin(brief['candidate_id'], seed, messages), messages)
+
+        if job['gated'] is None:
+            approved = [authoring.review_approved(review(entry)) for entry in brief['review_items']]
+            if authoring.data_proposal_requested(brief, approved):
+                messages = authoring.diagnosis_messages(brief, request)
+                diagnosis = authoring.diagnosis_record(
+                    brief, request, ask('diagnosis', authoring.diagnosis_binding(messages, seed), messages))
+                # The Lab recomputes this directive from its own rollout: it is part of the proposal's binding.
+                directive = authoring.compose_directive(brief['evidence']['train'], brief['experience_sha256'],
+                                                        brief['train_protocol_id'], diagnosis)
+                if directive is not None:
+                    messages = authoring.domain_messages(brief, request, gap=brief['public_gap'], diagnosis=diagnosis,
+                                                         directive=directive)
+                    raw = ask('proposal', authoring.domain_binding(request, brief['train_protocol_id'], messages),
+                              messages)
+                    try:
+                        job['drafts'] = authoring.authored_drafts(authoring.paper_data_proposal(
+                            brief['bounds'], authoring.cap_response('proposal', raw)))
+                    except ValueError:
+                        pass  # The Lab rejects this proposal too: it gates no draft.
+            pending = bool(job['drafts'])
+        else:
+            wanted = [entry for entry in job['gated'] if entry['stage'] in ('needs_review', 'needs_revision')]
+            if wanted and job['gates'] >= MAX_GATES:
+                raise ValueError(f'gate_authored did not settle the authored drafts within {MAX_GATES} reports')
+            for entry in wanted:
+                if entry['stage'] == 'needs_review':
+                    review(entry['review_item'])
+                elif entry['spec_sha256'] in job['drafts']:
+                    messages = authoring.revision_messages(job['drafts'][entry['spec_sha256']])
+                    ask('revision', authoring.revision_binding(brief['candidate_id'], messages, seed), messages)
+                else:
+                    raise ValueError('gate_authored asked to revise a draft this proposal does not hold')
+            pending = bool(wanted)
+        if pending:
+            job['gates'] += 1
+            return self._send('gate_authored', 'math.gate_authored', **request, prepare_id=brief['prepare_id'],
+                              authored=deepcopy(job['replies']))
         return self._send('propose', 'math.propose', **request, prepare_id=brief['prepare_id'],
                           authored=deepcopy(job['replies']))
 
@@ -513,7 +584,7 @@ class ModelMetaRSIController(MetaRSIController):
             pending = dict(pending)
             elapsed = max(0., monotonic() - pending.pop('issued_at'))
             axis = 'meta' if phase == 'confirm_release' else 'horizontal' if phase in (
-                'prepare', 'propose', 'search', 'validation', 'paired_selection', 'diagnose') else None
+                'prepare', 'gate_authored', 'propose', 'search', 'validation', 'paired_selection', 'diagnose') else None
             if axis is not None:
                 s['term']['phase_ledger'][axis]['seconds'] += elapsed
             metrics = receipt.data.get('execution_metrics', {})
@@ -559,6 +630,17 @@ class ModelMetaRSIController(MetaRSIController):
                     or brief.get('actor_model') != s['candidate_data'][args['parent']]['model']):
                 raise ValueError('MetaRSI prepare brief does not describe the requested parent and its weights')
             s['authoring']['brief'] = deepcopy(brief)
+            s['phase'] = 'advance'
+            return self._author()
+        if phase == 'gate_authored':
+            if receipt.status != ExecutionStatus.COMPLETED:
+                s['authoring'] = None
+                self._operator_failed(args)
+                return None
+            gated = receipt.data.get('authored_specs')
+            if receipt.data.get('prepare_id') != s['authoring']['brief']['prepare_id'] or not isinstance(gated, list):
+                raise ValueError('MetaRSI gate_authored receipt does not report the prepared proposal')
+            s['authoring']['gated'] = deepcopy(gated)
             s['phase'] = 'advance'
             return self._author()
         if phase == 'propose' and s['authoring'] is not None:

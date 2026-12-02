@@ -13,6 +13,7 @@ from rsicomposer.algorithms.meta_rsi.aime_curriculum import derive_subset_residu
 from rsicomposer.algorithms.meta_rsi.aime_domain_policy import AUTHORED, FAMILY, materialize_authored, materialize_task, quality_approved, solve_contract
 from rsicomposer.algorithms.meta_rsi.aime_run_config import decision_model_config
 from rsicomposer.algorithms.meta_rsi.engine import FixtureEngine, digest
+from verification.meta_rsi_driver import author
 
 
 PRESET = Path(__file__).resolve().parents[1] / 'src/rsicomposer/algorithms/meta_rsi/configs/cpu/aime_campaign.json'
@@ -79,8 +80,9 @@ class PaperDataTests(unittest.TestCase):
                 'strategy': 'PRIVATE_DIAGNOSTIC_SENTINEL', 'capability_epoch': 0, 'transition_guidance': {},
                 'program_step': {'operator': 'data', 'purpose': 'PRIVATE_DIAGNOSTIC_SENTINEL',
                                  'evidence_expectation': 'frozen checks', 'step_budget': 1}}
+        # The Controller's part: prepare, author every request through the Lab's transport, gate, then propose.
         with patch.object(FixtureEngine, 'generate', autospec=True, side_effect=answer):
-            receipt = lab.execute(OperationCall('propose', args)).data
+            receipt, _, _ = author(self, lab, args)
         self.assertNotIn('PRIVATE_DIAGNOSTIC_SENTINEL', ''.join(calls))
         self.assertGreaterEqual(len(calls), 2)
         return lab, receipt['transition']['synthesis'], blind_calls
@@ -183,5 +185,6 @@ class PaperDataTests(unittest.TestCase):
         self.assertFalse(solve_contract(r'\boxed{100} but actually \boxed{023}'))
         self.assertFalse(solve_contract(r'<|assistant|> \boxed{023}'))
         lab = self.launch(); attempt = MathAttempt(r'Guess a plausible number. \boxed{023}')
-        with patch.object(lab,'_policy_completion',return_value=json.dumps({**verdict,'derivation_consistent':False})):
+        # The Lab decodes no review itself: the rejecting verdict is the reply its Controller supplied.
+        with patch.object(lab,'_authored',return_value=json.dumps({**verdict,'derivation_consistent':False})):
             self.assertIsNone(lab._original_quality(lab._seed, PROBLEM, attempt, attempt, 1))

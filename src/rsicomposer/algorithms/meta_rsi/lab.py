@@ -472,14 +472,15 @@ class MetaRSILab(MathLab):
                                             if self.model_driven else {}),
             **({'program_step': {'type': 'object'}, 'transition_guidance': {'type': 'object'},
                 'capability_epoch': {'type': 'integer', 'minimum': 0}} if self.paper_kernel is not None else {})}
-        # A model-driven request may name its `prepare` and carry the replies its Controller authored, by binding.
+        # A model-driven request carries the replies its Controller authored, by binding, and names its `prepare`:
+        # this Lab decodes no authored request itself, so a model-driven `propose` always carries `authored`.
         authoring = {'prepare_id': _string(), 'authored': {'type': 'object', 'additionalProperties': {
             'type': 'object', 'properties': {'kind': _string(KINDS), 'response': {'type': 'string'}},
             'required': ['kind', 'response'], 'additionalProperties': False}}} if self.model_driven else {}
         return (
             _spec('seed', 'Publish the starting MetaRSI candidate.', {}),
             _spec('propose', 'Change only the requested data, harness or model component.', {**request, **authoring},
-                  optional=tuple(authoring)),
+                  optional=('prepare_id',)),
             _spec('evaluate', 'Score one candidate on a frozen development cohort.', {
                 'candidate': _string(), 'split': _string(('search', 'validation'))}),
             _spec('select', 'Release or retain the term system using the fixed evaluator.', {'candidate': _string(),
@@ -604,6 +605,11 @@ class MetaRSILab(MathLab):
                                 resource_budget=args['program_step']['step_budget']) is not None):
                         raise LabToolError('The kernel action does not match its typed horizontal plan')
                 if call.name == 'propose' and set(args) == required:
+                    if self.model_driven:
+                        # Every operator of a model-driven Lab may need authored replies, and this Lab decodes
+                        # none itself: its Controller runs `prepare`, authors the replies, then proposes with them.
+                        raise LabToolError('A model-driven MetaRSI Lab decodes no authored request: run prepare, '
+                                           'author its requests, then propose with prepare_id and authored')
                     return self._propose(call) if self.aime is None else self._propose_aime(call)
                 return self._authoring_operation(call, {key: args[key] for key in required})
             if (self.aime is not None and call.name == 'diagnose' and set(args) == {'candidate', 'split'}
@@ -650,6 +656,8 @@ class MetaRSILab(MathLab):
             raise LabToolError('Use the documented MetaRSI Lab operation arguments')
 
     def _policy_completion(self, candidate, messages, round_number):
+        # The one policy decode, reached only from the `lab` backend transport (_ServedEngine.generate): the
+        # Controller makes every authored and decision call through the Host; no Lab operation calls it.
         checkpoint = self._checkpoint(candidate['model'], candidate)
         if self.engine.simulated:
             groups = self.engine.generate([{'prompt': messages, 'question': ''}], 1,
@@ -663,30 +671,22 @@ class MetaRSILab(MathLab):
         # The hosted worker represents length-capped generations with a non-string status.
         return groups[0][0] if isinstance(groups[0][0], str) else ''
 
-    def _authored(self, kind, binding, candidate, messages, round_number, *, item=None):
+    def _authored(self, kind, binding, *, item=None):
         """The reply to an authored request whose write-once file is absent (a stored reply always wins).
 
-        A reply the Controller supplied for this binding is used exactly as if the Lab had decoded it, so it
-        passes the same cap and parse. `prepare`, and a `propose` that uses the authoring protocol in a mode
-        whose Controller authors (every operator without the paper kernel; paper Harness and Model), never
-        decode: a missing reply is refused, naming its kind and binding. `gate_authored` reports what is
-        missing instead. Only a bare `propose`, and paper Data (until its Controller authors), still decode
-        here, with the same weights and decode."""
+        Only the Controller authors: a reply it supplied for this binding is used, and passes the same cap,
+        parse and gates as every stored reply. This Lab never decodes an authored request itself (its engine
+        answers the Controller only through the Host's `lab` backend, _ServedEngine). A missing reply is
+        refused, naming its kind and binding; `gate_authored` reports it as a stage instead."""
         supplied = self._authoring['supplied'].get(binding) if self._authoring is not None else None
         if supplied is not None:
             if supplied['kind'] != kind:
                 raise LabToolError(f'The authored reply for binding {binding} is not a {kind} reply')
             return supplied['response']
-        if self._authoring is not None and self._authoring['probe']:
+        if self._authoring is not None and self._authoring['stages'] is not None:
             raise _AuthoringNeeded(kind, binding, item)
-        if self._authoring is not None and self._authoring['required']:
-            raise LabToolError(f'The Controller authors this request: supply the authored {kind} reply for binding '
-                               f'{binding}')
-        return self._policy_completion(candidate, messages, round_number)
-
-    def _controller_authors(self, operator):
-        """Whether the model-driven Controller authors this operator's requests (paper Data: not yet)."""
-        return self.model_driven and (self.paper_kernel is None or operator in ('harness', 'model'))
+        raise LabToolError(f'The Controller authors this request: supply the authored {kind} reply for binding '
+                           f'{binding}')
 
     def _authored_summary(self):
         """Per supplied binding, the digest of the reply the Lab stored; a differing earlier reply superseded it."""
@@ -721,15 +721,14 @@ class MetaRSILab(MathLab):
         if 'prepare_id' in args and not aime.sha256_text(args['prepare_id']):
             raise LabToolError('Invalid prepare_id')
         prepared = self._prepared(request, args['prepare_id']) if 'prepare_id' in args else None
+        # The operation's authoring context, read deep in the proposal code: the supplied replies, the persisted
+        # `prepare` rollout, and (only for `gate_authored`) the stage report of each authored draft.
         self._authoring = {'supplied': supplied, 'present': 'authored' in args, 'prepared': prepared,
-                           'probe': call.name == 'gate_authored',
-                           'required': call.name == 'prepare' or (
-                               call.name == 'propose' and self._controller_authors(request['operator']))}
+                           'stages': [] if call.name == 'gate_authored' else None}
         try:
             if call.name == 'prepare':
                 return self._prepare(call, request)
             if call.name == 'gate_authored':
-                self._authoring['stages'] = []
                 try:
                     self._collect_model_synthesis(replace(call, arguments=request), self._candidate(request['parent']))
                 except _AuthoringNeeded as need:
@@ -782,9 +781,19 @@ class MetaRSILab(MathLab):
                          public_gap=self._public_gap(failed), fresh_blind_originals=len(originals),
                          fresh_original_failures=len(failed), capacity_reached=len(parent['data']) >= self._capacity)
             if self.paper_kernel is not None:
-                reviews = rollout['reviews'] if rollout else ()
-                brief['review_items'] = [self._review_item(item) for p, a, anchor, _ in reviews
-                                         if type(item := self._quality_item(p, a, anchor)) is dict]
+                # Whether this proposal asks for a diagnosis and a proposal depends on how many recoveries are
+                # admitted first: those the fixed arithmetic check certifies without a review, and the reviewed
+                # ones the review approves, each only if its completion fits the stored-row bound.
+                items, unreviewed, admissible = [], 0, []
+                for p, a, anchor, _ in rollout['reviews'] if rollout else ():
+                    item = self._quality_item(p, a, anchor)
+                    if type(item) is dict:
+                        items.append(self._review_item(item))
+                        admissible.append(self._admissible_completion(a.completion))
+                    elif item:
+                        unreviewed += self._admissible_completion(a.completion)
+                brief.update(review_items=items, recovery_admission={
+                    'without_review': unreviewed, 'admissible_if_approved': admissible})
         elif 'split' in full:
             from .paper_harness import search
             saved = self._read_owned(self.root, name)
@@ -1653,14 +1662,14 @@ class MetaRSILab(MathLab):
             brief.update(observed_behavior_source=origin, evidence=evidence)
         return brief
 
-    def _domain_diagnosis(self, brief, args, candidate, shard=None):
+    def _domain_diagnosis(self, brief, args, shard=None):
         from . import authoring
         messages = authoring.diagnosis_messages(brief, args, shard)
         binding = authoring.diagnosis_binding(messages, args['round'])
         name = authoring.authored_name('diagnosis', binding)
         record = self._read_owned(self.root, name)
         if record is None:
-            raw = self._authored('diagnosis', binding, candidate, messages, args['round'])
+            raw = self._authored('diagnosis', binding)
             record = authoring.diagnosis_record(brief, args, raw, shard)
             self._write_named(name, record)
         _, evidence = authoring.diagnosis_source(brief, shard)
@@ -1671,7 +1680,7 @@ class MetaRSILab(MathLab):
 
     def _domain_proposal(self, call, candidate, *, eligible=(), gap=None, train_records=()):
         from . import authoring
-        from .aime_domain_policy import PROTOCOL, materialize_task, parse_portfolio, parse_proposal
+        from .aime_domain_policy import PROTOCOL, parse_portfolio, parse_proposal
         args = call.arguments
         op = args['operator']
         brief = self._brief(args, candidate, eligible=eligible, train_records=train_records)
@@ -1679,7 +1688,7 @@ class MetaRSILab(MathLab):
         paper_data = self.paper_kernel is not None and op == 'data'
         portfolio = authoring.portfolio(brief, args)
         shard = gap['harness_shard'] if portfolio and op == 'harness' else None
-        diagnosis = (self._domain_diagnosis(brief, args, candidate, shard) if self.paper_kernel is not None else None)
+        diagnosis = (self._domain_diagnosis(brief, args, shard) if self.paper_kernel is not None else None)
         if shard is not None and not diagnosis['accepted']:
             return None, {'accepted': False, 'reason': 'invalid_shard_diagnosis',
                           'diagnosis': {k: v for k, v in diagnosis.items() if k != 'diagnosis'}}
@@ -1693,17 +1702,14 @@ class MetaRSILab(MathLab):
         binding = authoring.domain_binding(args, self._protocols['train'], messages)
         name = authoring.authored_name('proposal', binding)
         def checked(raw):
+            if paper_data:
+                return authoring.paper_data_proposal(bounds, raw)
             patch = (parse_portfolio if portfolio else parse_proposal)(op, raw, **bounds)
             if portfolio and op == 'model':
                 from .aime_domain_policy import paper_model_plan
                 plans = [paper_model_plan(p, self.options, args['profile'], len(candidate['data'])) for p in patch]
                 if len({digest([p['worker'], p['steps']]) for p in plans}) != len(plans):
                     raise ValueError('Duplicate materialized Model training recipe')
-            if self.paper_kernel is not None and op == 'data':
-                from .aime_domain_policy import AUTHORED
-                for spec in patch['tasks']:
-                    if spec['family'] != AUTHORED:
-                        materialize_task(spec)
             return patch
 
         prior = self._read_owned(self.root, name)
@@ -1714,8 +1720,7 @@ class MetaRSILab(MathLab):
             if not isinstance(raw, str) or digest(raw) != prior['response_sha256']:
                 raise LabToolError('Domain proposal replay changed after publication')
         else:
-            raw = authoring.cap_response('proposal', self._authored('proposal', binding, candidate, messages,
-                                                                     args['round']))
+            raw = authoring.cap_response('proposal', self._authored('proposal', binding))
             self._write_named(name, {'request_sha256': binding, 'response_sha256': digest(raw), 'response': raw})
         audit = {'protocol': PROTOCOL, 'request_sha256': binding, 'response_sha256': digest(raw), 'accepted': False,
                  **({'train_directive': directive} if directive is not None else {}),
@@ -1797,7 +1802,7 @@ class MetaRSILab(MathLab):
         name = authoring.authored_name('quality', pin)
         saved = self._read_owned(self.root, name)
         if saved is None:
-            reply = self._authored('quality', pin, candidate, messages, round_number, item=item)
+            reply = self._authored('quality', pin, item=item)
             saved = {'request_sha256': pin, 'reply': authoring.cap_response('quality', reply)}
             self._write_named(name, saved)
         if saved.get('request_sha256') == pin and quality_approved(saved.get('reply')):
@@ -1811,7 +1816,7 @@ class MetaRSILab(MathLab):
         # `gate_authored` fixes the draws once, so the later `propose` gates the drafts on the same ones.
         draws_name = f"authored-anchors-{provenance['spec_sha256']}-{round_number}.json"
         draws = self._read_owned(self.root, draws_name)
-        probing = self._authoring is not None and self._authoring['probe']
+        probing = self._authoring is not None and self._authoring['stages'] is not None
 
         def stage(value, item=None):
             if report is not None:
@@ -1861,7 +1866,7 @@ class MetaRSILab(MathLab):
             saved = self._read_owned(self.root, name)
             if saved is None:
                 try:
-                    reply = self._authored('revision', binding, candidate, messages, round_number)
+                    reply = self._authored('revision', binding)
                 except _AuthoringNeeded:
                     return stage('needs_revision')
                 saved = {'response': authoring.cap_response('revision', reply)}
@@ -1874,6 +1879,10 @@ class MetaRSILab(MathLab):
     def _attempt(self, value):
         return MathAttempt(value['completion'], value['status'], value['finish_reason'],
                            simulated=self.engine.simulated)
+
+    def _admissible_completion(self, completion):
+        """Whether a verified completion may be stored as a training row (non-empty, within the row bound)."""
+        return bool(completion) and len(completion) <= aime.completion_char_limit(self.aime)
 
     @staticmethod
     def _attempt_json(attempt):
@@ -1954,7 +1963,7 @@ class MetaRSILab(MathLab):
         args = call.arguments
         paper = self.paper_kernel is not None
         # `gate_authored` walks this proposal up to its authored drafts, publishing no admission.
-        probing = self._authoring is not None and self._authoring['probe']
+        probing = self._authoring is not None and self._authoring['stages'] is not None
         data = deepcopy(candidate['data'])
         seen = {row['id'] for row in data}
         audit = {'rule': 'observed-train-gap-model-v1', 'fresh_blind_originals': 0, 'fresh_original_failures': 0,
@@ -1978,8 +1987,7 @@ class MetaRSILab(MathLab):
 
         def admit(problem, attempt):
             completion = attempt.completion
-            if (problem.id in seen or len(data) >= self._capacity or not completion
-                    or len(completion) > aime.completion_char_limit(self.aime)):
+            if problem.id in seen or len(data) >= self._capacity or not self._admissible_completion(completion):
                 return None
             row = {'id': problem.id, 'prompt': problem.prompt, 'completion': completion.strip()}
             seen.add(problem.id)

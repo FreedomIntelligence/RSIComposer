@@ -44,6 +44,10 @@ The Controller then calls the model under improvement itself, on a `lab` backend
 that the Math Lab serves, so the run config also declares that backend and
 `roles.decision_maker`; see the
 [MetaRSI guide](../src/rsicomposer/algorithms/meta_rsi/README.md#model-driven-decision-calls).
+The Controller also authors the model requests each proposal is built from; the
+Math Lab gates the replies and decodes none itself
+([proposal authoring](../src/rsicomposer/algorithms/meta_rsi/README.md#model-driven-proposal-authoring)).
+The MetaRSI definitions are version 4.
 
 A preset is a starting configuration, not a verified reproduction. Datasets are
 not included; prepare the files that each preset names. A dash in the Guide

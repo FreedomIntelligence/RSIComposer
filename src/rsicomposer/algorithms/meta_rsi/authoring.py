@@ -18,7 +18,9 @@ import json
 from types import SimpleNamespace
 
 from .aime_diagnosis import parse as parse_diagnosis, project_evidence, proposal_messages as diagnosis_request
-from .aime_domain_policy import PROTOCOL, paper_model_messages, proposal_messages, quality_request
+from .aime_domain_policy import (
+    AUTHORED, PROTOCOL, materialize_authored, materialize_task, paper_model_messages, parse_proposal, proposal_messages,
+    quality_approved, quality_request)
 from .engine import digest
 from .paper_harness import SIGNATURES
 
@@ -162,6 +164,41 @@ def domain_messages(brief, args, *, gap=None, diagnosis=None, directive=None):
 def domain_binding(args, train_protocol, messages):
     return digest({'protocol': PROTOCOL, 'args': proposal_args(args), 'train': train_protocol, 'messages': messages,
                    'decode': POLICY_DECODE})
+
+
+def paper_data_proposal(bounds, raw):
+    """A paper Data reply, strictly parsed under the brief's bounds; raises ValueError when the Lab rejects it.
+
+    Every task but an authored draft must materialize. The Lab gates the reply with this; a Controller
+    parses with it too, to learn which authored drafts the Lab will gate."""
+    patch = parse_proposal('data', raw, **bounds)
+    for spec in patch['tasks']:
+        if spec['family'] != AUTHORED:
+            materialize_task(spec)
+    return patch
+
+
+def authored_drafts(patch):
+    """The authored drafts of a parsed paper Data proposal, by the spec digest `gate_authored` reports."""
+    return {materialize_authored(spec)[1]['spec_sha256']: spec for spec in patch['tasks'] if spec['family'] == AUTHORED}
+
+
+def data_proposal_requested(brief, approved):
+    """Whether a paper Data proposal asks for its diagnosis and proposal, given each review item's verdict.
+
+    The Lab first admits the verified recoveries: those certified without a review, and each reviewed one
+    whose review approves, while its completion fits the row bound and capacity remains. It asks for a
+    diagnosis and a proposal only when some fresh original failed and capacity still remains after them."""
+    admission = brief['recovery_admission']
+    recovered = admission['without_review'] + sum(
+        verdict and fits for verdict, fits in zip(approved, admission['admissible_if_approved'], strict=True))
+    return (brief['fresh_original_failures'] > 0 and not brief['capacity_reached']
+            and recovered < brief['context']['remaining_capacity'])
+
+
+def review_approved(raw):
+    """The verdict the Lab derives from a stored semantic-review reply."""
+    return quality_approved(cap_response('quality', raw))
 
 
 def quality_messages(item):

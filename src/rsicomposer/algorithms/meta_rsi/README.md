@@ -6,7 +6,7 @@ RSIComposer discovers this built-in algorithm through the package’s `register(
 
 The Math Lab and Controller must agree at mount on the operation mode. The rule-based Controller proposes a `parent`, `operator`, `round` and `profile`; a model-driven Lab also requires `strategy`. The paper kernel additionally requires the typed program step, transition guidance and capability epoch, and uses a different release operation signature. These configurations are not interchangeable even when the operation names match. A model-driven Controller and its Lab must also agree on the decision model the Lab serves.
 
-For the paper method on **one domain (AIME)** use the [cold-start protocol and mechanism checklist](AIME.md#paper-method-on-aime). `aime_run_config --paper-kernel` emits a `meta_rsi` config with `model_driven = true` and the paper kernel. The default `meta_rsi` CPU fixture below tests the rule-based reference, not the paper scheduler. These public definitions are v3; use the original framework revision to resume a previous run.
+For the paper method on **one domain (AIME)** use the [cold-start protocol and mechanism checklist](AIME.md#paper-method-on-aime). `aime_run_config --paper-kernel` emits a `meta_rsi` config with `model_driven = true` and the paper kernel. The default `meta_rsi` CPU fixture below tests the rule-based reference, not the paper scheduler. These public definitions are v4; use the original framework revision to resume a previous run.
 
 ## Run the CPU fixture
 
@@ -53,45 +53,59 @@ In the model-driven modes (with or without the paper kernel) the model under imp
 - **Decode.** There is one decode: greedy, thinking off, at most 768 new tokens, with the round as seed (the arithmetic fixture engine has no token cap to apply). The request carries these settings and the Lab's backend refuses any other, so the `decode` label in each record names what ran.
 - **Record.** `controller_report.policy_decisions` holds one record for each decision: term, round, phase, working candidate, acting candidate, the model called, the decode label, the request and response digests, and the parsed outcome. The record is durable Controller state. The host also journals the full request and response of every call under `model_accounts/` and counts it against `budget.model_calls`.
 - **Replay.** A decision call is not a Lab receipt. If a durable run stops inside `decide()`, that decision was not checkpointed; when the run continues from the last checkpoint, `decide()` runs again and repeats its calls. The decode is greedy, so the same reply is expected; if it differs, the run follows the repeated call. The record of the earlier call was never checkpointed, so the log keeps one record for that request, and the Controller refuses to add a second record for a request it has already recorded. The host journal lists both calls.
-- **Decision steps.** A decision call runs inside `decide()` and costs no decision step. Each admission costs one, and so does each `confirm_release`. `max_decision_steps` therefore counts Lab and host operations only, and the value that `aime_run_config` emits leaves room for one admission per trained adapter, one `prepare` per proposal and one confirmation per term.
+- **Decision steps.** A decision call runs inside `decide()` and costs no decision step. Each admission costs one, and so does each `confirm_release`. `max_decision_steps` therefore counts Lab and host operations only, and the value that `aime_run_config` emits leaves room for one admission per trained adapter, one `prepare` per proposal, the `gate_authored` reports of a paper Data proposal and one confirmation per term.
 
 ## Model-driven proposal authoring
 
-The Controller also authors each operator's own model requests: the diagnosis and proposal text that a Data, Harness or Model proposal is built from. The Lab runs the operator and gates the result; it does not write the request. The exception is Data with the paper kernel, whose semantic reviews, diagnosis, proposal and revisions the Lab still decodes inside `propose`, with the same weights and decode, until a later change moves them too.
+The Controller also authors each operator's own model requests: the diagnosis, proposal, semantic review and revision text that a Data, Harness or Model proposal is built from. The Lab runs the operator and gates the result; it does not write the request, and it decodes none itself. Its engine still answers the Controller's calls, through the host's `lab` backend, and still runs the model under improvement as a solver: blind solves, anchors, presolves, rollouts and evaluations stay in the Lab.
 
 | Mode | Who authors what |
 |---|---|
 | Model-driven, no paper kernel: Data, Harness, Model | Controller: one proposal per operator, when the Lab will ask for one |
 | Paper kernel: Harness | Controller: per search shard a diagnosis and then, if the Lab would accept it, a proposal. The shard formation, replays and choice of the shard winner stay in the Lab |
 | Paper kernel: Model | Controller: a diagnosis, then a portfolio of up to two training recipes. Fitting and ranking them stay in the Lab |
-| Paper kernel: Data | Lab, inside `propose` (unchanged) |
-
-For that last case the Lab already offers `gate_authored`, which reports for each authored Data draft whether it still needs a review or a revision; the shipped Controller does not use it yet.
+| Paper kernel: Data | Controller: one semantic review per recovered train original that the fixed arithmetic check cannot certify, then, when the Lab will ask for them, a diagnosis and a proposal; then a review of each authored draft and at most one revision of it, as `gate_authored` reports them |
 
 **Operation sequence.** For each proposal the Controller authors:
 
 1. It sends `math.prepare` with the `propose` arguments and `split` (`train` for Data, `search` for a paper-kernel Harness, none otherwise). The Lab runs and stores that proposal's one train or search rollout and returns the *brief*: the aggregates, digests and bounds that every request is built from with `authoring.py`. Review items are artifact references. The brief never holds labels or completions.
 2. Inside the same `decide()` it builds each request from the brief alone and calls `roles.decision_maker` through the host, with the same weights and decode as its decision calls. The weights are those of the proposal's parent: the base model, or its adapter, which the Controller asks the host to admit first if it has not acted yet. Calls run in the order the Lab consumes them. The Controller parses a diagnosis to decide whether a shard needs a proposal.
-3. It sends `math.propose` with `prepare_id` and `authored`, the replies keyed by request binding. The Lab stores each reply in its existing write-once file before deriving anything from it, then caps, parses and checks it under its own bounds exactly as it would its own decode. A prepared `propose` in these modes never decodes: a missing reply is refused, naming its kind and binding. A bare `propose` (no `prepare_id` or `authored`) still decodes in the Lab, so direct Lab callers keep working until that path is removed. The Controller no longer sends one.
+3. Paper Data only, when the proposal holds authored drafts: it sends `math.gate_authored` with `prepare_id` and the replies so far. The Lab gates each draft on its released presolve and two blind anchors, which it draws and stores once so that `propose` gates on the same draws, and reports each draft's stage. The Controller authors what the report asks for (a review of each `needs_review` draft, one revision of each `needs_revision` draft) and gates again, until no draft needs a reply. A draft needs at most a review, one revision and a review of the revision, so the Controller stops the run if the fourth report still asks for one.
+4. It sends `math.propose` with `prepare_id` and `authored`, the replies keyed by request binding. The Lab stores each reply in its existing write-once file before deriving anything from it, then caps, parses and checks it under its own bounds. A missing reply is refused, naming its kind and binding. A model-driven Lab refuses a bare `propose` (without `authored`): it never decodes an authored request itself.
+
+The operations per proposal are therefore:
+
+| Mode / operator | Lab operations | Authored calls |
+|---|---|---|
+| Model-driven: Data | `prepare`, `propose` | a proposal, when a fresh original failed |
+| Model-driven: Harness | `prepare`, `propose` | a proposal |
+| Model-driven: Model | `prepare`, `propose` | a proposal, when fresh data exists |
+| Paper: Data | `prepare`, 0 to 4 `gate_authored`, `propose` | a review per review item; a diagnosis and a proposal when the Lab asks for them; per authored draft at most two reviews and one revision |
+| Paper: Harness | `prepare`, `propose` | per search shard a diagnosis and, if it is accepted, a proposal |
+| Paper: Model | `prepare`, `propose` | a diagnosis and a portfolio, when fresh data exists |
+
+Whether a paper Data proposal asks for its diagnosis and proposal depends on the Lab's admission of the verified recoveries before it: it asks only if some fresh original failed and capacity remains after them. The brief's `recovery_admission` states what the Controller needs to know that exactly: how many recoveries the fixed arithmetic check admits without a review, and for each review item whether its completion fits the stored-row bound. With its own review verdicts the Controller then knows whether to author the diagnosis and the proposal. These are counts and flags about the parent's own train solves, which the Controller already sees in the review items; the transition later reports the admitted recoveries anyway.
 
 The checks that guarded a reply the Lab decoded still run in the Lab, on the supplied reply:
 - the response caps
 - the diagnosis parse and its shard-signature check
 - proposal and portfolio parsing under Lab-computed bounds, including eligible exemplars, recipe choices, duplicate recipes and task materialization
+- the Data directive, which the Lab recomputes from its own rollout: it is part of the proposal's binding, so a proposal written for another directive is not used
+- the semantic-review verdict, bound to the exact item (`quality_pin`), and the revision parse; a revised draft is gated again against the same fixed anchors
 - first-writer-wins storage
 - the round bound of 4096 on the decode seed
 
 The host's `lab` backend refuses any decode other than the fixed one.
 
-**Record.** `controller_report.authored_calls` holds one record per authored call: term, round, parent candidate, operator, `prepare_id`, binding, kind, the model called, the decode label, the digests of the request messages and of the (capped) reply, and the seconds taken. After `propose`, each record states whether the Lab `stored` the reply. The Controller refuses a second record for a binding.
+**Record.** `controller_report.authored_calls` holds one record per authored call: term, round, parent candidate, operator, `prepare_id`, binding, kind, the model called, the decode label, the digests of the request messages and of the (capped) reply, and the seconds taken. After `propose`, each record states whether the Lab `stored` the reply. The Controller refuses a second record for a binding, so a Lab report that asks again for a reply it was already sent stops the run.
 
-**Replay.** As with decision calls, a `decide()` repeated from the last checkpoint repeats its authored calls. The Lab's first-writer-wins files keep a repeated call from forking a proposal. If a file already holds a reply for a binding, that reply wins and the receipt lists the binding in `authored_superseded`. The Controller's record then adopts the Lab's digest and keeps its own as `superseded_response_sha256`. A reply the Lab did not ask for is listed in `authored_unused` and recorded as not stored. That is expected in two cases:
-- a model-driven Data proposal authored while the verified recoveries might fill the remaining data capacity, after which the Lab asks for none
-- after a superseded diagnosis changed what the Lab asks for
+**Replay.** The brief, the replies authored so far, the drafts and the last `gate_authored` report are durable Controller state, so a run resumed after `prepare` or after a gate report continues the same proposal and makes the same candidate. As with decision calls, a `decide()` repeated from the last checkpoint repeats its authored calls. The Lab's first-writer-wins files keep a repeated call from forking a proposal. If a file already holds a reply for a binding, that reply wins and the receipt lists the binding in `authored_superseded`. The Controller's record then adopts the Lab's digest and keeps its own as `superseded_response_sha256`. A reply the Lab did not ask for is listed in `authored_unused` and recorded as not stored. That is expected in two cases:
+- a model-driven Data proposal (without the paper kernel) authored while the verified recoveries might fill the remaining data capacity, after which the Lab asks for none
+- after a superseded diagnosis or review changed what the Lab asks for
 
 Any other unused reply means the Controller and the Lab disagree about the proposal, and the run stops. If a superseded reply leaves the Lab needing a reply the Controller did not send, `propose` is refused and the attempt is recorded as `operator_failed`.
 
-**Cost.** Each `prepare` costs one decision step: a Data, Harness or Model proposal now takes two Host operations instead of one. Paper Data still takes one. Authored calls cost no decision step. They are host model calls, counted against `budget.model_calls` and journaled under `model_accounts/` as the Controller's. Each call's seconds enter the term's `task_operation_costs` as `models.generate` with phase `author`, and with the paper kernel also the horizontal phase ledger, which covered them when they ran inside `propose`.
+**Cost.** Each `prepare` and each `gate_authored` costs one decision step: a proposal takes two Host operations, and a paper Data proposal with authored drafts up to six. Measured on the CPU fixture with the paper kernel, a Data proposal with two reviewed recoveries and one revised draft went from 1 to 5 Lab operations (`prepare`, three gate reports, `propose`) and from 0 to 6 Host model calls. Authored calls cost no decision step. They are host model calls, counted against `budget.model_calls` and journaled under `model_accounts/` as the Controller's. Each call's seconds enter the term's `task_operation_costs` as `models.generate` with phase `author`, and with the paper kernel also the horizontal phase ledger, which covered them when they ran inside `propose`.
 
 ## Run with real weights
 

@@ -41,10 +41,13 @@ def model_driven_config(config, *, paper_kernel=False, steps=4):
     method['name'] = METHOD_NAME
     options = method['config']
     old, lab = options['controller'], options['labs']['math']
-    # Per proposal at most seven steps (prepare, propose, search, validation, compare, diagnose and one
-    # host.admit_model for a newly selected adapter), doubled for headroom, and per term the release, its
-    # confirmation and an adoption. Model calls run inside decide() and cost none: the decision calls and the
-    # proposal requests the Controller authors from a `prepare` brief count against budget.model_calls instead.
+    # Per proposal at most seven steps, doubled for headroom: a Harness or Model proposal takes prepare, propose,
+    # search, validation, compare, diagnose and one host.admit_model for a newly selected adapter; a paper Data
+    # proposal takes the admission, prepare, at most four gate_authored reports (MAX_GATES; three measured for a
+    # draft revised once) and propose. Per term add the release, its confirmation and an adoption. Model calls run
+    # inside decide() and cost none: the decision calls and every request the Controller authors (reviews,
+    # diagnoses, proposals, revisions; per paper Data proposal at most one review per train recovery, two, and
+    # three per authored draft) count against budget.model_calls instead.
     config['max_decision_steps'] = max(100, campaign_config(old['campaign'])['terms'] * (14 * steps + 16))
     lab['model_driven'] = True
     for section, entries in decision_model_config(lab).items():
