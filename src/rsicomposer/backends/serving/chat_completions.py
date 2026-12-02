@@ -13,6 +13,16 @@ from rsicomposer.loops.contracts.model_service import (
 from .responses import parse_tool_response
 
 
+def _merge_thinking(payload, enable_thinking):
+    if enable_thinking is None:
+        return
+    kwargs = payload.get('chat_template_kwargs', {})
+    if not isinstance(kwargs, dict) or kwargs.get('enable_thinking', enable_thinking) is not enable_thinking:
+        raise ValueError('Conflicting native enable_thinking settings')
+    # Native adapters retain generation_options across requests, including nested kwargs.
+    payload['chat_template_kwargs'] = {**kwargs, 'enable_thinking': enable_thinking}
+
+
 class MockModelBackend:
     """Deterministic JSON fixture. Does not execute, learn, or contact a service."""
 
@@ -39,6 +49,9 @@ class RemoteModelBackend:
                 or parsed.username or parsed.password or parsed.query or parsed.fragment):
             raise ValueError("A plain HTTP(S) model API base URL is required")
         self.binding = binding
+        # Subclasses that replace generate (e.g. Anthropic) own their wire evidence.
+        if type(self).generate is RemoteModelBackend.generate:
+            self._generation_payload = self._chat_payload
 
     kinds = ('http', 'chat_completions', 'openai_chat_completions')
 
@@ -58,6 +71,8 @@ class RemoteModelBackend:
     def _validate_request(self, request):
         if not isinstance(request, GenerationRequest) or request.model.backend_id != self.binding.backend_id:
             raise ValueError('Generation request does not match this backend')
+        if request.enable_thinking is not None and self.binding.kind not in ('http', 'chat_completions', 'vllm', 'sglang'):
+            raise ValueError(f'{self.binding.kind} does not support the enable_thinking chat template setting')
 
     def _auth_headers(self, key):
         return {'Authorization': f'Bearer {key}'} if key else {}
@@ -97,7 +112,7 @@ class RemoteModelBackend:
         except (UnicodeError, ValueError):
             raise ModelResponseError('Malformed model service response') from None
 
-    def generate(self, request: GenerationRequest) -> GenerationResponse:
+    def _chat_payload(self, request):
         self._validate_request(request)
         if request.response_schema is not None and not self.supports_response_schema:
             raise NotImplementedError('This backend does not implement native response_schema; use a supporting adapter')
@@ -109,7 +124,11 @@ class RemoteModelBackend:
                 'name': 'rsicomposer_response', 'strict': True, 'schema': request.response_schema}}
         elif self.binding.json_mode and not request.tools:
             payload['response_format'] = {'type': 'json_object'}
-        data = self._post('chat/completions', payload)
+        _merge_thinking(payload, request.enable_thinking)
+        return payload
+
+    def generate(self, request: GenerationRequest) -> GenerationResponse:
+        data = self._post('chat/completions', self._chat_payload(request))
         try:
             if data["model"] != request.model.model_id:
                 raise ModelResponseError("Provider model identity differs from the requested model")

@@ -56,9 +56,12 @@ class GenerationRequest:
     top_p: float | None = None
     seed: int | None = None
     stop: tuple[str, ...] | None = None
+    enable_thinking: bool | None = None  # Optional per-request chat template setting.
 
     def __post_init__(self):
         import math
+        if self.enable_thinking is not None and type(self.enable_thinking) is not bool:
+            raise ValueError('enable_thinking must be a boolean or None')
         for name, upper, include_zero in (('temperature', 2, True), ('top_p', 1, False)):
             value = getattr(self, name)
             if value is not None and (type(value) not in (int, float) or value > upper
