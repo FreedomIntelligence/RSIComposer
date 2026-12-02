@@ -73,6 +73,29 @@ PYTHONPATH=src python3.12 -m rsicomposer run \
 
 With three rounds the AIME preset allows up to 249 model calls including the final 30 sealed answers. Duplicate proposals can reduce actual cost. To compare unlock policies, use the same models, data, starting prompts, number of rounds and Host budget, and record actual call counts. The Controller report records development measurements, the selected solver, its rewrite rule and the round decisions. The Lab binds the final instruction to a complete development receipt. The sealed score is in the separate Host finish event. A durable run can continue with `rsicomposer resume --data-dir <its-run-directory> --no-monitor`.
 
+## Self-Reflection on the rewrite rule
+
+The reflection presets treat a change of rewrite rule as a Controller update and test it in nested runs. The parent Controller measures the starting instruction once on the 60 development problems of the [two-year manifest](#prepare-the-aime-data). In each round it asks the `decision_maker` model for a revised rewrite rule, then starts two child Controllers through the Self-Reflection Lab from the same incumbent solver. One child proposes a solver with the current rule and the other with the revised rule. Each child makes one proposal and scores it on all 60 problems.
+
+The revised rule is adopted only if its solver strictly beats both the incumbent and the current rule's solver. A tie or a missing arm keeps the current rule. Otherwise the current rule's solver replaces the incumbent if it scored strictly higher. Formal trials reject simulated backend responses, so these presets need a served model.
+
+| Preset | Rounds | Actor requests |
+| --- | --- | --- |
+| [Matched pair](configs/aime_reflection_pair.toml) | 1 | Sequential, temperature 0 |
+| [Ten rounds](configs/aime_reflection10.toml) | 10 | Sequential, temperature 0 |
+| [Ten rounds, batch 8](configs/aime_reflection10_batch8.toml) | 10 | 8 concurrent, temperature 0 |
+| [Ten rounds, batch 8, T=0.7](configs/aime_reflection10_t07_batch8.toml) | 10 | 8 concurrent, temperature 0.7 |
+
+The Controllers and their scoring Lab are registered by a plugin. Run from the checkout root after preparing the data, with `backends.chat.endpoint` pointing at the served model.
+
+```sh
+export PYTHONPATH="$PWD/src"
+RUN_DIR=$(mktemp -d runs/drsi-aime-reflection10.XXXXXX)
+python3.12 -m rsicomposer run --plugin src/rsicomposer/algorithms/drsi/reflection_plugin.py \
+  --config src/rsicomposer/algorithms/drsi/configs/aime_reflection10.toml \
+  --data-dir "$RUN_DIR" --durable --no-monitor
+```
+
 ## Use the prompt search on another task
 
 The proposer receives `task_description`, the current instruction, the rewrite rule, the Lab's primary metric name and direction, and the development history. Each history entry contains an instruction, its measured score, sample count and simulation flag. Give the actor's job and output contract in `task_description` and its starting prompt in `initial_instruction`. Set both in the experiment config. The Controller uses the metric declared by the mounted Lab when choosing a winner. A tie keeps the incumbent.

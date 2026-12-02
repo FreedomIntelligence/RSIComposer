@@ -1,5 +1,5 @@
 objective = "Improve the solver over ten consecutive rounds of Self-Reflection on the 60 AIME 2024 and 2025 development problems."
-data_dir = "../run"
+data_dir = "../../../../../runs/drsi-aime-reflection10-batch8"
 max_decision_steps = 512
 
 [budget]
@@ -9,7 +9,7 @@ model_calls = 1500
 
 [backends.chat]
 kind = "chat_completions"
-endpoint = "http://127.0.0.1:8014/v1"
+endpoint = "http://127.0.0.1:8000/v1"
 json_mode = false
 timeout_seconds = 3600
 
@@ -35,7 +35,7 @@ trial_budget = { seconds = 14400, model_calls = 64 }
 
 [framework.controller.config.trial_lab]
 evaluation_concurrency = 8
-manifest = "/home/jovyan/projects/RSIComposer/.local/drsi-aime/manifest-dev-2024-2025.json"
+manifest = ".local/drsi-aime/manifest-dev-2024-2025.json"
 split_roles = { dev = "dev" }
 primary_metric = { aggregate = "pooled-accuracy" }
 max_output_tokens = 32768
@@ -45,7 +45,7 @@ name = "drsi_reflection_math"
 
 [framework.labs.math.config]
 evaluation_concurrency = 8
-manifest = "/home/jovyan/projects/RSIComposer/.local/drsi-aime/manifest-dev-2024-2025.json"
+manifest = ".local/drsi-aime/manifest-dev-2024-2025.json"
 split_roles = { dev = "dev" }
 primary_metric = { aggregate = "pooled-accuracy" }
 max_output_tokens = 32768
