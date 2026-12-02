@@ -101,7 +101,9 @@ operation names, arguments, and receipt fields if reusing an existing Controller
 The Controller calls `math.evaluate`; the Lab receives `evaluate` and returns
 its declared primary metric (`accuracy` in this example).
 
-Keep train and dev disjoint. For blind final evaluation, declare a `SEALED`
+Keep train and dev disjoint. Name the argument that picks a split `split`: the
+host reads that argument to apply the split's role, including the rule that a
+sealed split is closed to the Controller. For blind final evaluation, declare a `SEALED`
 split and implement `final_evaluations()` with operations declared as evaluations
 by your profile or `evaluation_operations()`; see
 [Coding Meta-Agent’s Lab](../../algorithms/coding_meta_agent/lab.py).

@@ -8,7 +8,7 @@ from random import Random
 from time import monotonic
 from uuid import uuid4
 
-from rsicomposer.api import Decision, ExecutionStatus, OperationCall
+from rsicomposer.api import Decision, ExecutionStatus, OperationCall, reject_unknown_options
 
 from .campaign import CROSS_TERM_TARGETS, VERTICAL_TARGETS, campaign_config, change_order, diagnose, route, vertical_patch
 from .evidence import comparable, trial_score
@@ -25,8 +25,7 @@ def validate_config(config):
     allowed = {'order', 'profiles', 'evidence', 'history_seed', 'steps', 'warmup', 'min_delta',
                'trial_steps', 'trial_budget', 'trial_lab', 'meta_targets', 'allow_simulated_trials', 'trial',
                'campaign', 'round_offset', 'trial_inputs'}
-    if not isinstance(config, dict) or set(config) - allowed:
-        raise ValueError('Unknown MetaRSI Controller options')
+    reject_unknown_options(config, allowed, 'the MetaRSI Controller config')
     campaign = campaign_config(config.get('campaign'))
     offset = config.get('round_offset', 0)
     if type(offset) is not int or not 0 <= offset <= 256 or (offset and not config.get('trial')):

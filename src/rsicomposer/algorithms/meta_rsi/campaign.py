@@ -5,6 +5,8 @@ experiments change one operator's proposal profile; a scheduler experiment
 reorders eligible operators without changing their policies or work horizon.
 """
 from copy import deepcopy
+
+from rsicomposer.api import reject_unknown_options
 import math
 
 
@@ -16,8 +18,7 @@ DIAGNOSES = ('format_gap', 'training_ready', 'reasoning_gap', 'solved', 'no_sign
 def campaign_config(config):
     if config is None:
         return None
-    if not isinstance(config, dict) or set(config) - {'terms', 'track', 'routing', 'protocol', 'policy_seed'}:
-        raise ValueError('Unknown MetaRSI campaign options')
+    reject_unknown_options(config, {'terms', 'track', 'routing', 'protocol', 'policy_seed'}, 'the MetaRSI `campaign` config')
     terms = config.get('terms', 1)
     track = config.get('track', 'adaptive')
     routing = config.get('routing', 'ordered')

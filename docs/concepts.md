@@ -66,6 +66,14 @@ what the Controller may see.
 | `dev` | yes | yes | yes | any time; use for candidate selection |
 | `sealed` | no | no | no | only after the Controller finishes |
 
+`train` and `dev` grant the same access; the names record what the data is for.
+The Controller may read results from both, and by convention selects on `dev`.
+
+The host reads the split of a call from its `split` argument and applies the
+role declared for that name. An operation that reads a declared split must
+therefore take a `split` argument. The host cannot see which data an operation
+reads without it, so a Lab must never read a sealed split from such an operation.
+
 Select candidates on `dev`. To report a final score, install a grouped Lab that
 declares a `sealed` split and supplies a `final_evaluations()` plan naming its
 declared evaluation operations. The Host runs that plan on normal final

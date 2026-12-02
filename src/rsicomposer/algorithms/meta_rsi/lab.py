@@ -8,7 +8,8 @@ from tempfile import TemporaryDirectory
 from threading import RLock
 from unicodedata import normalize
 
-from rsicomposer.api import MathAttempt, MathLab, ModelRef, OperationCall, OperationResult, OperationSpec, json_bytes
+from rsicomposer.api import (
+    MathAttempt, MathLab, ModelRef, OperationCall, OperationResult, OperationSpec, json_bytes, reject_unknown_options)
 from rsicomposer.labs.math.tasks import load_splits
 from rsicomposer.loops.contracts.domain_agent import DomainAgentSpec, runtime_identity
 from rsicomposer.loops.contracts.execution import LabToolError
@@ -90,8 +91,8 @@ def validate_config(config):
     if (real and not _text(config.get('base_model'))) or (not real and 'base_model' in config):
         raise ValueError('Only the transformers engine takes a pinned local base_model')
     options = config.get('model_options', {})
-    if not isinstance(options, dict) or options.keys() - (DEFAULT_OPTIONS.keys() | {'enable_thinking', 'rollout_backend'}):
-        raise ValueError('Unknown MetaRSI model_options')
+    reject_unknown_options(options, DEFAULT_OPTIONS.keys() | {'enable_thinking', 'rollout_backend'},
+                           'the MetaRSI Lab `model_options`')
     for key, value in options.items():
         if key == 'device':
             valid = value == 'cpu' or (real and value == 'cuda')
