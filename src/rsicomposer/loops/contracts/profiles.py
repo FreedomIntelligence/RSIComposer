@@ -70,7 +70,9 @@ class Invariant:
     baseline_before gates an operation on a successful baseline evaluation;
     min_candidates gates final sealed evaluation on distinct measured candidates;
     measured_selection and min_candidates require declared candidate identity fields;
-    once_per gates an operation on a tuple of argument values. Failed attempts
+    once_per gates an operation on a tuple of argument values. Only an evaluation
+    of a whole split measures a candidate: one with non-null indices or task_ids
+    counts toward neither measured_selection nor min_candidates. Failed attempts
     do not satisfy rules. Replaying the same call_id retains its earlier receipt.
     """
     kind: Literal['baseline_before', 'min_candidates', 'once_per', 'sealed_after_finish', 'measured_selection']

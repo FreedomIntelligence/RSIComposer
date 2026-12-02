@@ -83,7 +83,7 @@ def summarize(run):
         if receipt.get('status') != 'completed' or data.get('scored') is not True or type(args.get('baseline')) is not bool:
             raise ValueError('AIME Host sealing did not complete successfully')
         label = 'baseline' if args['baseline'] else 'selected'
-        if label in sealed or args['candidate'] != report['initial' if args['baseline'] else 'selected']:
+        if label in sealed or args['candidate_id'] != report['initial' if args['baseline'] else 'selected']:
             raise ValueError('Duplicate or misattributed sealed result')
         q, execution = data['quality_metrics'], data['execution_metrics']
         cohorts = {name: {k: q[f'{name}_{k}'] for k in ('correct', 'count', 'accuracy')}
@@ -92,7 +92,7 @@ def summarize(run):
         if (count <= 0 or not 0 <= correct <= count or sum(x['count'] for x in cohorts.values()) != count
                 or sum(x['correct'] for x in cohorts.values()) != correct or q['accuracy'] != correct / count):
             raise ValueError('Malformed AIME pooled sealed result')
-        sealed[label] = {'candidate_id': args['candidate'],
+        sealed[label] = {'candidate_id': args['candidate_id'],
                          'count': count, 'correct': correct, 'accuracy': q['accuracy'], 'exams': cohorts,
                          'invalid_format': execution['invalid_format'], 'truncated': execution['truncated']}
     if set(sealed) != {'baseline', 'selected'}:

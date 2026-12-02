@@ -2,14 +2,16 @@
 
 The requests are built from the Lab's `prepare` brief with authoring.py alone, and each is decoded through the
 Lab's `lab` backend transport (_ServedEngine.generate), exactly as the Host serves the Controller's model calls.
-The Lab itself must decode nothing inside `prepare`, `gate_authored` or `propose`.
+The Lab itself must decode nothing inside `prepare`, `gate_authored` or `propose`. A paper Harness or Model
+proposal is screened as the Controller screens it (harness_search.py), with the Lab's register, derive and
+evaluate operations.
 """
 from dataclasses import replace
 import json
 from unittest.mock import patch
 
 from rsicomposer.api import ArtifactRef, GenerationRequest, OperationCall
-from rsicomposer.algorithms.meta_rsi import authoring
+from rsicomposer.algorithms.meta_rsi import authoring, harness_search
 from rsicomposer.algorithms.meta_rsi.engine import POLICY_MAX_NEW_TOKENS, digest
 from rsicomposer.algorithms.meta_rsi.model_controller import MAX_GATES
 
@@ -34,11 +36,50 @@ def decode(lab, parent, messages, seed):
         temperature=0., seed=seed, enable_thinking=False)).text
 
 
-def author(test, lab, args):
-    """`prepare`, every authored request, the `gate_authored` reports of paper Data drafts, then `propose`.
+def screen(lab, args, search, gated, *, memory=None):
+    """The Controller's screen of a gated paper Harness or Model proposal, on the Lab's own operations.
+
+    Returns the `propose` extras (shards, chosen, screen) and the outcome; `memory` holds the Controller's
+    Harness search memory ({'scores', 'origins'}), updated with a winner."""
+    facts = {'registered': {}, 'evaluations': {}, 'derived': {}}
+    while True:
+        if args['operator'] == 'harness':
+            result = harness_search.screen(search, [row['proposals'] for row in gated['shards']] if gated else [], facts)
+        else:
+            result = harness_search.recipe_screen(args['parent'], args, gated['portfolio'], facts)
+        if 'outcome' in result:
+            break
+        operation = result['need']
+        with patch.object(lab, '_policy_completion', side_effect=AssertionError('a screen decoded a reply')):
+            data = lab.execute(OperationCall(operation['name'], operation['arguments'])).data
+        arguments = operation['arguments']
+        if operation['name'] == 'register':
+            facts['registered'][digest(arguments['candidate']['harness'])] = {
+                key: data[key] for key in ('candidate_id', 'valid', 'size', 'revision')}
+        elif operation['name'] == 'derive':
+            facts['derived'][digest(arguments['change']['recipe'])] = {
+                key: data[key] for key in ('candidate_id', 'checkpoint')}
+        else:
+            facts['evaluations'][harness_search._key(arguments['candidate_id'], arguments['indices'])] = (
+                harness_search.observations(data['scores'], data['feedback']))
+    outcome = result['outcome']
+    if memory is not None and args['operator'] == 'harness' and outcome['chosen'] is not None:
+        memory['scores'][outcome['chosen']] = outcome['score']
+        memory['origins'][outcome['revision']] = outcome['origins']
+    extras = {'chosen': outcome['chosen'], 'screen': outcome['screen']}
+    if args['operator'] == 'harness':
+        extras['shards'] = [{key: shard[key] for key in ('cause', 'indices', 'removable_entries')}
+                            for shard in search['shards']]
+    return extras, outcome
+
+
+def author(test, lab, args, *, memory=None):
+    """`prepare`, every authored request, the `gate_authored` reports of paper Data drafts, the screen of a paper
+    Harness or Model proposal, then `propose`.
 
     Returns the propose receipt, the brief, and the stages of each `gate_authored` report."""
     brief = prepare(lab, args)
+    memory = {'scores': {}, 'origins': {}} if memory is None else memory
     seed, parent = args['round'], args['parent']
     authored, drafts = {}, {}
 
@@ -58,7 +99,9 @@ def author(test, lab, args):
     wanted = (authoring.data_proposal_requested(brief, approved) if paper and op == 'data' else
               brief['fresh_original_failures'] and not brief['capacity_reached'] if op == 'data' else
               brief['context']['data_fresh'] if op == 'model' else True)
-    for shard in (brief['shards'] if 'shards' in brief else [None]) if wanted else ():
+    search = (harness_search.plan(brief, args, scores=memory['scores'], origins=memory['origins'])
+              if paper and op == 'harness' else None)
+    for shard in (search['shards'] if search else [None]) if wanted else ():
         view = shard['view'] if shard else None
         diagnosis = directive = None
         if paper:
@@ -83,6 +126,15 @@ def author(test, lab, args):
             except ValueError:
                 pass
     extra = {'prepare_id': brief['prepare_id'], 'authored': authored}
+    if paper and op in ('harness', 'model'):
+        gated = None
+        if (search['shards'] if search else wanted):
+            shards = ({'shards': [{key: shard[key] for key in ('cause', 'indices', 'removable_entries')}
+                                  for shard in search['shards']]} if search else {})
+            with patch.object(lab, '_policy_completion', side_effect=AssertionError('gate_authored decoded')):
+                gated = lab.execute(OperationCall('gate_authored', {**args, **extra, **shards})).data
+        if search or gated is not None and gated['portfolio'] is not None:
+            extra.update(screen(lab, args, search, gated, memory=memory)[0])
     stages = []
     while drafts:
         test.assertLess(len(stages), MAX_GATES)

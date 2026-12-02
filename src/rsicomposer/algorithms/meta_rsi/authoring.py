@@ -29,8 +29,8 @@ POLICY_DECODE = 'same-pinned-target-greedy-no-thinking-768-v1'
 KINDS = ('diagnosis', 'proposal', 'quality', 'revision')
 _FILES = {'diagnosis': 'diagnosis-model-', 'proposal': 'domain-policy-', 'quality': 'data-quality-',
           'revision': 'data-revision-'}
-# Arguments that route a request through `prepare`; they never enter a binding.
-REQUEST_EXTRAS = ('prepare_id', 'authored', 'split')
+# Arguments that route a request through `prepare` or name a Controller's screen; they never enter a binding.
+REQUEST_EXTRAS = ('prepare_id', 'authored', 'split', 'shards', 'chosen', 'screen', 'replay')
 
 
 def proposal_args(args):

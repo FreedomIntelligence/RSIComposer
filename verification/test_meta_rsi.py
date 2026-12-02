@@ -56,7 +56,7 @@ class MetaRSITests(unittest.TestCase):
                 finals = [event for event in result.events if event.get('phase') == 'host_finish']
                 self.assertEqual(len(finals), 2)
                 self.assertNotIn('sealed', report)
-                self.assertEqual([event['operation']['arguments']['candidate'] for event in finals],
+                self.assertEqual([event['operation']['arguments']['candidate_id'] for event in finals],
                                  [report['initial'], report['selected']])
 
     def test_simulated_trials_are_never_adopted_without_explicit_opt_in(self):

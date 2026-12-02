@@ -9,8 +9,8 @@ from threading import Lock, RLock
 from unicodedata import normalize
 
 from rsicomposer.api import (
-    Candidate, GenerationResponse, LabToolError, MathAttempt, MathLab, ModelRef, ModelTransportError, OperationCall,
-    OperationResult, OperationSpec, TrainingResult, json_bytes, reject_unknown_options)
+    Candidate, GenerationResponse, Invariant, LabToolError, MathAttempt, MathLab, ModelRef, ModelTransportError,
+    OperationCall, OperationResult, OperationSpec, TrainingResult, json_bytes, reject_unknown_options)
 from rsicomposer.labs.math.tasks import load_splits
 from rsicomposer.loops.contracts.domain_agent import DomainAgentSpec, runtime_identity
 from rsicomposer.loops.contracts.profiles import SPLIT_ROLES
@@ -385,6 +385,8 @@ class MetaRSILab(MathLab):
         self._served = None
         # The authoring context of the operation in progress (see _authoring_operation), and review-item refs.
         self._authoring, self._review_refs = None, {}
+        # The rule-mode `propose` in progress: the Controller's replay of a pruned exemplar, if it sent one.
+        self._replay = None
         base = context.roles.get('decision_maker') if self.model_driven else None
         if base is not None:
             self._served = _ServedEngine(self, base)
@@ -452,8 +454,24 @@ class MetaRSILab(MathLab):
     def evaluation_operations(self):
         return ('evaluate',)
 
+    def profiles(self):
+        # register(candidate) and evaluate(candidate_id, split, indices); `derive` (paper Model) is Lab-specific.
+        return ('artifact-search/v1',)
+
+    def invariants(self):
+        # A release needs the seed measured as the baseline first. When the Host seals a split after finish and
+        # `select` names the candidate it releases (outside the paper kernel), the Host also requires that
+        # candidate to be measured on a whole split and plans its sealed evaluation. A paper `select` names the
+        # term's working end and may retain its start instead (the release rule, step 2d), so the Host cannot
+        # track that selection by the request: there the Lab's own measured-validation check decides.
+        return (Invariant.baseline_before('select'),
+                *((Invariant.measured_selection('select'),) if self._host_selection() else ()))
+
+    def _host_selection(self):
+        return self.paper_kernel is None and 'test' in self.cohorts
+
     def candidate_identity_fields(self):
-        return {'evaluate': ('candidate',)}
+        return {'evaluate': ('candidate_id',), **({'select': ('candidate',)} if self._host_selection() else {})}
 
     def final_evaluations(self):
         with self._lock:
@@ -461,7 +479,8 @@ class MetaRSILab(MathLab):
                 return ()
             if not self._measured.get(self._seed_id):
                 raise ValueError('MetaRSI final evaluation requires a measured seed baseline')
-            return tuple(OperationCall('evaluate', {'candidate': candidate, 'split': 'test', 'baseline': baseline})
+            return tuple(OperationCall('evaluate', {'candidate_id': candidate, 'split': 'test', 'indices': None,
+                                                    'baseline': baseline})
                 for candidate, baseline in ((self._seed_id, True), (self._selected, False)))
 
     def describe(self):
@@ -477,12 +496,25 @@ class MetaRSILab(MathLab):
         authoring = {'prepare_id': _string(), 'authored': {'type': 'object', 'additionalProperties': {
             'type': 'object', 'properties': {'kind': _string(KINDS), 'response': {'type': 'string'}},
             'required': ['kind', 'response'], 'additionalProperties': False}}} if self.model_driven else {}
+        # A paper Harness or Model proposal names the candidate its Controller screened and chose, and the screen;
+        # a paper Harness proposal also its shards. A rule-mode AIME proposal may carry the Controller's replay.
+        shards = {'shards': {'type': 'array', 'items': {'type': 'object', 'properties': {
+            'cause': _string(), 'indices': {'type': 'array', 'items': {'type': 'integer', 'minimum': 0}},
+            'removable_entries': {'type': 'array', 'items': {'type': 'string'}}},
+            'required': ['cause', 'indices', 'removable_entries'], 'additionalProperties': False}}}
+        choice = ({**shards, 'chosen': {'type': ['string', 'null']}, 'screen': {'type': 'object'}}
+                  if self.paper_kernel is not None else
+                  {'replay': {'type': 'object'}} if self.aime is not None and not self.model_driven else {})
         return (
             _spec('seed', 'Publish the starting MetaRSI candidate.', {}),
-            _spec('propose', 'Change only the requested data, harness or model component.', {**request, **authoring},
-                  optional=('prepare_id',)),
-            _spec('evaluate', 'Score one candidate on a frozen development cohort.', {
-                'candidate': _string(), 'split': _string(('search', 'validation'))}),
+            _spec('propose', 'Change only the requested data, harness or model component.',
+                  {**request, **authoring, **choice}, optional=('prepare_id', *choice)),
+            _spec('register', 'Publish a harness-only child of a published candidate; report its validity and size.',
+                  {'candidate': {'type': 'object', 'properties': {'parent': _string(), 'harness': {'type': 'object'}},
+                                 'required': ['parent', 'harness'], 'additionalProperties': False}}),
+            _spec('evaluate', 'Score one candidate on a frozen development cohort, or on the items at indices.', {
+                'candidate_id': _string(), 'split': _string(('search', 'validation')),
+                'indices': {'type': ['array', 'null'], 'items': {'type': 'integer', 'minimum': 0}}}),
             _spec('select', 'Release or retain the term system using the fixed evaluator.', {'candidate': _string(),
                 **({'term_start': _string(), 'term': {'type': 'integer', 'minimum': 1}}
                    if self.paper_kernel is not None else {})}),
@@ -499,8 +531,14 @@ class MetaRSILab(MathLab):
             (_spec('prepare', 'Return the brief a proposal is authored from, after its one train or search rollout.',
                    {**request, 'split': _string(('train', 'search'))}, optional=('split',)),
              ) if self.model_driven else ()) + (
-            (_spec('gate_authored', 'Gate the authored drafts of a prepared paper Data proposal; report their stage.',
-                   {**request, **authoring}, optional=('authored',)),
+            (_spec('gate_authored', 'Store the authored replies of a prepared paper proposal and report what this Lab '
+                   'derives from the stored ones: Data draft stages, Harness shard patches or a Model portfolio.',
+                   {**request, **authoring, **shards}, optional=('authored', 'shards')),
+             _spec('derive', 'Fit one paper Model recipe on a published candidate; publish that Model-only child.', {
+                 'parent': _string(), 'change': {'type': 'object', 'properties': {
+                     'operator': _string(('model',)), 'recipe': {'type': 'object'},
+                     'round': {'type': 'integer', 'minimum': 0}, 'profile': _string(PROFILES)},
+                     'required': ['operator', 'recipe', 'round', 'profile'], 'additionalProperties': False}}),
              ) if self.paper_kernel is not None else ())
 
     def binding(self):
@@ -586,11 +624,17 @@ class MetaRSILab(MathLab):
             required = {'parent', 'operator', 'round', 'profile'} | ({'strategy'} if self.model_driven else set())
             if self.paper_kernel is not None:
                 required |= {'program_step', 'capability_epoch', 'transition_guidance'}
-            # Model-driven only: `prepare`, `gate_authored` (paper kernel), and the authoring extras of `propose`.
-            extras = {'propose': {'prepare_id', 'authored'}, 'prepare': {'split'},
-                      **({'gate_authored': {'prepare_id', 'authored'}} if self.paper_kernel is not None else {}),
+            # Model-driven only: `prepare`, `gate_authored` (paper kernel), and the authoring extras of `propose`;
+            # with the paper kernel a Harness or Model `propose` also names the Controller's screen.
+            paper = self.paper_kernel is not None
+            extras = {'propose': {'prepare_id', 'authored', *(('shards', 'chosen', 'screen') if paper else ())},
+                      'prepare': {'split'},
+                      **({'gate_authored': {'prepare_id', 'authored', 'shards'}} if paper else {}),
                       }.get(call.name) if self.model_driven else None
-            if call.name == 'propose' and set(args) == required or (
+            # Rule mode (AIME): a `propose` may carry the Controller's replay of a pruned exemplar.
+            replay = (call.name == 'propose' and not self.model_driven and self.aime is not None
+                      and set(args) == required | {'replay'})
+            if call.name == 'propose' and set(args) == required or replay or (
                     extras is not None and required <= set(args) <= required | extras):
                 if (not _text(args['parent']) or args['operator'] not in OPERATORS or args['profile'] not in PROFILES
                         or type(args['round']) is not int or args['round'] < 0):
@@ -611,6 +655,12 @@ class MetaRSILab(MathLab):
                         raise LabToolError('A model-driven MetaRSI Lab decodes no authored request: run prepare, '
                                            'author its requests, then propose with prepare_id and authored')
                     return self._propose(call) if self.aime is None else self._propose_aime(call)
+                if replay:
+                    self._replay = args['replay']
+                    try:
+                        return self._propose_aime(call, request={key: args[key] for key in required})
+                    finally:
+                        self._replay = None
                 return self._authoring_operation(call, {key: args[key] for key in required})
             if (self.aime is not None and call.name == 'diagnose' and set(args) == {'candidate', 'split'}
                     and _text(args['candidate']) and args['split'] in aime.DEV_ROLES):
@@ -619,13 +669,19 @@ class MetaRSILab(MathLab):
                 if role not in self._measured.get(key, []):
                     raise LabToolError('AIME diagnose requires a completed frozen development evaluation')
                 return self._receipt(call, {**self._candidate_data(key), **self._diagnostic(key, role)})
-            if call.name == 'evaluate' and _text(args.get('candidate')):
-                if set(args) == {'candidate', 'split'} and args['split'] in ('search', 'validation'):
-                    return self._evaluate(call, baseline=args['candidate'] == self._seed_id)
-                if (set(args) == {'candidate', 'split', 'baseline'} and args['split'] == 'test'
-                        and 'test' in self.cohorts and self._selected is not None and type(args['baseline']) is bool
-                        and args['candidate'] == (self._seed_id if args['baseline'] else self._selected)):
+            if call.name == 'evaluate' and _text(args.get('candidate_id')):
+                if set(args) == {'candidate_id', 'split', 'indices'} and args['split'] in ('search', 'validation'):
+                    return self._evaluate(call, baseline=args['candidate_id'] == self._seed_id,
+                                          indices=self._indices(args['indices'], args['split']))
+                if (set(args) == {'candidate_id', 'split', 'indices', 'baseline'} and args['split'] == 'test'
+                        and args['indices'] is None and 'test' in self.cohorts and self._selected is not None
+                        and type(args['baseline']) is bool
+                        and args['candidate_id'] == (self._seed_id if args['baseline'] else self._selected)):
                     return self._evaluate(call, baseline=args['baseline'])  # Group authorizes host finish only.
+            if call.name == 'register' and set(args) == {'candidate'}:
+                return self._register(call)
+            if call.name == 'derive' and self.paper_kernel is not None and set(args) == {'parent', 'change'}:
+                return self._derive(call)
             if call.name == 'select' and self.paper_kernel is not None:
                 return self._release_term(call)
             if call.name in ('select', 'snapshot') and set(args) == {'candidate'} and _text(args['candidate']):
@@ -708,8 +764,10 @@ class MetaRSILab(MathLab):
         """`prepare`, `gate_authored`, or a `propose` that names its `prepare` or carries authored replies."""
         from . import authoring
         args = call.arguments
-        if call.name == 'gate_authored' and (request['operator'] != 'data' or 'prepare_id' not in args):
-            raise LabToolError('gate_authored gates the authored drafts of a prepared paper Data proposal')
+        if call.name == 'gate_authored' and ('prepare_id' not in args or
+                                             ('shards' in args) != (request['operator'] == 'harness')):
+            raise LabToolError('gate_authored gates the authored replies of a prepared paper proposal (with the '
+                               'shards of a Harness proposal)')
         if request['round'] > 4096:
             raise LabToolError('A model-driven MetaRSI round seeds its authored decode, so it must be at most 4096')
         supplied = args.get('authored', {})
@@ -724,21 +782,41 @@ class MetaRSILab(MathLab):
         # The operation's authoring context, read deep in the proposal code: the supplied replies, the persisted
         # `prepare` rollout, and (only for `gate_authored`) the stage report of each authored draft.
         self._authoring = {'supplied': supplied, 'present': 'authored' in args, 'prepared': prepared,
-                           'stages': [] if call.name == 'gate_authored' else None}
+                           'stages': [] if call.name == 'gate_authored' else None,
+                           'extras': {key: args[key] for key in ('shards', 'chosen', 'screen') if key in args}}
         try:
             if call.name == 'prepare':
                 return self._prepare(call, request)
             if call.name == 'gate_authored':
                 try:
-                    self._collect_model_synthesis(replace(call, arguments=request), self._candidate(request['parent']))
+                    report = self._gate(replace(call, arguments=request), self._candidate(request['parent']))
                 except _AuthoringNeeded as need:
                     raise LabToolError(f'gate_authored first needs the authored {need.kind} reply for binding '
                                        f'{need.binding}') from None
-                return self._receipt(call, {'prepare_id': args['prepare_id'],
-                                            'authored_specs': self._authoring['stages'], **self._authored_summary()})
+                return self._receipt(call, {'prepare_id': args['prepare_id'], **report, **self._authored_summary()})
             return self._propose_aime(call, request=request)
         finally:
             self._authoring = None
+
+    def _gate(self, call, parent):
+        """Store the supplied replies and report what this Lab derives from the stored ones, before `propose`.
+
+        Data: the stage of each authored draft. Harness: per shard, the patches parsed from its stored proposal
+        (None when its diagnosis or proposal is rejected). Model: the parsed portfolio (None when rejected). A
+        Controller screens exactly these, so a reply stored earlier (the first writer wins) decides its screen."""
+        operator = call.arguments['operator']
+        if operator == 'data':
+            self._collect_model_synthesis(call, parent)
+            return {'authored_specs': self._authoring['stages']}
+        if operator == 'harness':
+            shards, _, _ = self._harness_shards(call.arguments, parent, self._authoring['extras']['shards'])
+            proposals, _ = self._shard_proposals(call, parent, shards)
+            return {'shards': [{'cause': shard['cause'], 'proposals': proposed}
+                               for shard, proposed in zip(shards, proposals, strict=True)]}
+        if not parent['data'] or self._fresh_proof(call.arguments['parent'], parent) is None:
+            raise LabToolError('A Model proposal is authored only for a parent with fresh verified data')
+        portfolio, _ = self._domain_proposal(call, parent)
+        return {'portfolio': portfolio}
 
     def _prepare_request(self, request):
         """The `prepare` request of a proposal: it declares the split its rollout reads, if any."""
@@ -795,19 +873,308 @@ class MetaRSILab(MathLab):
                 brief.update(review_items=items, recovery_admission={
                     'without_review': unreviewed, 'admissible_if_approved': admissible})
         elif 'split' in full:
-            from .paper_harness import search
+            from .paper_harness import observe
             saved = self._read_owned(self.root, name)
-            source = self._paper_source(request, self._kernel_identity(request['parent'], parent))
-            before, shards = search(self, replace(call, arguments=request), parent, self._eligible(parent),
-                                    from_model=bool(source and source[0]['operator'] == 'model'),
-                                    before=saved['search'] if saved is not None else None, shards_only=True)
+            # The parent's greedy solves of the whole search split, persisted once: the screen's baseline. It is
+            # the same observation an `evaluate` makes, but it neither measures the parent nor writes a diagnostic.
+            before = saved['search'] if saved is not None else observe(self, parent, self._search_problems())
             if saved is None:
                 self._write_named(name, {'request': full, 'search': before})
             brief = self._brief(request, parent, eligible=self._eligible(parent))
-            brief.update(rollout_id=digest(before), shards=shards)
+            brief.update(rollout_id=digest(before), **self._search_brief(request, parent, before))
         else:
             brief = self._brief(request, parent, eligible=self._eligible(parent) if operator == 'harness' else ())
         return self._receipt(call, {'prepare_id': prepare_id, **brief})
+
+    def _register(self, call):
+        """Publish the harness-only child `{**parent, harness}` (content-addressed, so registering it again is a
+        no-op) and report the facts a screen gates on: `size`, and `valid` (within the prompt byte budgets)."""
+        from . import paper_harness
+        spec = call.arguments['candidate']
+        if (type(spec) is not dict or set(spec) != {'parent', 'harness'} or not _text(spec['parent'])
+                or type(spec['harness']) is not dict):
+            raise LabToolError('register takes candidate {parent, harness}: a new harness for a published candidate')
+        key = spec['parent']
+        parent = self._candidate(key)
+        harness = deepcopy(spec['harness'])
+        rows = {digest(row) for row in parent['data']}
+        if self.aime is None:
+            try:
+                _check_harness(harness)
+            except ValueError as error:
+                raise LabToolError(f'Invalid MetaRSI harness: {error}') from None
+        else:
+            # The harness surface: its revision is derived here, from the parent and the content.
+            if ('revision' in harness or not {'instruction', 'few_shot', 'exemplars'} <= harness.keys()
+                    or harness['instruction'] not in HARNESSES or type(harness['exemplars']) is not list
+                    or not set(harness['exemplars']) <= rows):
+                raise LabToolError('Register a harness surface (no revision) that pins rows of the parent')
+            self._revise_prompt(key, harness)
+        child = {**parent, 'harness': harness}
+        size = paper_harness.size(self, child, self._search_problems())
+        try:
+            if self.aime is not None:
+                aime.check_components(child, self.aime, HARNESSES, allow_model_guidance=self.model_driven)
+            formed = True
+        except ValueError:
+            formed = False  # Reported, never published: e.g. a merge that pins more exemplars than the Lab allows.
+        ident = self._id(child)
+        if formed:
+            self._write_candidate(child)
+            self._candidates.setdefault(ident, child)
+            self._hold_adapter(child)
+        return self._receipt(call, {'candidate_id': ident, 'parent': key, 'published': formed,
+                                    'valid': formed and paper_harness.within_budget(size), 'size': size,
+                                    'revision': harness.get('revision')}, components=child if formed else None)
+
+    def _derive(self, call):
+        """Fit one paper Model recipe on the parent's verified data and publish the Model-only child.
+
+        A fit is write-once by its recipe, so deriving the same change again returns the same child."""
+        args = call.arguments
+        change, key = args['change'], args['parent']
+        if (not _text(key) or type(change) is not dict or set(change) != {'operator', 'recipe', 'round', 'profile'}
+                or change['operator'] != 'model' or type(change['recipe']) is not dict
+                or type(change['round']) is not int or change['round'] < 0 or change['profile'] not in PROFILES):
+            raise LabToolError('derive takes a parent and a change {operator: model, recipe, round, profile}')
+        parent = self._candidate(key)
+        proof = self._fresh_proof(key, parent)
+        if not parent['data'] or proof is None:
+            raise LabToolError('A Model change requires fresh verified data on the parent')
+        from .aime_domain_policy import paper_model_plan
+        try:
+            paper_model_plan(change['recipe'], self.options, change['profile'], len(parent['data']))
+        except ValueError as error:
+            raise LabToolError(f'Invalid paper Model recipe: {error}') from None
+        child = {**parent, 'model': self._fit(parent, change, proof=proof, proposal=change['recipe'])}
+        aime.check_components(child, self.aime, HARNESSES, allow_model_guidance=self.model_driven)
+        ident = self._write_candidate(child)
+        self._candidates.setdefault(ident, child)
+        self._hold_adapter(child)
+        return self._receipt(call, {'candidate_id': ident, 'parent': key, 'checkpoint': child['model']['checkpoint'],
+                                    'recipe_sha256': digest(change['recipe'])}, components=child)
+
+    def _search_problems(self):
+        return self.datasets[self.cohorts['search']]
+
+    def _episodes(self):
+        return [digest([p.benchmark, p.id]) for p in self._search_problems()]
+
+    def _from_model(self, request, parent):
+        source = self._paper_source(request, self._kernel_identity(request['parent'], parent))
+        return bool(source and source[0]['operator'] == 'model')
+
+    def _search_brief(self, request, parent, before):
+        """What a Controller's paper Harness search reads besides the brief: the parent's per-item search
+        observation (dev role: per-item results, no labels), the parent's harness, and the texts of its verified
+        train rows that `_patch` and `_combine` compare (train role)."""
+        return {'search_protocol_id': self._protocols['search'], 'scores': [int(row['correct']) for row in before],
+                'feedback': [{'episode_sha256': episode, 'cause': row['cause'], 'status': row['status'],
+                              'finish_reason': row['finish_reason']}
+                             for episode, row in zip(self._episodes(), before, strict=True)],
+                'parent_harness': deepcopy(parent['harness']), 'from_model': self._from_model(request, parent),
+                'exemplar_texts': {digest(row): row['prompt'] + '\n' + row['completion'] for row in parent['data']}}
+
+    def _harness_shards(self, request, parent, shards):
+        """The shards a Controller formed for a paper Harness proposal, with the view each diagnostician saw.
+
+        Each shard must group items whose observed cause (in the persisted `prepare` observation) is its own,
+        and only a parent exported by a Model step may carry a reconciliation shard over its own entries. How
+        the items are grouped and capped is the Controller's search rule."""
+        from .harness_search import _entries, frozen_measurement, shard_view
+        from .paper_harness import SIGNATURES
+        prepared = self._authoring['prepared'] if self._authoring is not None else None
+        if prepared is None:
+            raise LabToolError('A paper Harness proposal reads the search observation of its prepare: send prepare_id')
+        before, episodes = prepared['search'], self._episodes()
+        frozen = frozen_measurement(self._protocols['search'], episodes)
+        reconciles = self._from_model(request, parent) and parent['model']['checkpoint'] is not None
+        if type(shards) is not list:
+            raise LabToolError('shards lists the Harness shards {cause, indices, removable_entries}')
+        result, causes = [], set()
+        for shard in shards:
+            if (type(shard) is not dict or set(shard) != {'cause', 'indices', 'removable_entries'}
+                    or shard['cause'] not in SIGNATURES or shard['cause'] in causes):
+                raise LabToolError('Each Harness shard is one distinct observed cause {cause, indices, removable_entries}')
+            cause, indices, removable = shard['cause'], shard['indices'], shard['removable_entries']
+            if (type(indices) is not list or not indices or len(set(indices)) != len(indices)
+                    or any(type(i) is not int or not 0 <= i < len(before) for i in indices)
+                    or type(removable) is not list or any(type(entry) is not str for entry in removable)):
+                raise LabToolError('A Harness shard selects distinct search items and names its removable entries')
+            if cause == 'checkpoint_reconciliation':
+                if (not reconciles or not removable or removable != sorted(set(removable))
+                        or not set(removable) <= _entries(parent['harness'])):
+                    raise LabToolError('Only a Model-exported parent reconciles, and only its own prompt entries')
+            elif removable or any(before[i]['cause'] != cause for i in indices):
+                raise LabToolError('A Harness shard groups items of its own observed failure cause')
+            causes.add(cause)
+            result.append({**shard, 'view': shard_view(frozen, cause, indices, before, episodes)})
+        return result, frozen, before
+
+    def _shard_proposals(self, call, parent, shards):
+        """Each shard's stored diagnosis and proposal, parsed under this Lab's bounds, and the combined audit."""
+        actors, proposals = [], []
+        for shard in shards:
+            proposed, actor = self._domain_proposal(call, parent, eligible=self._eligible(parent), gap={
+                'harness_shard': shard['view'], 'removable_entries': shard['removable_entries']})
+            actors.append(actor)
+            proposals.append(proposed)
+        return proposals, {
+            'accepted': any(a['accepted'] for a in actors),
+            'shard_actors': actors,
+            **{k: digest([a.get(k) for a in actors]) for k in ('request_sha256', 'response_sha256', 'proposal_sha256')},
+            'diagnosis': {k: digest([a['diagnosis'].get(k) for a in actors]) for k in ('signal_sha256', 'diagnosis_sha256')},
+        }
+
+    def _screen_failed(self, what):
+        raise LabToolError(f'The candidate screen does not match this Lab\'s records: {what}')
+
+    def _harness_choice(self, call, parent):
+        """The candidate a Controller's paper Harness search chose, after checking the screen it reports.
+
+        The Lab parses the stored replies itself and checks what it can from its own records: every screened
+        patch is the normalised patch of a stored proposal (or the merge of the trials it names), with the size
+        this Lab computes; every full-split adaptation equals the frozen search diagnostic of that candidate;
+        the baseline is its own `prepare` observation; and the chosen candidate is that registered harness-only
+        child, eligible by the screen and within the prompt budgets. The accept rules are the Controller's."""
+        from . import harness_search as hs
+        from .paper_harness import size, within_budget
+        args, extras = call.arguments, self._authoring['extras']
+        if not {'shards', 'chosen', 'screen'} <= extras.keys():
+            raise LabToolError('A paper Harness proposal names its screen: run the search with register and '
+                               'evaluate, then propose with shards, chosen and screen')
+        shards, frozen, before = self._harness_shards(args, parent, extras['shards'])
+        proposals, actor = self._shard_proposals(call, parent, shards)
+        screen, chosen = extras['screen'], extras['chosen']
+        base, key, problems = parent['harness'], args['parent'], self._search_problems()
+        rows = {digest(row): row['prompt'] + '\n' + row['completion'] for row in parent['data']}
+
+        def child(patch):
+            harness = deepcopy(patch)
+            self._revise_prompt(key, harness)
+            return {**parent, 'harness': harness}
+
+        if (type(screen) is not dict or set(screen) != {'candidates', 'shards', 'full_adaptation', 'selected_index'}
+                or type(screen['candidates']) is not list or any(type(t) is not dict for t in screen['candidates'])):
+            self._screen_failed('malformed screen')
+        trials = screen['candidates']
+        expected = [(shard, hs._patch(base, proposal, rows))
+                    for shard, proposed in zip(shards, proposals, strict=True) for proposal in proposed or ()]
+        if not len(expected) <= len(trials) <= len(expected) + 1:
+            self._screen_failed('the trials are not the stored proposals')
+        patches = []
+        for trial, (shard, patch) in zip(trials, expected):
+            local = [before[i] for i in shard['indices']]
+            if ((trial.get('scope'), trial.get('measurement_sha256'), trial.get('before'), trial.get('count'),
+                 trial.get('patch_sha256'), trial.get('size')) !=
+                    (shard['cause'], shard['view']['measurement_sha256'], hs._counts(local), len(shard['indices']),
+                     digest(patch), size(self, child(patch), problems))):
+                self._screen_failed('a trial is not its shard\'s stored proposal')
+            patches.append(patch)
+        if len(trials) > len(expected):
+            trial = trials[-1]
+            sources = trial.get('sources')
+            try:
+                combined = (hs._combine(base, [patches[i] for i in sources], rows)
+                            if type(sources) is list and len(sources) > 1 and all(
+                                type(i) is int and 0 <= i < len(patches) for i in sources) else None)
+            except ValueError:
+                combined = None
+            if (combined is None or trial.get('scope') != 'combined' or trial.get('patch_sha256') != digest(combined)
+                    or trial.get('size') != size(self, child(combined), problems)):
+                self._screen_failed('the merged trial is not the merge of the trials it names')
+            patches.append(combined)
+        for trial, patch in zip(trials, patches):
+            if 'adaptation' in trial:
+                record = self._read_owned(self.root, self._diagnostic_name(self._id(child(patch)), 'search'))
+                adaptation = trial['adaptation']
+                if (record is None or type(adaptation) is not dict or type(adaptation.get('eligible')) is not bool or
+                        {k: adaptation.get(k) for k in ('correct', 'incomplete', 'prompt_overlength', 'count')} !=
+                        {'correct': record['correct'], 'incomplete': record['invalid_format'] + record['truncated'],
+                         'prompt_overlength': record['prompt_overlength'], 'count': record['count']}):
+                    self._screen_failed('a full-split adaptation is not the frozen search diagnostic')
+        full = screen['full_adaptation']
+        if (screen['shards'] != [{'cause': shard['cause'], 'count': len(shard['indices'])} for shard in shards]
+                or type(full) is not dict or {k: full.get(k) for k in (
+                    'correct', 'incomplete', 'prompt_overlength', 'count', 'measurement_sha256')} !=
+                {**hs._counts(before), 'count': len(before), 'measurement_sha256': frozen}
+                or type(full.get('historical_best')) is not int or full['historical_best'] < full['correct']):
+            self._screen_failed('the baseline is not the prepared search observation')
+        index = screen['selected_index']
+        if index is None:
+            if chosen is not None:
+                self._screen_failed('a chosen candidate needs a selected trial')
+            return deepcopy(parent), None, screen, actor
+        if (type(index) is not int or not 0 <= index < len(trials) or
+                (trials[index].get('adaptation') or {}).get('eligible') is not True):
+            self._screen_failed('the selected trial was not eligible on the whole split')
+        value = child(patches[index])
+        facts = size(self, value, problems)
+        if (chosen != self._id(value) or chosen not in self._candidates
+                or not within_budget(facts)
+                or facts['exemplars'] > min(self.aime['max_exemplars'], 1 if args['profile'] == 'compact' else 2)):
+            self._screen_failed('the chosen candidate is not the registered child of the selected trial')
+        return value, patches[index], screen, actor
+
+    def _model_choice(self, parent, args, proof, proposals):
+        """The fit a Controller chose from a paper Model portfolio, after checking the screen it reports: one
+        trial per stored recipe, in order, each derived (fitted) already and, with two or more, scored as the
+        frozen search diagnostic of its fit. The ranking is the Controller's."""
+        extras = self._authoring['extras'] if self._authoring is not None else {}
+        if not {'chosen', 'screen'} <= extras.keys():
+            raise LabToolError('A paper Model proposal names its screen: derive each recipe (and evaluate each '
+                               'fit when there are several), then propose with chosen and screen')
+        screen, chosen = extras['screen'], extras['chosen']
+        if (type(screen) is not dict or set(screen) != {'candidates', 'selected_index'}
+                or type(screen['candidates']) is not list or len(screen['candidates']) != len(proposals)):
+            self._screen_failed('one trial per stored recipe')
+        children = []
+        for trial, patch in zip(screen['candidates'], proposals, strict=True):
+            recipe, _ = self._fit_recipe(parent, args, proof=proof, proposal=patch)
+            if not (self.root / 'models' / digest(recipe)).is_dir():
+                self._screen_failed('derive each recipe before proposing it')
+            value = {**parent, 'model': self._fit(parent, args, proof=proof, proposal=patch)}
+            expected = {'recipe_sha256': digest(patch), 'checkpoint': value['model']['checkpoint']}
+            if len(proposals) > 1:
+                record = self._read_owned(self.root, self._diagnostic_name(self._id(value), 'search'))
+                if record is None:
+                    self._screen_failed('several fits are each scored on the whole search split')
+                expected.update(search_count=record['count'], search_correct=record['correct'])
+            if trial != expected:
+                self._screen_failed('a trial is not its recipe\'s fit')
+            children.append(value)
+        index = screen['selected_index']
+        if not children:
+            if index is not None or chosen is not None:
+                self._screen_failed('an empty portfolio chooses nothing')
+            return parent, None, screen
+        if type(index) is not int or not 0 <= index < len(children) or chosen != self._id(children[index]):
+            self._screen_failed('the chosen candidate is not the fit of the selected trial')
+        return children[index], proposals[index], screen
+
+    def _prune_replay(self, parent, candidate):
+        """Rule mode: the compact Harness of a trained candidate drops its last exemplar, kept or not by the
+        Controller's replay of parent and child on search. The Lab checks the replay's facts: the removed
+        exemplar, the registered child, and both aggregates equal to their frozen search diagnostics."""
+        replay = self._replay
+        harness = candidate['harness']
+        removed = harness['exemplars'].pop()
+        harness['few_shot'] = bool(harness['exemplars'])
+        self._revise_prompt(self._id(parent), harness)
+        child = self._id(candidate)
+        if replay is None:
+            raise LabToolError('This compact Harness proposal drops the last exemplar of a trained candidate: '
+                               'register that child, evaluate parent and child on search, then propose with replay')
+        try:
+            facts = {'before': self._diagnostic(self._id(parent), 'search'), 'after': self._diagnostic(child, 'search')}
+        except ValueError:
+            facts = None
+        if (type(replay) is not dict or set(replay) != {'removed_exemplar', 'before', 'after', 'accepted'}
+                or type(replay['accepted']) is not bool or replay['removed_exemplar'] != removed
+                or child not in self._candidates or facts is None
+                or {k: replay[k] for k in ('before', 'after')} != facts):
+            raise LabToolError('The replay does not match this Lab\'s pruned child and its frozen search diagnostics')
+        return deepcopy(replay)
 
     def _review_item(self, item):
         """A semantic-review item travels as a Host artifact, so no receipt carries a completion."""
@@ -1023,7 +1390,13 @@ class MetaRSILab(MathLab):
                 'training_performed': training,
                  **({'data_fresh': model_available} if self.aime is not None else {}),
                  # The Lab's ID for the candidate's weights (see export_model); None means the base model.
-                 **({'model': value['model']['checkpoint']} if self.model_driven else {})}
+                 **({'model': value['model']['checkpoint']} if self.model_driven else {}),
+                 # Rule mode (AIME): what a compact Harness proposal of this candidate would prune, and the replay
+                 # tolerance of this Lab's protocol, for the Controller's exemplar replay.
+                 **({'prompt': {'harness': deepcopy(value['harness']),
+                                'adapter': value['model']['checkpoint'] is not None,
+                                'replay_tolerance': self.aime['replay_tolerance']}}
+                    if self.aime is not None and not self.model_driven else {})}
 
     def _receipt(self, call, values, *, components=None):
         data = {'protocol': PROFILE, 'simulated': self.engine.simulated, **deepcopy(values)}
@@ -1152,48 +1525,6 @@ class MetaRSILab(MathLab):
                 a['instruction'] == b['instruction'] and new == [key for key in old if key in new] and
                 ('guidance' not in b or b['guidance'] == a.get('guidance')) and
                 (len(new) < len(old) or ('guidance' in a and 'guidance' not in b)))
-
-    def _choose_fit(self, parent, args, proof, proposals):
-        # Private fixed search uses development only; validation is a separate Host operation.
-        trials, ranked = [], []
-        problems = self.datasets[self.cohorts['search']]
-        for patch in proposals:
-            state = {**parent, 'model': self._fit(parent, args, proof=proof, proposal=patch)}
-            index = len(trials)
-            record = {'recipe_sha256': digest(patch), 'checkpoint': state['model']['checkpoint']}
-            if len(proposals) > 1:
-                attempts = [group[0] for group in self._generate(state, problems, count=1)]
-                record.update(search_count=len(problems), search_correct=sum(check is not None and check.correct
-                    for check in self.verify(problems, attempts)))
-            trials.append(record)
-            ranked.append((record.get('search_correct', 0), -index, state, patch))
-        if not ranked:
-            return parent, None, {'candidates': trials, 'selected_index': None}
-        _, rank, candidate, patch = max(ranked, key=lambda row: row[:2])
-        return candidate, patch, {'candidates': trials, 'selected_index': -rank}
-
-    def _prune_prompt(self, parent, candidate):
-        role = 'search'
-        problems = self.datasets[self.cohorts[role]]
-
-        def replay(value):
-            attempts = [group[0] for group in self._generate(value, problems, count=1)]
-            records = [self.record(problem, attempt, check) for problem, attempt, check in
-                       zip(problems, attempts, self.verify(problems, attempts), strict=True)]
-            return aime.metrics(self._id(value), role, self._protocols[role], len(records),
-                sum(row['correct'] for row in records), sum(row['status'] == 'invalid_format' for row in records),
-                sum(row['status'] == 'truncated' for row in records),
-                sum(row['finish_reason'] == 'prompt_budget' for row in records))
-
-        harness = candidate['harness']
-        removed = harness['exemplars'].pop()
-        harness['few_shot'] = bool(harness['exemplars'])
-        self._revise_prompt(self._id(parent), harness)
-        baseline, proposed = replay(parent), replay(candidate)
-        accepted = (proposed['accuracy'] + self.aime['replay_tolerance'] >= baseline['accuracy']
-                    and proposed['invalid_format'] <= baseline['invalid_format']
-                    and proposed['truncated'] <= baseline['truncated'])
-        return {'removed_exemplar': removed, 'before': baseline, 'after': proposed, 'accepted': accepted}
 
     def _kernel_identity(self, key, components):
         from .kernel_evidence import build_state_identity
@@ -1339,11 +1670,7 @@ class MetaRSILab(MathLab):
                 if self.model_driven:
                     exemplars = self._eligible(parent)
                     if self.paper_kernel is not None:
-                        from .paper_harness import search
-                        prepared = self._authoring['prepared'] if self._authoring is not None else None
-                        candidate, proposed, screen, audit = search(self, call, parent, exemplars,
-                            from_model=bool(source and source[0]['operator'] == 'model'),
-                            before=prepared['search'] if prepared is not None else None)
+                        candidate, proposed, screen, audit = self._harness_choice(call, parent)
                         transition['candidate_screen'] = screen
                     else:
                         proposed, audit = self._domain_proposal(call, parent, eligible=exemplars)
@@ -1367,7 +1694,7 @@ class MetaRSILab(MathLab):
                                 transition['verified_exemplars'] = {'row_sha256': proposed['exemplars'],
                                     'train_protocol_id': self._protocols['train'], 'data_sha256': digest(parent['data'])}
                 elif profile == 'compact' and parent['model']['checkpoint'] and parent['harness']['exemplars']:
-                    replay = self._prune_prompt(parent, candidate)
+                    replay = self._prune_replay(parent, candidate)
                     transition['replay'] = replay
                     if replay['accepted']:
                         transition['edges'].append('M→H')
@@ -1408,7 +1735,7 @@ class MetaRSILab(MathLab):
                         reason = 'domain_proposal_declined'
                     else:
                         if self.paper_kernel is not None:
-                            candidate, chosen, screen = self._choose_fit(parent, args, proof, proposed)
+                            candidate, chosen, screen = self._model_choice(parent, args, proof, proposed)
                             transition['candidate_screen'] = screen
                             if chosen is None:
                                 reason = 'no_model_candidate'
@@ -1471,7 +1798,7 @@ class MetaRSILab(MathLab):
             key is not None and operator == 'model' and not self.engine.simulated))
         if key is None:
             output.update(candidate_id=None, reason=reason)
-        if request is not None:
+        if request is not None and self._authoring is not None:
             if 'prepare_id' in receipt_call.arguments:
                 output['prepare_id'] = receipt_call.arguments['prepare_id']
             output.update(self._authored_summary())
@@ -1530,6 +1857,11 @@ class MetaRSILab(MathLab):
 
     def _fit(self, candidate, args, *, proof=None, proposal=None):
         # Fresh LoRA over the pinned base; never warm-start from the previous adapter.
+        return fit_checkpoint(self.root / 'models', self.engine,
+                              *self._fit_recipe(candidate, args, proof=proof, proposal=proposal))
+
+    def _fit_recipe(self, candidate, args, *, proof=None, proposal=None):
+        """The recipe of a fit and its training rows; the fit is published by the recipe's digest."""
         self._assert_base()
         if self.paper_kernel is not None:
             self._require_paper_training_rows(candidate)
@@ -1567,7 +1899,7 @@ class MetaRSILab(MathLab):
             if not self.engine.simulated:
                 recipe['fit_overrides'] = compile_model_recipe(proposal, base_learning_rate=self.options['learning_rate'])
             recipe['operator_proposal_sha256'] = digest(proposal)
-        return fit_checkpoint(self.root / 'models', self.engine, recipe, rows)
+        return recipe, rows
 
     def _prompt(self, problem, harness, data):
         if self.aime is not None:
@@ -2215,15 +2547,25 @@ class MetaRSILab(MathLab):
                     break
         return data
 
-    def _evaluate(self, call, *, baseline):
-        role, key = call.arguments['split'], call.arguments['candidate']
+    def _indices(self, indices, role):
+        """The offsets a development evaluation answers, in order; None for the whole split."""
+        size = len(self.datasets[self.cohorts[role]])
+        if indices is not None and (type(indices) is not list or not indices or len(set(indices)) != len(indices)
+                                    or any(type(i) is not int or not 0 <= i < size for i in indices)):
+            raise LabToolError('indices must be null or distinct offsets into the split')
+        return indices
+
+    def _evaluate(self, call, *, baseline, indices=None):
+        """One evaluation. Only a whole split measures a candidate: an evaluation of the items at `indices`
+        (screening) writes no aggregate diagnostic or paired vector and leaves the candidate unmeasured."""
+        role, key = call.arguments['split'], call.arguments['candidate_id']
         candidate = self._candidate(key)
         if (self.paper_kernel is not None and key != self._seed_id and
                 self._fresh_proof(key, candidate) is not None):
             raise LabToolError('A verified Data stage is a training input, not a measured capability candidate')
         result = self.evaluate(call.call_id, {'split': self.cohorts[role], '_role': role, 'candidate_id': key,
-            'baseline': baseline, '_candidate': candidate})
-        if role != 'test':
+            'baseline': baseline, '_candidate': candidate, **({'_indices': indices} if indices is not None else {})})
+        if role != 'test' and indices is None:
             if self.aime is not None:
                 name = self._diagnostic_name(key, role)
                 if self._read_owned(self.root, name) is None:
@@ -2234,18 +2576,36 @@ class MetaRSILab(MathLab):
             self._measured[key] = sorted(set(self._measured.get(key, [])) | {role})
         return result
 
+    def problems(self, arguments):
+        rows = super().problems(arguments)
+        return rows if '_indices' not in arguments else tuple(rows[i] for i in arguments['_indices'])
+
     def solve(self, problems, arguments):
         return self.run_runtime(arguments['_candidate'], problems, arguments)
 
     def result_data(self, records, ref, arguments):
+        from .paper_harness import signature
         role = arguments['_role']
-        if self.paper_kernel is not None and role == 'validation':
+        indices = arguments.get('_indices')
+        if self.paper_kernel is not None and role == 'validation' and indices is None:
             from .aime_release import make_measurement
             key = arguments['candidate_id']
             name = f'paired-validation-{key}.json'
             # Never return a second, inconsistent dev receipt against the first frozen vector.
             self._write_named(name, make_measurement(key, self._protocols[role], records))
-        return {'split': role, 'candidate_id': arguments['candidate_id'], 'baseline': arguments['baseline'],
+        # artifact-search per-item evidence, only where the split role allows it (dev); a sealed receipt has none.
+        # `feedback` is the model's own observed failure cause per item, never a label or a parsed answer.
+        per_item = role in aime.DEV_ROLES
+        items = {'valid': True, 'indices': indices,
+                 # The pooled primary metric exists only when the items cover every benchmark of the split.
+                 'scored': {row['benchmark'] for row in records} == {
+                     p.benchmark for p in self.datasets[self.cohorts[role]]},
+                 'scores': [int(row['correct']) for row in records] if per_item else [],
+                 'trace_refs': [asdict(ref)] * len(records) if per_item else [],
+                 'feedback': [{'episode_sha256': digest([row['benchmark'], row['id']]), 'cause': signature(row),
+                               'status': row['status'], 'finish_reason': row['finish_reason']}
+                              for row in records] if per_item else []}
+        return {**items, 'split': role, 'candidate_id': arguments['candidate_id'], 'baseline': arguments['baseline'],
                  'score': sum(record['correct'] for record in records) / len(records),
                  'protocol': PROFILE, 'protocol_id': self._protocols[role], 'training_performed': False,
                  **({'trial_inputs_sha256': self._mounted_inputs_sha256} if self._mounted_inputs_sha256 is not None else {}),

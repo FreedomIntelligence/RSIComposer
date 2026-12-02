@@ -66,7 +66,7 @@ def trial_score(store, receipt, *, version_id, candidate_ref, allow_simulated, e
             key, value, count = payload['candidate_id'], payload['score'], payload['count']
             protocol = payload.get('protocol_id')
             quality = payload.get('quality_metrics', {})
-            if (key != args['candidate'] or type(value) not in (float, int) or not math.isfinite(value)
+            if (key != args['candidate_id'] or type(value) not in (float, int) or not math.isfinite(value)
                     or not 0 <= value <= 1 or type(count) is not int or count < 1
                     or not isinstance(protocol, str) or not protocol or payload.get('scored') is not True
                     or quality.get('accuracy') != value or type(quality.get('correct')) is not int

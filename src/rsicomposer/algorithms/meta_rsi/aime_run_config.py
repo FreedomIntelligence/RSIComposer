@@ -41,14 +41,18 @@ def model_driven_config(config, *, paper_kernel=False, steps=4):
     method['name'] = METHOD_NAME
     options = method['config']
     old, lab = options['controller'], options['labs']['math']
-    # Per proposal at most seven steps, doubled for headroom: a Harness or Model proposal takes prepare, propose,
-    # search, validation, compare, diagnose and one host.admit_model for a newly selected adapter; a paper Data
-    # proposal takes the admission, prepare, at most four gate_authored reports (MAX_GATES; three measured for a
-    # draft revised once) and propose. Per term add the release, its confirmation and an adoption. Model calls run
-    # inside decide() and cost none: the decision calls and every request the Controller authors (reviews,
-    # diagnoses, proposals, revisions; per paper Data proposal at most one review per train recovery, two, and
-    # three per authored draft) count against budget.model_calls instead.
-    config['max_decision_steps'] = max(100, campaign_config(old['campaign'])['terms'] * (14 * steps + 16))
+    # Per proposal at most 45 steps, the worst case of a paper Harness proposal, whose search now runs in the
+    # Controller with one Lab operation per decision: an admission of the parent's adapter, prepare, gate_authored,
+    # then for S <= 6 shards (one per observed failure cause, len(paper_harness.SIGNATURES)) of at most two patches
+    # each at most 2S + 1 register (with the merge), 2S shard evaluations and 2S + 1 whole-split evaluations, then
+    # propose, validation, compare and diagnose (its search evaluation was the screen's): 6S + 9. A paper Model
+    # proposal takes at most 11 (prepare, gate_authored, two derive, two evaluate, propose, validation, compare,
+    # diagnose and one host.admit_model for a newly selected adapter); a paper Data proposal at most 7 (the
+    # admission, prepare, four gate_authored reports (MAX_GATES) and propose). Per term add the release, its
+    # confirmation and an adoption. Model calls run inside decide() and cost none: the decision calls and every
+    # request the Controller authors (reviews, diagnoses, proposals, revisions; per paper Data proposal at most one
+    # review per train recovery, two, and three per authored draft) count against budget.model_calls instead.
+    config['max_decision_steps'] = max(100, campaign_config(old['campaign'])['terms'] * (45 * steps + 16))
     lab['model_driven'] = True
     for section, entries in decision_model_config(lab).items():
         for name in config.get(section, {}).keys() & entries.keys():
@@ -172,7 +176,10 @@ def build_config(*, bundle, model, run, arm='adaptive', terms=None, steps=None, 
     validate_config(policy)
     validate_lab(lab)
     validate_lab(policy['trial_lab'])
-    config['max_decision_steps'] = max(config['max_decision_steps'], campaign['terms'] * (4 * policy['steps'] + 44))
+    # Per proposal at most six steps: propose, search, validation and diagnose; a compact Harness proposal of a
+    # trained candidate instead registers its pruned child and evaluates parent and child on search before
+    # propose (register, two evaluations, propose, validation, diagnose). Per term add trials and the release.
+    config['max_decision_steps'] = max(config['max_decision_steps'], campaign['terms'] * (6 * policy['steps'] + 44))
     return deepcopy(config)
 
 

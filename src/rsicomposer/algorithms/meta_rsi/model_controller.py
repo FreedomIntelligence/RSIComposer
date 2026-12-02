@@ -54,16 +54,20 @@ class ModelMetaRSIController(MetaRSIController):
         self.scheduler = _scheduler(config)
         # admitted: adapters the Host admitted for decision calls, by the Lab's model ID. released: the latest
         # release claim put to the Lab's `confirm_release` gate, and whether the Lab confirmed it (paper kernel).
-        # authoring: the proposal being authored (its request, the Lab's brief and the replies so far);
-        # authoring_log: one record per authored model call.
+        # authoring: the proposal being authored (its request, the Lab's brief, the replies so far and, for a
+        # paper Harness or Model proposal, its screen and the facts gathered for it); authoring_log: one record
+        # per authored model call. harness_scores and harness_origins: what the paper Harness search remembers
+        # across proposals, the full-split score of each search winner and the origins of its prompt entries.
         self.s.update(staged=None, operator_policies=seed_operators(self.profiles), policy_log=[],
                       last_released=None, declined_route=None, rewritten=[], rewrite_operator=None,
                       program=[], program_invalidations=[], program_stop=None, vertical_directive=None,
-                      capability_epoch=0, admitted={}, released=None, authoring=None, authoring_log=[])
+                      capability_epoch=0, admitted={}, released=None, authoring=None, authoring_log=[],
+                      harness_scores={}, harness_origins={})
 
     def required_operations(self):
         return (*super().required_operations(), 'reflect.build_candidate', 'math.prepare',
-                *(('math.compare', 'math.confirm_release', 'math.gate_authored') if self.paper_kernel else ()))
+                *(('math.compare', 'math.confirm_release', 'math.gate_authored', 'math.derive')
+                  if self.paper_kernel else ()))
 
     def required_lab_bindings(self):
         # The Math Lab must serve the exact model this Controller will call for its decisions.
@@ -265,7 +269,8 @@ class ModelMetaRSIController(MetaRSIController):
         from .model_policy import compile_operator_request, compile_route_request, program_step_invalidator
         s, term = self.s, self.s['term']
         if s['authoring'] is not None:
-            return self._author()  # A proposal prepared before the Host admitted its parent's adapter.
+            # A proposal prepared before the Host admitted its parent's adapter.
+            return self._screen() if s['authoring'].get('facts') is not None else self._author()
         if term['stage'] == 'cross_term':
             if not term.get('meta_reviewed'):
                 request = self._schedule_request()
@@ -391,7 +396,7 @@ class ModelMetaRSIController(MetaRSIController):
             wanted = context['data_count'] > 0 and context['data_fresh']  # Otherwise the Lab declines unasked.
         else:
             wanted = True
-        shards = brief['shards'] if self.paper_kernel and op == 'harness' else [None]
+        shards = job['search']['shards'] if self.paper_kernel and op == 'harness' else [None]
         for shard in shards if wanted else ():
             view, diagnosis = (shard['view'] if shard else None), None
             if self.paper_kernel:
@@ -405,8 +410,84 @@ class ModelMetaRSIController(MetaRSIController):
             messages = authoring.domain_messages(brief, request, gap=gap, diagnosis=diagnosis)
             ask('proposal', authoring.domain_binding(request, brief['train_protocol_id'], messages), messages,
                 optional=optional)
+        if self.paper_kernel and op in ('harness', 'model'):
+            # The Lab stores the replies and reports its parse of the stored ones: the screen works on those.
+            job['facts'] = {'registered': {}, 'evaluations': {}, 'derived': {}}
+            if op == 'harness' and shards:
+                return self._send('gate_authored', 'math.gate_authored', **request, prepare_id=brief['prepare_id'],
+                                  authored=deepcopy(job['replies']), shards=self._shard_requests(job))
+            if op == 'model' and wanted:
+                return self._send('gate_authored', 'math.gate_authored', **request, prepare_id=brief['prepare_id'],
+                                  authored=deepcopy(job['replies']))
+            return self._screen()
         return self._send('propose', 'math.propose', **request, prepare_id=brief['prepare_id'],
                           authored=deepcopy(job['replies']))
+
+    @staticmethod
+    def _shard_requests(job):
+        return [{key: shard[key] for key in ('cause', 'indices', 'removable_entries')}
+                for shard in job['search']['shards']]
+
+    def _screen(self):
+        """Run the screen of a prepared paper Harness or Model proposal: the next Lab operation it needs, or
+        `propose` with the chosen candidate and the screen once every fact is known (harness_search.py)."""
+        from . import harness_search
+        s, job = self.s, self.s['authoring']
+        request, brief, gated = job['request'], job['brief'], job['gated']
+        if request['operator'] == 'harness':
+            proposals = [row['proposals'] for row in gated['shards']] if gated is not None else []
+            result = harness_search.screen(job['search'], proposals, job['facts'])
+        elif gated is None or gated['portfolio'] is None:
+            # No portfolio to screen (no fresh data, or the Lab rejected the stored reply): the Lab declines.
+            return self._send('propose', 'math.propose', **request, prepare_id=brief['prepare_id'],
+                              authored=deepcopy(job['replies']))
+        else:
+            result = harness_search.recipe_screen(request['parent'], request, gated['portfolio'], job['facts'])
+        if 'need' in result:
+            operation = result['need']
+            return self._send('screen', 'math.' + operation['name'], **deepcopy(operation['arguments']))
+        outcome = result['outcome']
+        if request['operator'] == 'harness' and outcome['chosen'] is not None:
+            # The search's memory, once written for a winner, never changes (it was a write-once Lab file).
+            for table, key, value in (('harness_scores', outcome['chosen'], outcome['score']),
+                                      ('harness_origins', outcome['revision'], outcome['origins'])):
+                if s[table].setdefault(key, deepcopy(value)) != value:
+                    raise ValueError('MetaRSI Harness search memory does not match the replayed search')
+        extras = {'shards': self._shard_requests(job)} if request['operator'] == 'harness' else {}
+        return self._send('propose', 'math.propose', **request, prepare_id=brief['prepare_id'],
+                          authored=deepcopy(job['replies']), **extras, chosen=outcome['chosen'],
+                          screen=deepcopy(outcome['screen']))
+
+    def _screened(self, pending, receipt):
+        """Record the fact one screening operation established, then continue the screen."""
+        from . import harness_search
+        s, job = self.s, self.s['authoring']
+        if receipt.status != ExecutionStatus.COMPLETED:
+            s['authoring'] = None
+            self._operator_failed(job['request'])
+            return None
+        name, args, data = pending['name'], pending['args'], receipt.data
+        facts = job['facts']
+        if name == 'math.register':
+            if data.get('parent') != args['candidate']['parent'] or not isinstance(data.get('candidate_id'), str):
+                raise ValueError('MetaRSI register receipt does not describe the requested child')
+            facts['registered'][digest(args['candidate']['harness'])] = {
+                key: deepcopy(data[key]) for key in ('candidate_id', 'valid', 'size', 'revision')}
+        elif name == 'math.derive':
+            if data.get('parent') != args['parent'] or data.get('recipe_sha256') != digest(args['change']['recipe']):
+                raise ValueError('MetaRSI derive receipt does not describe the requested fit')
+            facts['derived'][digest(args['change']['recipe'])] = {
+                key: data[key] for key in ('candidate_id', 'checkpoint')}
+        else:
+            if data.get('candidate_id') != args['candidate_id'] or data.get('indices') != args['indices']:
+                raise ValueError('MetaRSI screening receipt does not describe the requested evaluation')
+            facts['evaluations'][harness_search._key(args['candidate_id'], args['indices'])] = (
+                harness_search.observations(data['scores'], data['feedback']))
+            if args['indices'] is None:
+                # Measured on the whole search split: a chosen candidate needs no second search evaluation.
+                s['screened'][args['candidate_id']] = self._point(receipt, args['candidate_id'])
+        s['phase'] = 'advance'
+        return self._screen()
 
     def _author_paper_data(self, ask):
         """Author one step of a paper Data proposal, then send `gate_authored` or `propose`.
@@ -584,13 +665,14 @@ class ModelMetaRSIController(MetaRSIController):
             pending = dict(pending)
             elapsed = max(0., monotonic() - pending.pop('issued_at'))
             axis = 'meta' if phase == 'confirm_release' else 'horizontal' if phase in (
-                'prepare', 'gate_authored', 'propose', 'search', 'validation', 'paired_selection', 'diagnose') else None
+                'prepare', 'gate_authored', 'screen', 'propose', 'search', 'validation', 'paired_selection',
+                'diagnose') else None
             if axis is not None:
                 s['term']['phase_ledger'][axis]['seconds'] += elapsed
             metrics = receipt.data.get('execution_metrics', {})
             s['term']['task_operations'].append({'operation': pending['name'], 'phase': phase, 'elapsed_seconds': elapsed,
                 'subsplit': args.get('split'), 'evaluated_items': receipt.data.get('count', 0) if
-                phase in ('search', 'validation') and receipt.status == ExecutionStatus.COMPLETED else 0,
+                phase in ('search', 'validation', 'screen') and receipt.status == ExecutionStatus.COMPLETED else 0,
                 **{key: metrics.get(key, 0 if key.endswith('_samples') else None) for key in
                    ('input_tokens_reported_samples', 'output_tokens_reported_samples', 'input_tokens', 'output_tokens')}})
         if phase == 'confirm_release':
@@ -630,6 +712,11 @@ class ModelMetaRSIController(MetaRSIController):
                     or brief.get('actor_model') != s['candidate_data'][args['parent']]['model']):
                 raise ValueError('MetaRSI prepare brief does not describe the requested parent and its weights')
             s['authoring']['brief'] = deepcopy(brief)
+            if self.paper_kernel and args['operator'] == 'harness':
+                from .harness_search import plan
+                # This Controller forms the shards from the parent's search feedback and its own search memory.
+                s['authoring']['search'] = plan(brief, s['authoring']['request'], scores=s['harness_scores'],
+                                                origins=s['harness_origins'])
             s['phase'] = 'advance'
             return self._author()
         if phase == 'gate_authored':
@@ -637,12 +724,29 @@ class ModelMetaRSIController(MetaRSIController):
                 s['authoring'] = None
                 self._operator_failed(args)
                 return None
-            gated = receipt.data.get('authored_specs')
-            if receipt.data.get('prepare_id') != s['authoring']['brief']['prepare_id'] or not isinstance(gated, list):
+            job = s['authoring']
+            if receipt.data.get('prepare_id') != job['brief']['prepare_id']:
                 raise ValueError('MetaRSI gate_authored receipt does not report the prepared proposal')
-            s['authoring']['gated'] = deepcopy(gated)
             s['phase'] = 'advance'
+            if args['operator'] == 'harness':
+                gated = receipt.data.get('shards')
+                if (not isinstance(gated, list) or [row.get('cause') for row in gated] !=
+                        [shard['cause'] for shard in job['search']['shards']]):
+                    raise ValueError('MetaRSI gate_authored receipt does not report the requested shards')
+                job['gated'] = deepcopy(receipt.data)
+                return self._screen()
+            if args['operator'] == 'model':
+                if 'portfolio' not in receipt.data:
+                    raise ValueError('MetaRSI gate_authored receipt does not report the Model portfolio')
+                job['gated'] = deepcopy(receipt.data)
+                return self._screen()
+            gated = receipt.data.get('authored_specs')
+            if not isinstance(gated, list):
+                raise ValueError('MetaRSI gate_authored receipt does not report the prepared proposal')
+            job['gated'] = deepcopy(gated)
             return self._author()
+        if phase == 'screen':
+            return self._screened(pending, receipt)
         if phase == 'propose' and s['authoring'] is not None:
             self._settle_authoring(receipt)
         if phase == 'propose' and receipt.status != ExecutionStatus.COMPLETED:

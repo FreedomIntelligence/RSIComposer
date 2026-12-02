@@ -159,23 +159,33 @@ class ModelMetaRSILoopTests(unittest.TestCase):
         return root / 'meta-rsi', operations, report, actor.requests, adoptions
 
     def _check_authoring(self, root, operations, report, requests, *, paper_kernel):
-        """Every proposal the Controller authors is `prepare`, then (paper Data with authored drafts) its
-        `gate_authored` reports, then `propose` with the replies; every scripted reply is a Host-journaled call
-        of the Controller (the Lab decodes no authored request)."""
+        """Every proposal the Controller authors is `prepare`, then (paper kernel) its `gate_authored` reports
+        and the screen of a Harness or Model proposal (`register`, `derive`, `evaluate`), then `propose` with the
+        replies (and the screen's choice); every scripted reply is a Host-journaled call of the Controller (the
+        Lab decodes no authored request)."""
         lab = [(name, args) for name, args in operations if name.startswith('math.')]
         authored = 0
+        screening = ('math.register', 'math.derive', 'math.evaluate')
         for index, (name, args) in enumerate(lab):
             if name != 'math.propose':
                 continue
-            request = {key: value for key, value in args.items() if key not in ('prepare_id', 'authored')}
+            extras = {'prepare_id', 'authored', 'shards', 'chosen', 'screen'}
+            request = {key: value for key, value in args.items() if key not in extras}
             authored += 1
             back = index - 1
+            while lab[back][0] in screening:
+                # A paper screen runs between the gate report and `propose`: on search, and never on a split
+                # beyond the proposal's own screen.
+                self.assertTrue(paper_kernel and args['operator'] in ('harness', 'model'))
+                self.assertIn(lab[back][1].get('split', 'search'), ('search',))
+                back -= 1
             while lab[back][0] == 'math.gate_authored':
                 # A gate report carries the replies authored so far, each of them also sent to `propose`.
                 gated = lab[back][1]
-                self.assertTrue(paper_kernel and args['operator'] == 'data')
-                self.assertEqual({key: value for key, value in gated.items() if key != 'authored'},
+                self.assertTrue(paper_kernel)
+                self.assertEqual({key: value for key, value in gated.items() if key not in ('authored', 'shards')},
                                  {**request, 'prepare_id': args['prepare_id']})
+                self.assertEqual(gated.get('shards'), args.get('shards'))
                 self.assertLessEqual(gated['authored'].items(), args['authored'].items())
                 back -= 1
             prepared, brief = lab[back]
@@ -183,7 +193,9 @@ class ModelMetaRSILoopTests(unittest.TestCase):
             self.assertEqual({key: value for key, value in brief.items() if key != 'split'}, request)
             self.assertEqual(brief.get('split'), 'train' if args['operator'] == 'data' else
                              'search' if paper_kernel and args['operator'] == 'harness' else None)
-            self.assertEqual(set(args) - set(request), {'prepare_id', 'authored'})
+            screened = paper_kernel and (args['operator'] == 'harness' or 'chosen' in args)
+            self.assertEqual(set(args) - set(request), {'prepare_id', 'authored'} | (
+                {'chosen', 'screen', *(('shards',) if args['operator'] == 'harness' else ())} if screened else set()))
         self.assertEqual(sum(name == 'math.prepare' for name, _ in lab), authored)
         journal = root / 'model_accounts'
         calls = ([json.loads(line) for account in journal.iterdir()
@@ -331,6 +343,16 @@ class ModelMetaRSILoopTests(unittest.TestCase):
         self.assertTrue(all(c['accepted'] for c in (a, b)))
         self.assertEqual(replay['selected_index'], 0)
         self.assertIn('math.compare', [name for name, _ in ops])
+        # Step 2c: the Controller screens the shard's two patches itself, one Lab operation per decision, and the
+        # chosen candidate, measured on the whole search split, gets no second search evaluation (12 decision
+        # steps on db9fdd3, 18 now: one gate report, two registrations, two shard and two whole-split evaluations).
+        names = [name for name, _ in ops]
+        screen = names[names.index('math.prepare') + 1:names.index('math.propose')]
+        self.assertEqual(screen, ['math.gate_authored', 'math.register', 'math.evaluate', 'math.register',
+                                  'math.evaluate', 'math.evaluate', 'math.evaluate'])
+        self.assertEqual([args['indices'] is None for name, args in ops if name == 'math.evaluate'],
+                         [True, False, False, True, True, True])  # baseline, 2 shard, 2 full, validation
+        self.assertEqual(len(ops) + 1, 18)
 
     def test_staged_data_feeds_joint_model_and_scheduler_adoption_continues(self):
         files, ops, report, requests, adoptions = self._run([
@@ -360,9 +382,9 @@ class ModelMetaRSILoopTests(unittest.TestCase):
         self.assertNotIn('validation_score', data)
 
         evals = [args for name, args in ops if name == 'math.evaluate']
-        self.assertEqual(evals, [{'candidate': initial, 'split': 'validation'},
-                                 {'candidate': joint, 'split': 'search'},
-                                 {'candidate': joint, 'split': 'validation'}])
+        self.assertEqual(evals, [{'candidate_id': initial, 'split': 'validation', 'indices': None},
+                                 {'candidate_id': joint, 'split': 'search', 'indices': None},
+                                 {'candidate_id': joint, 'split': 'validation', 'indices': None}])
         # The baseline is a real release before the Data/Model pair is proposed.
         self.assertEqual([(name, args.get('candidate', args.get('parent'))) for name, args in ops
                           if name in {'math.select', 'math.prepare', 'math.propose'}], [
@@ -449,7 +471,7 @@ class ModelMetaRSILoopTests(unittest.TestCase):
         self.assertNotIn(data['candidate'], report['scores'])
         self.assertEqual([args['operator'] for name, args in ops if name == 'math.propose'], ['data'])
         self.assertEqual([args for name, args in ops if name == 'math.evaluate'],
-                         [{'candidate': report['initial'], 'split': 'validation'}])
+                         [{'candidate_id': report['initial'], 'split': 'validation', 'indices': None}])
         self.assertEqual([args['candidate'] for name, args in ops if name == 'math.select'], [report['initial']])
         accepted, rejected, kept = report['policy_decisions']
         self.assertTrue(accepted['outcome']['accepted'] and kept['outcome']['accepted'])
@@ -474,7 +496,7 @@ class ModelMetaRSILoopTests(unittest.TestCase):
         self.assertFalse(model['transition']['actor']['accepted'])
         self.assertFalse((files / 'models').exists())
         self.assertEqual([args for name, args in ops if name == 'math.evaluate'],
-                         [{'candidate': report['initial'], 'split': 'validation'}])
+                         [{'candidate_id': report['initial'], 'split': 'validation', 'indices': None}])
         self.assertEqual([args['candidate'] for name, args in ops if name == 'math.select'], [report['initial']])
         self.assertFalse(adoptions)
 

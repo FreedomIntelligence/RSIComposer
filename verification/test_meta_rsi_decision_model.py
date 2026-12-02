@@ -315,7 +315,9 @@ class RuleBasedModeTests(unittest.TestCase):
                 self.assertIsNone(lab._served)
                 self.assertEqual([spec.name for spec in app.assembly.lab_execution.describe()
                                   if spec.name.startswith('math.')],
-                                 ['math.seed', 'math.propose', 'math.evaluate', 'math.select', 'math.snapshot'])
+                                 # Step 2c: `register` of the artifact-search profile the Lab now declares.
+                                 ['math.seed', 'math.propose', 'math.register', 'math.evaluate', 'math.select',
+                                  'math.snapshot'])
                 self.assertNotIn('decision_model', lab.binding())
                 with self.assertRaisesRegex(LabToolError, 'holds no adapter'):
                     lab.export_model('0' * 64)

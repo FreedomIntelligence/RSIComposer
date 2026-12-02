@@ -7,7 +7,7 @@ from .lab import MetaRSILab, validate_config as validate_lab
 from .model_controller import ModelMetaRSIController, NAME as MODEL_NAME, validate_model_config
 
 
-VERSION = '4'
+VERSION = '5'
 
 
 def register(registry):

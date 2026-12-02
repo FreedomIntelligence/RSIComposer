@@ -321,6 +321,10 @@ the actual Lab may explicitly specialize them for its experiment.
 and bindings for all evaluations and the measured selection operation. A missing
 part is rejected before dispatch. Direct execution supports stateless scoring but
 cannot promise Host-maintained candidate history.
+Only an evaluation of the whole split is a measurement: one whose request selects
+items (a non-null `indices` or `task_ids`) is screening. It can still satisfy
+`baseline_before`, but never makes a candidate selectable under
+`measured_selection` or counts toward `min_candidates`.
 The same identity binds successful measurement, distinct counts, selection,
 sealed preflight and RunPolicy. A conflicting receipt cannot credit the request.
 A Lab without these invariants may omit candidate fields, but a receipt from that

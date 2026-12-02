@@ -37,6 +37,38 @@ def propose(lab, candidate, operator, round_number, profile='compact'):
     return call(lab, 'propose', parent=candidate, operator=operator, round=round_number, profile=profile)
 
 
+def controller_propose(lab, parent, operator, round_number, profile='compact'):
+    """One proposal as the rule-based Controller makes it, on a Lab executed directly.
+
+    `parent` is the receipt that published the parent. A compact Harness proposal of a trained candidate first
+    runs the Controller's exemplar replay (register the pruned child, evaluate parent and child on search)."""
+    from rsicomposer.algorithms.meta_rsi.controller import MetaRSIController
+    policy = MetaRSIController(SimpleNamespace(restoring=False), {})
+    policy._record_candidate(parent)
+    decision = policy._propose(parent=parent['candidate_id'], operator=operator, round=round_number, profile=profile)
+    operations = []
+    while True:
+        request, = decision.operations
+        operations.append(request.name)
+        data = lab.execute(OperationCall(request.name.removeprefix('math.'), request.arguments)).data
+        if policy.s['pending']['phase'] == 'propose':
+            return data, operations, policy.s['screened']
+        decision = policy._pruned(policy.s['pending'], data)
+
+
+# Recorded on the previous revision (db9fdd3), where the Lab replayed parent and child itself inside `propose`.
+PRUNED = 'metarsi-01bef921e29d3e1f8d539887178765367895d67c3cc1adc16c7535add5eb8760'
+PROTOCOL = 'c10c2fedfbb10c038332c671ca7847839d392ad960151ae30a1a1241473679c5'
+SEARCH = {'count': 3, 'prompt_overlength': 0, 'protocol_id': PROTOCOL, 'split': 'search', 'truncated': 0}
+SOLVED = {'accuracy': 1.0, 'correct': 3, 'invalid_format': 0, 'invalid_format_rate': 0.0}
+REPLAY = {'removed_exemplar': 'b57c7ce29c2dfff8ee5c7b51f5d8c236f00b5f1cf527a556adca66484844023a',
+          'before': {**SEARCH, **SOLVED,
+                     'candidate_id': 'metarsi-8bc6e041bdc4fdbb257964ada933f8d95a6fc342142fdea39e3f17ad9227fb83'},
+          'after': {**SEARCH, **SOLVED, 'candidate_id': PRUNED}, 'accepted': True}
+REGRESSED = {**REPLAY, 'accepted': False, 'after': {**REPLAY['after'], 'accuracy': 0.0, 'correct': 0,
+                                                    'invalid_format': 3, 'invalid_format_rate': 1.0}}
+
+
 def owned_child(parent):
     call_id = 'fixture-owned-nested-call'
     parent = parent.resolve()
@@ -85,7 +117,7 @@ class AIMEOperatorTests(unittest.TestCase):
                 call(lab, 'diagnose', candidate=seed, split='validation')
             with self.assertRaises(LabToolError):
                 call(lab, 'diagnose', candidate=seed, split='test')
-            evaluated = call(lab, 'evaluate', candidate=seed, split='search')
+            evaluated = call(lab, 'evaluate', candidate_id=seed, split='search', indices=None)
             signal = call(lab, 'diagnose', candidate=seed, split='search')
             self.assertEqual((signal['candidate_id'], signal['protocol_id'], signal['count'], signal['accuracy']),
                              (seed, evaluated['protocol_id'], 3, 1 / 3))
@@ -94,7 +126,7 @@ class AIMEOperatorTests(unittest.TestCase):
             self.assertNotIn('evidence_refs', signal)
             with self.assertRaisesRegex(LabToolError, 'requires seed and candidate'):
                 call(lab, 'select', candidate=seed)
-            call(lab, 'evaluate', candidate=seed, split='validation')
+            call(lab, 'evaluate', candidate_id=seed, split='validation', indices=None)
             resumed = bind(root)
             resumed.restore(lab.state())
             self.assertEqual(signal, call(resumed, 'diagnose', candidate=seed, split='search'))
@@ -134,7 +166,17 @@ class AIMEOperatorTests(unittest.TestCase):
             self.assertFalse(modeled['training_performed'])
             self.assertFalse(modeled['data_fresh'])
             self.assertEqual(propose(restored, modeled['candidate_id'], 'model', 7)['reason'], 'fresh_data_required')
-            pruned = propose(restored, modeled['candidate_id'], 'harness', 7)
+            # The Lab no longer decides the exemplar replay: a bare compact Harness proposal is refused.
+            with self.assertRaisesRegex(LabToolError, 'register that child, evaluate parent and child'):
+                propose(restored, modeled['candidate_id'], 'harness', 7)
+            pruned, operations, screened = controller_propose(restored, modeled, 'harness', 7)
+            self.assertEqual(operations, ['math.register', 'math.evaluate', 'math.evaluate', 'math.propose'])
+            # The same child, replay and transition as when the Lab replayed both inside `propose`.
+            self.assertEqual((pruned['candidate_id'], pruned['reason'] if 'reason' in pruned else None),
+                             (PRUNED, None))
+            self.assertEqual(pruned['transition'], {'edges': ['M→H', 'H→D'], 'replay': REPLAY,
+                                                    'requires_refresh': True})
+            self.assertEqual(screened, {PRUNED: 1.0})  # Measured on search: the Controller skips that evaluation.
             self.assertEqual(pruned['transition']['edges'], ['M→H', 'H→D'])
             replay = pruned['transition']['replay']
             self.assertTrue(replay['accepted'])
@@ -147,6 +189,33 @@ class AIMEOperatorTests(unittest.TestCase):
             self.assertEqual(prompt[1], short[1])
             self.assertNotEqual(prompt[0], short[0])
             self.assertEqual((model['data'], model['model']), (reduced['data'], reduced['model']))
+
+    def test_regressed_exemplar_replay_keeps_the_parent_as_before(self):
+        with TemporaryDirectory() as temporary:
+            lab = bind(Path(temporary))
+            seed = call(lab, 'seed')['candidate_id']
+            d0 = propose(lab, seed, 'data', 0)
+            h = propose(lab, d0['candidate_id'], 'harness', 1)
+            d1 = propose(lab, h['candidate_id'], 'data', 2)
+            modeled = propose(lab, d1['candidate_id'], 'model', 6)
+            legacy = lab.engine.generate
+
+            def worse(prompts, count, **options):  # The trained model needs its exemplar.
+                out = legacy(prompts, count, **options)
+                if options['model']['checkpoint'] and not options['harness']['exemplars']:
+                    return [['No answer.'] * count for _ in out]
+                return out
+
+            with patch.object(lab.engine, 'generate', side_effect=worse):
+                pruned, _, _ = controller_propose(lab, modeled, 'harness', 7)
+            # Recorded on the previous revision: no candidate, the same replay evidence and reason.
+            self.assertEqual((pruned['candidate_id'], pruned['reason']), (None, 'exemplar_replay_regressed'))
+            self.assertEqual(pruned['transition'], {'edges': [], 'replay': REGRESSED, 'requires_refresh': False})
+            # A replay that misstates a measured fact is refused, whatever it decides.
+            forged = {**REGRESSED, 'after': REPLAY['after'], 'accepted': True}
+            with self.assertRaisesRegex(LabToolError, 'frozen search diagnostics'):
+                call(lab, 'propose', parent=modeled['candidate_id'], operator='harness', round=8, profile='compact',
+                     replay=forged)
 
     def test_long_verified_trajectory_is_opt_in_and_not_inserted_into_prompt(self):
         reasoning = 'Arithmetic reasoning. ' * 250
@@ -185,7 +254,7 @@ class AIMEOperatorTests(unittest.TestCase):
             with patch.object(lab.engine, 'generate', side_effect=lambda rows, count, **_: [[{
                     'status': 'truncated', 'finish_reason': 'prompt_budget', 'completion': r'\boxed{6}',
                     }] * count for _ in rows]):
-                call(lab, 'evaluate', candidate=seed, split='validation')
+                call(lab, 'evaluate', candidate_id=seed, split='validation', indices=None)
                 signal = call(lab, 'diagnose', candidate=seed, split='validation')
                 self.assertEqual((signal['truncated'], signal['prompt_overlength'], signal['invalid_format']), (3, 3, 0))
                 self.assertEqual(propose(lab, seed, 'data', 0)['reason'], 'no_new_verified_trajectories')
@@ -227,11 +296,11 @@ class AIMEOperatorTests(unittest.TestCase):
             grand = bind(grand_root, grand_cfg)
             self.assertEqual(call(grand, 'seed')['candidate_id'], grand_snapshot['candidate_id'])
             self.assertFalse(call(grand, 'seed')['data_fresh'])
-            call(grand, 'evaluate', candidate=grand_snapshot['candidate_id'], split='validation')
+            call(grand, 'evaluate', candidate_id=grand_snapshot['candidate_id'], split='validation', indices=None)
             source = child.root / 'models' / grand_snapshot['model']['checkpoint'] / 'adapter' / ADAPTER_FILES[1]
             source.write_bytes(b'changed fixture adapter')
             with self.assertRaisesRegex(ValueError, 'adapter files'):
                 bind(grand_root, grand_cfg)
             (base / 'config.json').write_text('{"mutated":true}')
             with self.assertRaisesRegex(ValueError, 'changed after admission'):
-                call(child, 'evaluate', candidate=challenger, split='validation')
+                call(child, 'evaluate', candidate_id=challenger, split='validation', indices=None)

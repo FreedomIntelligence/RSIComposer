@@ -6,6 +6,7 @@ import math
 from pathlib import Path
 from random import Random
 from time import monotonic
+from types import SimpleNamespace
 from uuid import uuid4
 
 from rsicomposer.api import Decision, ExecutionStatus, OperationCall, reject_unknown_options
@@ -106,17 +107,20 @@ class MetaRSIController:
         self.warmup = config.get('warmup', 1)
         self.trial_steps = config.get('trial_steps', 1)
         self.margin = config.get('min_delta', 0.)
+        # screened: candidates this Controller already measured on the whole search split while screening a
+        # proposal, with that search score; prune: the exemplar replay of a compact Harness proposal in progress.
         self.s = {'phase': 'seed', 'pending': None, 'available': [], 'initial': None, 'current': None,
                   'scores': {}, 'candidate_data': {}, 'attempts': [], 'cycle': [], 'spent': 0,
                   'meta_index': 0, 'meta': [], 'trial_pair': None, 'snapshot': None,
-                  'adopt_ref': None, 'active_version': None, 'failed': None, 'simulated': None}
+                  'adopt_ref': None, 'active_version': None, 'failed': None, 'simulated': None,
+                  'screened': {}, 'prune': None}
         if self.campaign:
             self.s.update(term=None, terms=[], diagnoses={}, snapshot_start=None)
         if self.targets:
             self.s.update(trial_seed_call_id=uuid4().hex, trial_inputs=None)
 
     def required_operations(self):
-        required = ['math.' + name for name in ('seed', 'propose', 'evaluate', 'select')]
+        required = ['math.' + name for name in ('seed', 'propose', 'register', 'evaluate', 'select')]
         if self.campaign:
             required.append('math.diagnose')
         if self.targets:
@@ -153,7 +157,7 @@ class MetaRSIController:
         return Decision.invoke(call)
 
     def _eval(self, phase, candidate, split):
-        return self._send(phase, 'math.evaluate', candidate=candidate, split=split)
+        return self._send(phase, 'math.evaluate', candidate_id=candidate, split=split, indices=None)
 
     def _context_rows(self, window):
         try:
@@ -199,8 +203,52 @@ class MetaRSIController:
         available = payload.get('available_operators', list(OPERATORS))
         if not isinstance(available, list) or any(op not in OPERATORS for op in available):
             raise ValueError('Lab returned unknown available operators')
-        self.s['candidate_data'][ident] = {'available': available, 'data_count': payload.get('data_count', 0)}
+        self.s['candidate_data'][ident] = {'available': available, 'data_count': payload.get('data_count', 0),
+                                           **({'prompt': deepcopy(payload['prompt'])} if 'prompt' in payload else {})}
         return ident
+
+    def _propose(self, **request):
+        """Send a proposal; a compact Harness proposal of a trained AIME candidate first replays its pruning.
+
+        That proposal drops the parent's last prompt exemplar. Whether the child is kept is decided here, by the
+        exemplar replay: register the child, evaluate parent and child on the whole search split, and keep the
+        child when its accuracy plus the Lab's replay tolerance reaches the parent's and neither invalid
+        formats nor truncations increase. `propose` then carries the replay and the Lab checks its facts."""
+        prompt = self.s['candidate_data'][request['parent']].get('prompt')
+        if (request['operator'] != 'harness' or request['profile'] != 'compact' or prompt is None
+                or not prompt['adapter'] or not prompt['harness']['exemplars']):
+            return self._send('propose', 'math.propose', **request)
+        harness = {key: value for key, value in prompt['harness'].items() if key != 'revision'}
+        harness.update(exemplars=harness['exemplars'][:-1], few_shot=len(harness['exemplars']) > 1)
+        self.s['prune'] = {'request': request, 'removed_exemplar': prompt['harness']['exemplars'][-1],
+                           'tolerance': prompt['replay_tolerance'], 'child': None, 'before': None}
+        return self._send('prune', 'math.register', candidate={'parent': request['parent'], 'harness': harness})
+
+    def _pruned(self, pending, payload):
+        from .aime import metrics
+        job = self.s['prune']
+        if pending['name'] == 'math.register':
+            if payload['parent'] != job['request']['parent'] or payload['published'] is not True:
+                raise ValueError('The Lab did not publish the pruned child of the requested parent')
+            job['child'] = payload['candidate_id']
+            return self._eval('prune', job['request']['parent'], 'search')
+        args = pending['args']
+        if args['candidate_id'] != payload['candidate_id'] or args['split'] != 'search' or payload.get('indices'):
+            raise ValueError('Exemplar replay evaluation does not match its request')
+        value = metrics(payload['candidate_id'], 'search', payload['protocol_id'], payload['count'],
+                        payload['quality_metrics']['correct'], payload['execution_metrics']['invalid_format'],
+                        payload['execution_metrics']['truncated'], payload['prompt_overlength'])
+        if job['before'] is None:
+            job['before'] = value
+            return self._eval('prune', job['child'], 'search')
+        before, after = job['before'], value
+        accepted = (after['accuracy'] + job['tolerance'] >= before['accuracy']
+                    and after['invalid_format'] <= before['invalid_format']
+                    and after['truncated'] <= before['truncated'])
+        self.s['screened'][job['child']] = self._point(SimpleNamespace(data=payload), job['child'])
+        self.s['prune'] = None
+        return self._send('propose', 'math.propose', **job['request'], replay={
+            'removed_exemplar': job['removed_exemplar'], 'before': before, 'after': after, 'accepted': accepted})
 
     def _point(self, receipt, candidate):
         data = receipt.data
@@ -341,7 +389,7 @@ class MetaRSIController:
             s['term']['task_operations'].append({
                 'operation': pending['name'], 'elapsed_seconds': max(0., monotonic() - pending['issued_at']),
                 'subsplit': args.get('split'), 'evaluated_items': payload.get('count', 0) if phase in
-                ('baseline', 'search', 'validation') else 0,
+                ('baseline', 'search', 'validation', 'prune') and pending['name'] == 'math.evaluate' else 0,
                 'input_tokens_reported_samples': metrics.get('input_tokens_reported_samples', 0),
                 'output_tokens_reported_samples': metrics.get('output_tokens_reported_samples', 0),
                 'input_tokens': metrics.get('input_tokens'), 'output_tokens': metrics.get('output_tokens'),
@@ -394,8 +442,14 @@ class MetaRSIController:
             s['attempts'].append(row)
             if candidate is not None and candidate != s['current']:
                 self._record_candidate(payload)
+                if candidate in s['screened']:
+                    # Measured on the whole search split while the proposal was screened: no second evaluation.
+                    row['search_score'] = s['screened'][candidate]
+                    return self._eval('validation', candidate, 'validation')
                 return self._eval('search', candidate, 'search')
             s['phase'] = 'advance'
+        elif phase == 'prune':
+            return self._pruned(pending, payload)
         elif phase == 'search':
             row = s['attempts'][-1]
             row['search_score'] = self._point(receipt, row['candidate'])
@@ -529,8 +583,8 @@ class MetaRSIController:
             return self._send('term_release', 'math.select', candidate=s['current'])
         s['cycle'].append(operator)
         s['spent'] += 1
-        return self._send('propose', 'math.propose', parent=s['current'], operator=operator,
-                          round=self.round_offset + s['spent'], profile=self.profiles.get(operator, 'compact'))
+        return self._propose(parent=s['current'], operator=operator, round=self.round_offset + s['spent'],
+                             profile=self.profiles.get(operator, 'compact'))
 
     def decide(self, window):
         s = self.s
@@ -579,8 +633,8 @@ class MetaRSIController:
             return self._send('select', 'math.select', candidate=s['current'])
         s['cycle'].append(operator)
         s['spent'] += 1
-        return self._send('propose', 'math.propose', parent=s['current'], operator=operator,
-                          round=s['spent'], profile=self.profiles.get(operator, 'compact'))
+        return self._propose(parent=s['current'], operator=operator, round=s['spent'],
+                             profile=self.profiles.get(operator, 'compact'))
 
     def report(self):
         s = self.s

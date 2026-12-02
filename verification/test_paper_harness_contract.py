@@ -7,9 +7,9 @@ import unittest
 from unittest.mock import patch
 
 from rsicomposer.api import Application, ApplicationConfig, Registry
-from rsicomposer.algorithms.meta_rsi import paper_harness as harness
+from rsicomposer.algorithms.meta_rsi import harness_search, paper_harness as harness
 from rsicomposer.algorithms.meta_rsi.aime_run_config import decision_model_config
-from rsicomposer.algorithms.meta_rsi.engine import FixtureEngine
+from rsicomposer.algorithms.meta_rsi.engine import FixtureEngine, digest
 
 
 PRESET = (
@@ -139,6 +139,7 @@ class PaperHarnessContract(unittest.TestCase):
             with Application(app_config, modules=Registry().build(selection)) as app:
                 result = app.run(wait_for_jobs=True)
                 report = app.controller_report()
+                self.steps = result.decision_steps
                 self.assertEqual(result.stop_reason, 'researcher_finished', report)
                 # The Controller authored every Harness shard request, in the order the shards are consumed, and
                 # the Lab stored each reply it was sent.
@@ -250,6 +251,34 @@ class PaperHarnessContract(unittest.TestCase):
                     self.assertEqual(attempt['transition']['reconciles'], attempt['parent'])
                     self.assertEqual(attempt['transition']['handoff']['adapter'], 'redundancy_reconciliation')
 
+    def test_controller_side_search_keeps_every_screen_and_transition_of_the_lab_side_search(self):
+        # Recorded on db9fdd3, where the Lab ran this search inside `propose`: per scenario, the digest of the
+        # last proposal's candidate and transition (screen, actor audit, kernel execution, handoff), and its
+        # decision steps. The search now runs in the Controller with one Lab operation per decision (register,
+        # evaluate on a shard or the whole split), so the steps grow; the candidates and transitions do not.
+        recorded = {
+            (): ('9365087034511493f4c6b0b5aaa58f38c17031718a1bc1954b20cb88ca9e77ce', 12, 20),
+            (('collateral', True),): ('4ceb7e5d0aeeda78cd43b478e07ed8baf8ef26b5786fb0a13528397c67a2e1cc', 8, 12),
+            (('historical', True),): ('9f0a0bb2b424bcb75e7aa43b28f180bfc462f2e07c37c584453a9021a33692d1', 13, 30),
+            (('diagnosis_valid', False),): ('44bfea91f4218fa355ada3e404ea8f785158a5b619a200beedff55ce314246e8', 8, 9),
+            (('overlength', True),): ('a4c94c8e1fd4236080eb35d49a7205dbc65bcf41df5dabb95e4918f9b395a9b4', 8, 17),
+            (('diagnosis_valid', 'contradictory'),): (
+                'fabd67d0641b2a500fadd0ff5ad7fffaf62565fae7106a9a7b0de08ca383d683', 12, 15),
+            (('reconcile', 'pass'),): ('9155322da8bc9ff1333f02702a060dc8aa7d85a50a018497fbb1d3047e456bb5', 27, 35),
+            (('reconcile', 'regress'),): ('e09e97092ac21e8372e5d5654e00c01eab67db2016602174baa726846a44a1d4', 23, 32),
+        }
+        for options, (transition, _, steps) in recorded.items():
+            with self.subTest(options=options):
+                attempt, _, _, _ = self.campaign(**dict(options))
+                self.assertEqual(digest([attempt['candidate'], attempt['transition']]), transition)
+                self.assertEqual(self.steps, steps)
+        for limit in ('GENOME_BYTES', 'ACTIVE_SYSTEM_BYTES'):
+            with self.subTest(limit=limit), patch.object(harness, limit, 40):
+                attempt, _, _, _ = self.campaign()
+                self.assertEqual(digest([attempt['candidate'], attempt['transition']]),
+                                 '91490298cc342faaba2e45b7bbbb87ce4587db6d405ac58cde056aa8f1ae97be')
+                self.assertEqual(self.steps, 11)  # 8 on db9fdd3
+
     def test_no_guessed_causes_and_normalized_content_dedup(self):
         def classify(text, *, status='incorrect', predicted='88'):
             return harness.signature(dict(correct=False, status=status, predicted=predicted, completion=text))
@@ -262,7 +291,7 @@ class PaperHarnessContract(unittest.TestCase):
         base = dict(
             instruction='compact', guidance='Check signs before you multiply.', exemplars=['x'], few_shot=True
         )
-        patch = harness._patch(
+        patch = harness_search._patch(
             base,
             dict(guidance='CHECK SIGNS before you multiply!', exemplars=['y']),
             {'x': 'Test and check the final corner case.', 'y': 'Test and check the final corner case!'},
@@ -273,4 +302,4 @@ class PaperHarnessContract(unittest.TestCase):
             ('Check 8!', 'Check 8'),
             ('Do not truncate the sum before checking.', 'Do truncate the sum before checking.'),
         ]:
-            self.assertFalse(harness._overlaps(a, b))
+            self.assertFalse(harness_search._overlaps(a, b))

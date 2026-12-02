@@ -57,6 +57,11 @@ def _sealed_summary(data):
     return public, valid
 
 
+def subset_evaluation(call):
+    """Whether an evaluation selects items of its split (indices or task_ids not null) instead of all of it."""
+    return any(call.arguments.get(key) is not None for key in ('indices', 'task_ids'))
+
+
 def evaluation_operations(lab, catalog, label):
     declarations = _optional(lab, 'evaluation_operations', ())
     operations = {spec.name for spec in catalog}
@@ -312,7 +317,9 @@ class ProfileBinding:
         role = self.role(call)
         if (call.name in self.evaluations and (role is None or not role.after_finish_only)
                 and result.data.get('valid', True) is True and result.data.get('scored', True) is True):
-            candidate = self._candidate_key(call)
+            # An evaluation of selected items (non-null indices or task_ids) is screening, not a measurement:
+            # it can satisfy baseline_before, but never measured_selection or min_candidates.
+            candidate = None if subset_evaluation(call) else self._candidate_key(call)
             if candidate is not None:
                 self.measured.add(candidate)
             if result.data.get('baseline', call.arguments.get('baseline')) is True:

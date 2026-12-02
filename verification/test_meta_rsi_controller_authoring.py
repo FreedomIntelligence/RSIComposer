@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 from rsicomposer.api import Application, ExecutionStatus, OperationCall, Registry
 from rsicomposer.algorithms import meta_rsi
-from rsicomposer.algorithms.meta_rsi import aime_synthesis, authoring
+from rsicomposer.algorithms.meta_rsi import aime_synthesis, authoring, harness_search
 from rsicomposer.algorithms.meta_rsi.aime_domain_policy import materialize_authored
 from rsicomposer.algorithms.meta_rsi.engine import FixtureEngine, digest
 from rsicomposer.algorithms.meta_rsi.lab import MetaRSILab, _ServedEngine
@@ -127,6 +127,14 @@ class _Campaigns:
         return job['request'], brief
 
 
+DATA_THEN_MODEL = [('route', loop.DATA_MODEL), ('diagnose:data', _valid_diagnosis), ('domain:data', {'tasks': []}),
+                   ('diagnose:model', _valid_diagnosis), ('domain:model', {'candidates': [
+                       loop.MODEL_PROPOSAL, {'learning_rate_scale': 'base'}]}), STOP, KEEP]
+HARNESS_SHARD = [('route', loop._routed('harness')), ('diagnose:harness', _valid_diagnosis), ('domain:harness', {
+    'candidates': [GUIDANCE, {'instruction': 'detailed', 'exemplars': [], 'guidance': 'Recheck arithmetic signs.'}]}),
+    STOP, KEEP]
+
+
 class ControllerAuthoringTests(_Campaigns, unittest.TestCase):
     def test_model_calls_run_only_through_the_host_in_every_authored_mode(self):
         """The Lab decodes nothing itself: every model call is a Host call that the Lab's transport serves."""
@@ -232,14 +240,19 @@ class ControllerAuthoringTests(_Campaigns, unittest.TestCase):
                   ('domain:harness', {'candidates': [GUIDANCE]}), STOP, KEEP]
         with self.start(script, paper_kernel=True) as app:
             request, brief = self.stop_after_prepare(app, 4)  # seed, baseline, diagnose, prepare harness
-            # The stored diagnosis of the earlier attempt did not parse, so the Lab asked for no proposal.
+            # The stored diagnosis of the earlier attempt did not parse, so the Lab asked for no proposal. A paper
+            # Harness proposal stores its replies at `gate_authored`, before its screen (step 2c): that gate ran
+            # for the earlier attempt, whose checkpoint was lost.
+            search = harness_search.plan(brief, request, scores={}, origins={})
             replies = {}
-            for shard in brief['shards']:
+            for shard in search['shards']:
                 messages = authoring.diagnosis_messages(brief, request, shard['view'])
                 replies[authoring.diagnosis_binding(messages, request['round'])] = {
                     'kind': 'diagnosis', 'response': 'no diagnosis'}
-            self.lab.execute(OperationCall('propose', {**request, 'prepare_id': brief['prepare_id'],
-                                                       'authored': replies}))
+            self.lab.execute(OperationCall('gate_authored', {
+                **request, 'prepare_id': brief['prepare_id'], 'authored': replies,
+                'shards': [{key: shard[key] for key in ('cause', 'indices', 'removable_entries')}
+                           for shard in search['shards']]}))
             self.assertEqual(app.run(wait_for_jobs=True).status, 'finished')
             report = app.controller_report()
         self.assertFalse(self.actor.script)
@@ -274,6 +287,60 @@ class ControllerAuthoringTests(_Campaigns, unittest.TestCase):
                         policy._settle_authoring(receipt)
                 self.assertIsNone(policy.s['authoring'])
 
+    def interrupted(self, script, pending, check):
+        """Run a paper campaign durably until the operation `pending` picks was sent, check the Controller's state
+        there, resume, and compare with the uninterrupted run."""
+        with self.start(script, paper_kernel=True) as app:
+            self.assertEqual(app.run(wait_for_jobs=True).status, 'finished')
+            uninterrupted = app.controller_report()
+            operations = loop._operations(app)
+        steps = pending(operations) + 1
+        with self.start(script, paper_kernel=True, durable=True) as app:
+            self.assertEqual(app.run(wait_for_jobs=True, max_decision_steps=steps).status, 'step_limit')
+            check(self.policy.s)
+        with self.open(Application.resume(self.root, modules=Registry().build(self.selection))) as app:
+            self.assertEqual(app.run(wait_for_jobs=True).status, 'finished')
+            resumed = app.controller_report()
+        self.assertFalse(self.actor.script)
+        self.assertEqual([(row['candidate'], row['transition']) for row in resumed['attempts']],
+                         [(row['candidate'], row['transition']) for row in uninterrupted['attempts']])
+        self.assertEqual(resumed['selected'], uninterrupted['selected'])
+        # Nothing was authored twice: one Host call per decision and authored reply, before or after resuming.
+        self.assertEqual(len(_journal(self.root)), len(resumed['policy_decisions']) + len(resumed['authored_calls']))
+        self.assertEqual([(row['binding'], row['response_sha256']) for row in resumed['authored_calls']],
+                         [(row['binding'], row['response_sha256']) for row in uninterrupted['authored_calls']])
+        return resumed
+
+    def test_durable_resume_after_shard_evaluations_keeps_the_harness_choice(self):
+        def last_shard_evaluation(operations):
+            return max(index for index, (name, args) in enumerate(operations)
+                       if name == 'math.evaluate' and args['indices'] is not None)
+
+        def check(s):
+            # Both shard evaluations ran; the second receipt is not consumed yet. Shards and facts are durable.
+            self.assertEqual((s['pending']['name'], s['pending']['phase']), ('math.evaluate', 'screen'))
+            self.assertIsNotNone(s['pending']['args']['indices'])
+            job = s['authoring']
+            self.assertEqual(len(job['facts']['evaluations']), 1)
+            self.assertEqual(len(job['facts']['registered']), 2)
+            self.assertEqual(len(job['search']['shards']), 1)
+
+        resumed = self.interrupted(HARNESS_SHARD, last_shard_evaluation, check)
+        attempt, = resumed['attempts']
+        self.assertEqual(attempt['transition']['candidate_screen']['selected_index'], 0)
+
+    def test_durable_resume_during_a_recipe_screen_keeps_the_chosen_fit(self):
+        def first_derive(operations):
+            return [name for name, _ in operations].index('math.derive')
+
+        def check(s):
+            self.assertEqual((s['pending']['name'], s['authoring']['request']['operator']), ('math.derive', 'model'))
+            self.assertEqual(s['authoring']['facts']['derived'], {})
+            self.assertEqual(len(s['authoring']['gated']['portfolio']), 2)
+
+        resumed = self.interrupted(DATA_THEN_MODEL, first_derive, check)
+        self.assertEqual(resumed['attempts'][-1]['transition']['candidate_screen']['selected_index'], 0)
+
     def test_a_second_record_for_one_binding_is_refused(self):
         with self.start([('route', loop._routed('harness')), STOP, KEEP]) as app:
             request, brief = self.stop_after_prepare(app, 4)
@@ -294,7 +361,9 @@ class ControllerAuthoringTests(_Campaigns, unittest.TestCase):
                    (True, [('route', loop._routed('harness')), ('diagnose:harness', _valid_diagnosis),
                            ('domain:harness', {'candidates': [GUIDANCE]}), STOP, KEEP]),
                    (True, [('route', loop._routed('data')), ('diagnose:data', _valid_diagnosis),
-                           ('domain:data', {'tasks': []}), STOP, KEEP])]
+                           ('domain:data', {'tasks': []}), STOP, KEEP]),
+                   # Step 2c: a paper Model portfolio derived, screened and chosen by the Controller.
+                   (True, DATA_THEN_MODEL)]
         for paper_kernel, script in scripts:
             with self.subTest(paper_kernel=paper_kernel, first=script[0][1]), TemporaryDirectory() as directory:
                 run, path = Path(directory) / 'run', Path(directory) / 'launch.json'
@@ -402,9 +471,14 @@ class PaperDataAuthoringTests(_Campaigns, unittest.TestCase):
         data_then_model = [('route', loop.DATA_MODEL), ('diagnose:data', _valid_diagnosis), ('domain:data', {'tasks': []}),
                            ('diagnose:model', _valid_diagnosis), ('domain:model', {'candidates': [
                                loop.MODEL_PROPOSAL, {'learning_rate_scale': 'base'}]}), STOP, KEEP]
+        # Step 2c (measured on db9fdd3, then now): the Model portfolio is screened by the Controller. Its replies are
+        # stored by one gate report, each recipe is derived and each fit evaluated on the whole search split, and the
+        # chosen fit needs no second search evaluation: Data then Model went from 15 to 19 steps (+4), with the
+        # same 9 model calls and the same candidates and transitions; Data alone is unchanged.
         for name, script, steps, calls, lab in (
                 ('data', PAPER_DATA, 11, 9, ['math.prepare', *['math.gate_authored'] * 3, 'math.propose']),
-                ('data then model', data_then_model, 15, 9, ['math.prepare', 'math.propose'] * 2)):
+                ('data then model', data_then_model, 19, 9, ['math.prepare', 'math.propose', 'math.prepare',
+                                                             'math.gate_authored', 'math.propose'])):
             with self.subTest(run=name), self.paper_data(script) as app:
                 result = app.run(wait_for_jobs=True)
                 report = app.controller_report()
@@ -470,14 +544,16 @@ class RuleBasedModeTests(unittest.TestCase):
 
 
 class VersionTests(unittest.TestCase):
-    def test_metarsi_definitions_are_version_4(self):
-        # Version 4: paper Data is authored by the Controller (`gate_authored`), a model-driven `propose` must carry
-        # its authored replies, and the Controller's authoring state holds the gate loop.
-        self.assertEqual(meta_rsi.VERSION, '4')
+    def test_metarsi_definitions_are_version_5(self):
+        # Version 5: the Lab declares artifact-search/v1 (`register`, `evaluate(candidate_id, split, indices)`), a
+        # paper Harness or Model proposal is screened by the Controller (`derive`, a `gate_authored` report, and a
+        # `propose` naming its choice), and a rule-mode exemplar replay travels in `propose`. Version 4: paper Data
+        # is authored by the Controller (`gate_authored`) and a model-driven `propose` carries its replies.
+        self.assertEqual(meta_rsi.VERSION, '5')
         catalog = Registry().describe()
         self.assertEqual({catalog[kind][name]['version'] for kind, name in (
             ('labs', 'meta_rsi'), ('methods', 'meta_rsi'), ('controllers', 'meta_rsi'),
-            ('controllers', 'meta_rsi_model'))}, {'4'})
+            ('controllers', 'meta_rsi_model'))}, {'5'})
 
 
 if __name__ == '__main__':

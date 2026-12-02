@@ -107,7 +107,7 @@ class PaperAimeEntryTests(unittest.TestCase):
         del math['base_model']; math['engine'] = 'fixture'
         with Application(ApplicationConfig.from_dict(raw, base_dir=self.bundle), modules=Registry().build(selection)) as app:
             group = app.assembly.lab_execution
-            call = OperationCall('math.evaluate', {'candidate': 'm-' + 'b' * 24, 'split': 'test', 'baseline': True})
+            call = OperationCall('math.evaluate', {'candidate_id': 'm-' + 'b' * 24, 'split': 'test', 'indices': None, 'baseline': True})
             denied = group.execute(call)
             self.assertEqual(denied.status.value, 'failed')
             self.assertIn('sealed split', denied.error)

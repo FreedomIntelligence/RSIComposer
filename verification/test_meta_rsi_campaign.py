@@ -67,6 +67,12 @@ class AIMECampaignIntegrationTests(unittest.TestCase):
         self.assertEqual((result.status, result.stop_reason, report['status']),
                          ('finished', 'researcher_finished', 'done'), report)
         self.assertTrue(report['simulated'])
+        # Step 2c: the rule-based Controller replays a pruned exemplar itself (register, two search evaluations,
+        # then `propose` with the replay), and skips the search evaluation of the child it measured: two such
+        # proposals take 72 decision steps instead of 68 on db9fdd3, with the same attempts and transitions.
+        replays = [row['transition']['replay'] for row in report['attempts'] if 'replay' in row.get('transition', {})]
+        self.assertEqual([replay['accepted'] for replay in replays], [True, True])
+        self.assertEqual(result.decision_steps, 72)
         first, second = report['terms']
         self.assertEqual(first['start_id'], report['initial'])
         self.assertEqual(first['released_id'], second['start_id'])
@@ -86,7 +92,7 @@ class AIMECampaignIntegrationTests(unittest.TestCase):
         self.assertTrue(all(m['policy_diff']['surface'].startswith('operators.') for m in vertical))
         finals = [e for e in result.events if e.get('phase') == 'host_finish']
         self.assertTrue(finals)
-        self.assertEqual({e['operation']['arguments']['candidate'] for e in finals},
+        self.assertEqual({e['operation']['arguments']['candidate_id'] for e in finals},
                          {report['initial'], report['selected']})
         summary = summarize({**asdict(result), 'controller_report': report})
         self.assertEqual(summary['terms'][1]['start_id'], second['start_id'])

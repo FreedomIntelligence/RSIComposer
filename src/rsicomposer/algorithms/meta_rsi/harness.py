@@ -21,7 +21,7 @@ class SchedulerHarness:
             self.rows.append({'operator': args['operator'], 'candidate': data.get('candidate_id'),
                               'parent': args['parent'], 'data_count': data.get('data_count', 0)})
         elif args.get('split') == 'validation':
-            self.rows.append({'candidate': args['candidate'], 'score': data['score']})
+            self.rows.append({'candidate': args['candidate_id'], 'score': data['score']})
         self.rows = self.rows[-64:]
 
     def window(self, objective, capabilities, feedback):

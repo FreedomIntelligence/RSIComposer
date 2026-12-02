@@ -4,6 +4,7 @@ from copy import deepcopy
 from hashlib import sha256
 import json
 from pathlib import Path
+import re
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -128,6 +129,17 @@ def _portable(files):
     return {**named, 'proposal-*': sorted(sha for name, sha in files.items() if name.startswith('proposal-'))}
 
 
+# Step 2c (the paper Harness search and the Model recipe choice run in the Controller) changed exactly two file
+# families of these runs, and nothing else:
+# - MOVED: the search's memory (each winner's full-split score, `harness-score-*`, and its prompt entries'
+#   origins, `harness-origins-*`) is the Controller's durable state now; the Lab writes neither file.
+# - SCREENED: every candidate a screen evaluates is published by `register` or `derive` (`metarsi-*.json`), and
+#   one measured on the whole search split has its frozen search diagnostic (`diagnose-*`), losers included.
+MOVED = ('harness-score-', 'harness-origins-')
+SEED = 'metarsi-f402f6b543edc48541784a728760543d40b1bf17c41b3da113a231662beb99f9'  # The fixture seed of every run.
+SCREENED = re.compile(r'metarsi-[0-9a-f]{64}\.json|diagnose-(metarsi-[0-9a-f]{64})-([0-9a-f]{64})\.json')
+
+
 class AuthoringGoldenTests(_Scenarios, unittest.TestCase):
     def test_candidate_ids_and_write_once_files_match_the_pre_refactor_runs(self):
         golden = json.loads(GOLDEN.read_text())['scenarios']
@@ -136,7 +148,25 @@ class AuthoringGoldenTests(_Scenarios, unittest.TestCase):
         for name, expected in golden.items():
             with self.subTest(scenario=name):
                 self.assertEqual(observed[name]['candidates'], expected['candidates'])
-                self.assertEqual(_portable(observed[name]['files']), _portable(expected['files']))
+                files = observed[name]['files']
+                recorded = {path: sha for path, sha in expected['files'].items() if not path.startswith(MOVED)}
+                screened = {path for path in files.keys() - recorded.keys()
+                            if not path.startswith(('proposal-', *PREPARED)) and SCREENED.fullmatch(path)}
+                # Every other recorded file has the same name and bytes, and no other file appeared.
+                self.assertEqual(_portable({path: sha for path, sha in files.items() if path not in screened}),
+                                 _portable(recorded))
+                self.assertFalse([path for path in files if path.startswith(MOVED)])
+                # A new diagnostic belongs to a screened candidate, on the search protocol: a recorded diagnostic's
+                # protocol other than the validation protocol of the seed's baseline (the seed is measured only there).
+                published = {path[:-5] for path in screened if path.startswith('metarsi-')}
+                protocols = [(match[1], match[2]) for path in recorded
+                             if (match := SCREENED.fullmatch(path)) and match[2]]
+                search = {protocol for key, protocol in protocols} - {
+                    protocol for key, protocol in protocols if key == SEED}
+                for path in screened - {key + '.json' for key in published}:
+                    match = SCREENED.fullmatch(path)
+                    self.assertIn(match[1], published | set(expected['candidates']))
+                    self.assertIn(match[2], search)
 
 
 if __name__ == '__main__':
@@ -156,13 +186,21 @@ BRIEF_KEYS = {
     ('model', 'data'): COMMON | DATA, ('model', 'harness'): COMMON, ('model', 'model'): COMMON,
     ('paper', 'data'): PAPER | DATA | {'observed_behavior_source', 'evidence', 'experience_sha256', 'review_items',
                                        'recovery_admission'},
-    ('paper', 'harness'): PAPER | {'rollout_id', 'shards'},
+    # Step 2c: no shards (the Controller forms them); the parent's per-item search observation, its harness and
+    # the texts of its verified train rows, which the Controller's search reads.
+    ('paper', 'harness'): PAPER | {'rollout_id', 'search_protocol_id', 'scores', 'feedback', 'parent_harness',
+                                   'exemplar_texts', 'from_model'},
     ('paper', 'model'): PAPER | {'observed_behavior_source', 'evidence'},
 }
 
 
 def _leaks(value, path='brief'):
-    """Paths of fields that would carry a label, a prediction or a completion."""
+    """Paths of fields that would carry a label, a prediction or a completion.
+
+    The one exception is `exemplar_texts`: the parent's verified train trajectories (train role), which a paper
+    Harness search compares to merge and deduplicate exemplars."""
+    if path == 'brief.exemplar_texts':
+        return []
     if isinstance(value, dict):
         return [found for key, item in value.items() for found in (
             [f'{path}.{key}'] if key in ('expected', 'predicted', 'answer', 'label', 'labels', 'completion')
@@ -304,8 +342,10 @@ class PrepareAndAuthoredTests(unittest.TestCase):
                 with self.assertRaisesRegex(LabToolError, 'decodes no authored request'):
                     lab.execute(OperationCall('propose', args))
                 prepared = {**args, 'prepare_id': self.prepare(lab, args)['prepare_id'], 'authored': {}}
+                # Step 2c: a paper Harness proposal learns which replies it needs from the Controller's shards, so
+                # without them (and its screen) it is refused for that first.
                 with self.assertRaisesRegex(LabToolError, 'supply the authored (quality|diagnosis|proposal) reply '
-                                                          'for binding [0-9a-f]{64}'):
+                                                          'for binding [0-9a-f]{64}|names its screen'):
                     lab.execute(OperationCall('propose', prepared))
                 receipt, brief, gated = self.author(lab, args)
                 self.assertEqual(receipt['prepare_id'], brief['prepare_id'])
@@ -435,10 +475,11 @@ class PrepareAndAuthoredTests(unittest.TestCase):
                 lab.execute(OperationCall('propose', wrong))
         self.assertEqual(actor.policy_calls, 0)
         self.assertFalse(list(lab.root.glob('data-quality-*.json')))
-        # The operation schema says so too: a model-driven `propose` carries the authored replies.
+        # The operation schema says so too: a model-driven `propose` carries the authored replies; with the paper
+        # kernel it may also name its screen (step 2c: shards, chosen and screen of a Harness or Model proposal).
         propose, = [spec for spec in lab.describe() if spec.name == 'propose']
         self.assertEqual(set(propose.input_schema['properties']) - set(propose.input_schema['required']),
-                         {'prepare_id'})
+                         {'prepare_id', 'shards', 'chosen', 'screen'})
 
     def test_supplied_reply_that_differs_from_a_stored_one_is_superseded(self):
         problem, _ = materialize_task(SPEC)
