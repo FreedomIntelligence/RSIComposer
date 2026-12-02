@@ -146,7 +146,7 @@ class ReflectionB8CLITest(unittest.TestCase):
             manifest = Path(supplied).resolve()
             self.assertTrue(manifest.is_file(), f'Requested fixture manifest is missing: {manifest}')
         else:
-            manifest = next((p for p in (ten.LOCAL_MANIFEST, Path(labs[0]['manifest'])) if p.is_file()), None)
+            manifest = next((p.resolve() for p in (ten.LOCAL_MANIFEST, Path(labs[0]['manifest'])) if p.is_file()), None)
             if manifest is None:
                 self.skipTest('Set REFLECTION_AIME_MANIFEST to the pinned AIME 2024/2025 dev manifest')
         items = ten.fixture_items(manifest)  # Verifies both cohort hashes and the manifest pin.

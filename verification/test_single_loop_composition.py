@@ -438,8 +438,7 @@ class MethodBindingTest(unittest.TestCase):
                      'split_roles': {k: v for k, v in math['split_roles'].items() if k != 'test'}}
         for name, options, lab, slot in (
                 ('meta_rsi', rule, math, 'meta_rsi'),
-                ('meta_rsi', model, model_lab, 'meta_rsi_model'),
-                ('meta_rsi_model', model, model_lab, 'meta_rsi_model')):
+                ('meta_rsi', model, model_lab, 'meta_rsi_model')):
             with self.subTest(name=name, slot=slot):
                 modules = self.modules('method', options, lab, name)
                 self.assertIs(modules.controller_catalog['current'], modules.controller_catalog[slot])
@@ -447,9 +446,9 @@ class MethodBindingTest(unittest.TestCase):
                 self.assertEqual(identity['method'], name)
                 restored = Registry.reconstruct(modules.registration.configuration())
                 self.assertEqual(restored.configuration(), modules.configuration())
-        # The legacy name must keep its model validator even when given a rule preset.
-        with self.assertRaisesRegex(ValueError, 'Model-driven MetaRSI requires'):
-            self.modules('method', rule, math, 'meta_rsi_model')
+        # meta_rsi is the only method name; the model-driven Controller is not a method of its own.
+        with self.assertRaisesRegex(ValueError, 'Unknown host method'):
+            self.modules('method', model, model_lab, 'meta_rsi_model')
 
     def test_adoption_rechecks_against_the_live_labs(self):
         bad, math = self.options(overlap=True)
@@ -469,7 +468,7 @@ class MethodBindingTest(unittest.TestCase):
         math.update(model_driven=True, aime={}, paper_kernel={'min_gain': 0.1})
         controller = {'campaign': {'track': 'adaptive'}, 'paper_kernel': True,
                       'warmup': 0, 'steps': 2, 'min_delta': 0.2}
-        for style, name in (('method', 'meta_rsi'), ('method', 'meta_rsi_model'), ('pair', 'meta_rsi_model')):
+        for style, name in (('method', 'meta_rsi'), ('pair', 'meta_rsi_model')):
             with self.subTest(style=style, name=name), TemporaryDirectory() as temp:
                 cfg = ApplicationConfig('release gate', Path(temp) / 'invalid', {}, {})
                 with self.assertRaisesRegex(ValueError, 'weaker than the controller margin'):

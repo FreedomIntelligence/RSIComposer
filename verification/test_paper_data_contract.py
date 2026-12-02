@@ -29,7 +29,7 @@ class PaperDataTests(unittest.TestCase):
     def launch(self, *, exclusion=None):
         raw = json.loads(PRESET.read_text())
         selection = raw.pop('framework')
-        method = selection['method']; method['name'] = 'meta_rsi_model'
+        method = selection['method']; method['name'] = 'meta_rsi'
         controller = method['config']['controller']
         method['config']['controller'] = {'steps': 2, 'warmup': 0, 'paper_kernel': True, 'campaign': controller['campaign']}
         lab = method['config']['labs']['math']

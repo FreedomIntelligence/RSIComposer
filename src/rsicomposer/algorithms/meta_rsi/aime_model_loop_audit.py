@@ -18,7 +18,6 @@ from .aime_wide_loop_audit import _check_launch_method, _read_candidate, _traini
 from .controller import NAME as METHOD_NAME
 from .engine import digest, read_checkpoint
 from .lab import MetaRSILab, validate_config as validate_lab_config
-from .model_controller import NAME as LEGACY_MODEL_METHOD
 from .model_policy import OPERATORS, PROFILES
 
 
@@ -81,7 +80,7 @@ def _checked_config(run, config):
     options = method['config']
     lab = options['labs']['math']
     roles = lab['split_roles']
-    if (method['name'] not in (METHOD_NAME, LEGACY_MODEL_METHOD)
+    if (method['name'] != METHOD_NAME
             or Path(launch['data_dir']).expanduser().resolve() != run.resolve()
             or set(options['labs']) != {'math', 'reflect'} or lab.get('model_driven') is not True
             or set(roles) != {'train', 'search', 'validation'} or len(set(roles.values())) != 3

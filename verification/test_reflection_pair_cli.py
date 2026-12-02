@@ -48,7 +48,7 @@ class ReflectionPairCLITest(unittest.TestCase):
         options = config['framework']['controller']['config']
         seed = options['initial_instruction']
         calls = []
-        manifest = Path(os.environ.get('REFLECTION_AIME_MANIFEST', options['trial_lab']['manifest']))
+        manifest = Path(os.environ.get('REFLECTION_AIME_MANIFEST', options['trial_lab']['manifest'])).resolve()
         if not manifest.is_file():
             self.skipTest('Set REFLECTION_AIME_MANIFEST to the prepared AIME 2024/2025 manifest')
         items = fixture_items(manifest)

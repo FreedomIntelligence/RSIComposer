@@ -30,4 +30,4 @@ def register(registry):
                 return model.factory(config)
         return rule.factory(config)
 
-    registry.register_method(NAME, MethodDefinition(build, VERSION), legacy_names={MODEL_NAME: model})
+    registry.register_method(NAME, MethodDefinition(build, VERSION))

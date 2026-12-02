@@ -149,7 +149,7 @@ class ReflectionTenCLITest(unittest.TestCase):
             manifest = Path(supplied).resolve()
             self.assertTrue(manifest.is_file(), f'REFLECTION_AIME_MANIFEST does not exist: {manifest}')
         else:
-            manifest = next((p for p in (LOCAL_MANIFEST, Path(options['trial_lab']['manifest'])) if p.is_file()), None)
+            manifest = next((p.resolve() for p in (LOCAL_MANIFEST, Path(options['trial_lab']['manifest'])) if p.is_file()), None)
             if manifest is None:
                 self.skipTest('Set REFLECTION_AIME_MANIFEST to the prepared AIME 2024/2025 dev manifest')
         items = fixture_items(manifest)  # Verifies the pinned manifest and both cohort digests.

@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from rsicomposer.api import Application, ApplicationConfig, Registry
 from rsicomposer.algorithms.meta_rsi.engine import FixtureEngine, digest, read_checkpoint
-from rsicomposer.algorithms.meta_rsi.model_controller import NAME
+from rsicomposer.algorithms.meta_rsi.controller import NAME
 from rsicomposer.algorithms.meta_rsi.model_policy import PolicyRequest
 from rsicomposer.runtime.storage.codec import decode
 

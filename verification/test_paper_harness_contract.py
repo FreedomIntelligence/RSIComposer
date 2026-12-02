@@ -25,7 +25,7 @@ class PaperHarnessContract(unittest.TestCase):
         config = json.loads(PRESET.read_text())
         selection = config.pop('framework')
         method = selection['method']
-        method['name'] = 'meta_rsi_model'
+        method['name'] = 'meta_rsi'
         program = (
             ('harness', 'data', 'model', 'harness') if reconcile else ('harness',) * (2 if historical else 1)
         )

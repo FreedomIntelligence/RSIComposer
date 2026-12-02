@@ -21,7 +21,7 @@ class PaperReleaseTests(unittest.TestCase):
         raw = json.loads(PRESET.read_text())
         framework = raw.pop('framework')
         method = framework['method']
-        method['name'] = 'meta_rsi_model'
+        method['name'] = 'meta_rsi'
         config = method['config']
         config['controller'] = {'warmup': 0, 'steps': 2, 'campaign': config['controller']['campaign'],
                                 'paper_kernel': True}

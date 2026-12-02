@@ -32,13 +32,12 @@ class AimeMethodAuditTest(unittest.TestCase):
     def test_terminal_and_committed_reports_keep_the_selected_name(self):
         with TemporaryDirectory() as directory:
             path = Path(directory) / 'launch.json'
-            for name, other in (('meta_rsi', 'meta_rsi_model'), ('meta_rsi_model', 'meta_rsi')):
+            for name in ('meta_rsi',):
                 with self.subTest(name=name):
                     run = Path(directory) / name
                     launch = model_config(run)
                     method = launch['framework']['method']
-                    self.assertEqual(method['name'], 'meta_rsi')
-                    method['name'] = name
+                    self.assertEqual(method['name'], name)
                     path.write_text(json.dumps(launch))
                     proc = subprocess.run([sys.executable, '-B', '-m', 'rsicomposer', 'run', '--config', str(path),
                         '--durable', '--no-monitor', '--max-decision-steps', '1'], cwd=directory, capture_output=True,
@@ -48,11 +47,11 @@ class AimeMethodAuditTest(unittest.TestCase):
                     self.assertEqual(model_audit.report_progress(run, path)['committed']['provenance']['method'], name)
                     changed = deepcopy(launch)
                     changed['framework']['method']['config']['labs']['math']['max_concurrent'] = 2
-                    method['name'] = other
-                    for mismatch in (launch, changed):
+                    method['name'] = 'meta_rsi_model'
+                    for mismatch, reason in ((changed, 'launch name and config'), (launch, 'model-driven MetaRSI')):
                         path.write_text(json.dumps(mismatch))
                         for audit in (model_audit.report, model_audit.report_progress):
-                            with self.assertRaisesRegex(ValueError, 'launch name and config'):
+                            with self.assertRaisesRegex(ValueError, reason):
                                 audit(run, path)
 
     def test_model_mode_and_development_only_gates(self):
@@ -70,7 +69,7 @@ class AimeMethodAuditTest(unittest.TestCase):
             self.assertIsNone(model_audit.report_progress(run, path)['committed'])
             with self.assertRaisesRegex(ValueError, 'rule-driven'):
                 aime_wide_loop_audit.report_progress(run, path)
-            for name, mode in (('meta_rsi', False), ('meta_rsi', 1), ('meta_rsi_model', False), ('other', True)):
+            for name, mode in (('meta_rsi', False), ('meta_rsi', 1), ('meta_rsi_model', True), ('other', True)):
                 with self.subTest(name=name, mode=mode):
                     method['name'], lab['model_driven'] = name, mode
                     path.write_text(json.dumps(launch))
