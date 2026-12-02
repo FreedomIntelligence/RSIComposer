@@ -86,7 +86,7 @@ def main():
         (bundle / 'provenance.json').write_text(json.dumps({'paper_data_exclusion_sha256': sha256(index).hexdigest(),
             'manifests': {'manifest.json': sha256((bundle / 'manifest.json').read_bytes()).hexdigest()}}))
         paper = build_config(bundle=bundle, model=base, run=root / 'paper', paper_kernel=True)['framework']['method']
-        assert paper['name'] == 'meta_rsi_model' and paper['config']['controller']['paper_kernel'] is True
+        assert paper['name'] == 'meta_rsi' and paper['config']['controller']['paper_kernel'] is True
         assert 'test' in paper['config']['labs']['math']['split_roles'] and 'trial_lab' not in paper['config']['controller']
     print('Installed CLI wheel: durable run/resume, MetaRSI adoption and cold-start AIME configuration passed')
 
