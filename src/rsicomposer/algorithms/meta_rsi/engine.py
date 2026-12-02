@@ -15,6 +15,9 @@ from rsicomposer.runtime.storage.files import atomic_write, sync_directory, sync
 OPERATIONS = {'+': add, '-': sub, '*': mul}
 EXPRESSION = re.compile(r'Compute ([0-9]{1,6}) ([+*-]) ([0-9]{1,6})\.')
 ADAPTER_FILES = ('adapter_config.json', 'adapter_model.safetensors')
+# The one decode for structured decisions: greedy, thinking off, at most this many new tokens.
+POLICY_DECODE = 'same-pinned-target-greedy-no-thinking-768-v1'
+POLICY_MAX_NEW_TOKENS = 768
 
 
 def digest(value):
@@ -95,7 +98,8 @@ class TransformersEngine:
 
     def generate_policy(self, messages, *, checkpoint, round_number):
         # Same pinned target and adapter, with a grammar-friendly decode distinct from blind reasoning.
-        worker = HostedLoRAEngine(dict(self.backend.config, enable_thinking=False, max_new_tokens=768))
+        worker = HostedLoRAEngine(dict(self.backend.config, enable_thinking=False,
+                                       max_new_tokens=POLICY_MAX_NEW_TOKENS))
         worker.resources, worker.executor = self.backend.resources, self.backend.executor
         return worker.generate(self.base, [{'prompt': messages}], 1, round_number, False,
                                adapter=checkpoint, temperature=0.)

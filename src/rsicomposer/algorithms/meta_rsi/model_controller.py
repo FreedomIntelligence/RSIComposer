@@ -1,13 +1,14 @@
 """Model-authored MetaRSI decisions; the Host owns scoring and activation."""
 from copy import deepcopy
+from dataclasses import asdict, replace
 import json
 from itertools import permutations
 from time import monotonic
 
-from rsicomposer.api import ExecutionStatus
+from rsicomposer.api import ExecutionStatus, GenerationRequest, ModelRef
 
 from .controller import MetaRSIController, OPERATORS, _hash, validate_config
-from .engine import digest
+from .engine import POLICY_DECODE, POLICY_MAX_NEW_TOKENS, digest
 
 NAME = 'meta_rsi_model'
 
@@ -48,17 +49,30 @@ class ModelMetaRSIController(MetaRSIController):
         self.paper_kernel = config.get('paper_kernel', False)
         self.config = deepcopy(config)
         self.scheduler = _scheduler(config)
+        # admitted: adapters the Host admitted for decision calls, by the Lab's model ID. released: the latest
+        # release claim put to the Lab's `confirm_release` gate, and whether the Lab confirmed it (paper kernel).
         self.s.update(staged=None, operator_policies=seed_operators(self.profiles), policy_log=[],
                       last_released=None, declined_route=None, rewritten=[], rewrite_operator=None,
                       program=[], program_invalidations=[], program_stop=None, vertical_directive=None,
-                      capability_epoch=0)
+                      capability_epoch=0, admitted={}, released=None)
 
     def required_operations(self):
-        return (*super().required_operations(), 'math.policy', 'reflect.build_candidate',
-                *(('math.compare',) if self.paper_kernel else ()))
+        return (*super().required_operations(), 'reflect.build_candidate',
+                *(('math.compare', 'math.confirm_release') if self.paper_kernel else ()))
 
     def required_lab_bindings(self):
-        return {'math': {'operation_mode': 'paper_kernel' if self.paper_kernel else 'model', 'min_delta': self.margin}}
+        # The Math Lab must serve the exact model this Controller will call for its decisions.
+        model = self.context.roles.get('decision_maker')
+        return {'math': {'operation_mode': 'paper_kernel' if self.paper_kernel else 'model', 'min_delta': self.margin,
+                         'decision_model': asdict(model) if model is not None else None}}
+
+    def _record_candidate(self, payload):
+        ident = super()._record_candidate(payload)
+        model = payload.get('model')
+        if 'model' not in payload or (model is not None and (not isinstance(model, str) or not model)):
+            raise ValueError('Lab did not state which weights the candidate holds')
+        self.s['candidate_data'][ident]['model'] = model
+        return ident
 
     def _open_term(self, index):
         super()._open_term(index)
@@ -138,15 +152,85 @@ class ModelMetaRSIController(MetaRSIController):
         s = self.s
         return self.scheduler['operator_budget'] - (s['spent'] - s['term']['spent_at_start'])
 
-    def _request_policy(self, phase, request):
+    @staticmethod
+    def _release_claim(candidate, request):
+        """What a scheduler review says about the term release; the Lab confirms it or the review is refused."""
+        return {'term': request['evidence'].get('term'), 'candidate': candidate,
+                'decision': request['evidence'].get('term_release'), 'incumbent': request['contract']['incumbent_id']}
+
+    def _actor(self, phase, args):
+        """The candidate whose weights author this decision, or None when the request must be refused."""
+        s = self.s
+        if not (self.paper_kernel and phase == 'model_meta'):
+            return s['current']
+        # The meta-review reads the released state, but its own parameters (psi) never change: the seed
+        # authors it, and only once the Lab has confirmed this exact claim about its release.
+        released = s['released']
+        if (released is None or not released['confirmed']
+                or released['claim'] != self._release_claim(args['candidate'], args['request'])):
+            return None
+        return s['initial']
+
+    def _request_policy(self, window, phase, request):
+        """Author one decision with the model under improvement and act on it.
+
+        The acting weights are the working candidate's, as the Lab reported them.
+        An adapter is admitted by the Host once, the first time it has to act;
+        that request is the returned Decision and this call is made again after it.
+        A decide() repeated before its checkpoint repeats the model call; the
+        decode is greedy and the log takes one record per request.
+        """
+        from .model_policy import PolicyRequest, run_policy
+        s = self.s
+        ledger = None
         if self.paper_kernel and phase in ('model_vertical', 'model_meta'):
-            ledger = self.s['term']['phase_ledger']['vertical' if phase == 'model_vertical' else 'meta']
+            ledger = s['term']['phase_ledger']['vertical' if phase == 'model_vertical' else 'meta']
             if ledger['spent'] >= ledger['limit']:
                 raise ValueError('MetaRSI policy phase budget exhausted')
+        args = {'candidate': s['current'], 'round': s['spent'], 'request': request.wire()}
+        audit = {'term': s['term']['index'], 'round': s['spent'], 'phase': phase, 'candidate': args['candidate']}
+        outcome = {'accepted': False, 'reason': 'operation_failed'}
+        actor = self._actor(phase, args)
+        if actor is None:
+            audit['error'] = 'Scheduler review requires the actual released candidate'
+        else:
+            base, weights = self.context.roles['decision_maker'], s['candidate_data'][actor]['model']
+            if weights is not None and weights not in s['admitted']:
+                return self._send('admit_model', 'host.admit_model', lab='math', model=weights, role='decision_maker')
+            model = base if weights is None else ModelRef(**s['admitted'][weights])
+            audit.update(actor_candidate_id=actor, model=asdict(model), decode=POLICY_DECODE,
+                         request_sha256=digest(args))
+            if any(row.get('request_sha256') == audit['request_sha256'] for row in s['policy_log']):
+                raise ValueError('MetaRSI already recorded a decision for this exact request')
+            checked = PolicyRequest.from_wire(args['request'])
+            messages = checked.messages()
+            if self.paper_kernel:
+                from .kernel_evidence import operator_card
+                messages[0]['content'] += '\nHost operator contracts: ' + json.dumps(
+                    [operator_card(op).wire() for op in OPERATORS], sort_keys=True)
+            started = monotonic()
+            response = self.context.models.generate(GenerationRequest(
+                'decision_maker', model, '', messages=tuple(messages), max_output_tokens=POLICY_MAX_NEW_TOKENS,
+                temperature=0., seed=args['round'], enable_thinking=False)).text
+            elapsed = max(0., monotonic() - started)
+            outcome = run_policy(checked, response)
+            if outcome.get('accepted') is True and run_policy(checked, json.dumps(outcome['proposal'])) != outcome:
+                raise ValueError('MetaRSI decision did not survive strict policy revalidation')
+            audit['response_sha256'] = digest(response)
+            if self.paper_kernel:
+                # The Controller's own decision calls enter the same cost ledger as the term's Lab calls.
+                if ledger is not None:
+                    ledger['seconds'] += elapsed
+                s['term']['task_operations'].append({'operation': 'models.generate', 'phase': phase,
+                    'elapsed_seconds': elapsed, 'subsplit': None, 'evaluated_items': 0,
+                    'input_tokens_reported_samples': 0, 'output_tokens_reported_samples': 0,
+                    'input_tokens': None, 'output_tokens': None})
+        if ledger is not None:
             ledger['spent'] += 1
             if phase == 'model_meta':
-                self.s['terms'][-1]['phase_ledger'] = deepcopy(self.s['term']['phase_ledger'])
-        return self._send(phase, 'math.policy', candidate=self.s['current'], round=self.s['spent'], request=request.wire())
+                s['terms'][-1]['phase_ledger'] = deepcopy(s['term']['phase_ledger'])
+        action = self._model_decision(phase, audit, outcome)
+        return action if action is not None else self._advance_campaign(window)
 
     def _close_term(self):
         s = self.s
@@ -163,7 +247,12 @@ class ModelMetaRSIController(MetaRSIController):
         s, term = self.s, self.s['term']
         if term['stage'] == 'cross_term':
             if not term.get('meta_reviewed'):
-                return self._request_policy('model_meta', self._schedule_request())
+                request = self._schedule_request()
+                if self.paper_kernel:
+                    claim = self._release_claim(s['current'], request.wire())
+                    if s['released'] is None or s['released']['claim'] != claim:
+                        return self._send('confirm_release', 'math.confirm_release', **claim)
+                return self._request_policy(window, 'model_meta', request)
             if term['index'] == self.campaign['terms']:
                 s['phase'] = 'done'
                 return self.decide(window)
@@ -175,7 +264,7 @@ class ModelMetaRSIController(MetaRSIController):
             return self._close_term()
         if s['rewrite_operator'] is not None:
             op = s['rewrite_operator']
-            return self._request_policy('model_vertical', compile_operator_request(
+            return self._request_policy(window, 'model_vertical', compile_operator_request(
                 op, s['operator_policies'][op], evidence=self._evidence(operator=op if self.paper_kernel else None),
                 **({'original': True, 'directive': s['vertical_directive'], 'incumbent_id': s['current']}
                    if self.paper_kernel else {})))
@@ -200,7 +289,7 @@ class ModelMetaRSIController(MetaRSIController):
         rewrite = [op for op in self.scheduler['order'] if self.paper_kernel or op not in s['rewritten']]
         if self.paper_kernel and term['phase_ledger']['vertical']['spent'] >= term['phase_ledger']['vertical']['limit']:
             rewrite = []
-        return self._request_policy('model_route', compile_route_request(legal, rewrite_operators=rewrite,
+        return self._request_policy(window, 'model_route', compile_route_request(legal, rewrite_operators=rewrite,
                                     allow_stop=True, evidence=self._evidence(),
                                     operator_policies=s['operator_policies'], scheduler=self.scheduler,
                                     program_operators=OPERATORS, max_program_steps=self._remaining(),
@@ -221,26 +310,8 @@ class ModelMetaRSIController(MetaRSIController):
                               'transition_guidance': self.scheduler['transition_guidance']}
                              if self.paper_kernel else {}))
 
-    def _model_decision(self, pending, receipt):
-        from .model_policy import PolicyRequest, run_policy
-        phase, args, s = pending['phase'], pending['args'], self.s
-        outcome = {'accepted': False, 'reason': 'operation_failed'}
-        audit = {'term': s['term']['index'], 'round': s['spent'], 'phase': phase, 'candidate': args['candidate']}
-        if receipt.status == ExecutionStatus.COMPLETED:
-            report = receipt.data
-            if report.get('candidate_id') != args['candidate'] or report.get('request_sha256') != digest(args):
-                raise ValueError('MetaRSI actor receipt did not match the Host-issued request')
-            if self.paper_kernel:
-                expected_actor = s['initial'] if phase == 'model_meta' else args['candidate']
-                if report.get('actor_candidate_id') != expected_actor:
-                    raise ValueError('MetaRSI actor receipt did not match the bound role model')
-                audit['actor_candidate_id'] = expected_actor
-            outcome = report['outcome']
-            audit.update(request_sha256=report['request_sha256'], response_sha256=report['response_sha256'])
-            if outcome.get('accepted') is True:
-                check = run_policy(PolicyRequest.from_wire(args['request']), json.dumps(outcome['proposal']))
-                if check != outcome:
-                    raise ValueError('MetaRSI receipt did not survive strict policy revalidation')
+    def _model_decision(self, phase, audit, outcome):
+        s = self.s
         audit['outcome'] = deepcopy(outcome)
         s['policy_log'].append(audit)
         proposal = outcome.get('proposal') if outcome.get('accepted') is True else None
@@ -304,12 +375,11 @@ class ModelMetaRSIController(MetaRSIController):
     def _consume(self, pending, receipt):
         phase, args, s = pending['phase'], pending['args'], self.s
         if self.paper_kernel and s['term'] and 'issued_at' in pending:
-            # All in-term calls, including policy and paired selection, use one cost ledger.
+            # All in-term Lab calls, including paired selection, use one cost ledger.
             pending = dict(pending)
             elapsed = max(0., monotonic() - pending.pop('issued_at'))
-            axis = {'model_vertical': 'vertical', 'model_meta': 'meta'}.get(phase)
-            if axis is None and phase in ('propose', 'search', 'validation', 'paired_selection', 'diagnose'):
-                axis = 'horizontal'
+            axis = 'meta' if phase == 'confirm_release' else 'horizontal' if phase in (
+                'propose', 'search', 'validation', 'paired_selection', 'diagnose') else None
             if axis is not None:
                 s['term']['phase_ledger'][axis]['seconds'] += elapsed
             metrics = receipt.data.get('execution_metrics', {})
@@ -318,8 +388,22 @@ class ModelMetaRSIController(MetaRSIController):
                 phase in ('search', 'validation') and receipt.status == ExecutionStatus.COMPLETED else 0,
                 **{key: metrics.get(key, 0 if key.endswith('_samples') else None) for key in
                    ('input_tokens_reported_samples', 'output_tokens_reported_samples', 'input_tokens', 'output_tokens')}})
-        if phase in ('model_route', 'model_vertical', 'model_meta'):
-            return self._model_decision(pending, receipt)
+        if phase == 'confirm_release':
+            # A failed receipt is the Lab's refusal: the review is then recorded as rejected and no model is called.
+            confirmed = receipt.status == ExecutionStatus.COMPLETED
+            if confirmed and (receipt.data.get('candidate_id') != args['candidate']
+                              or receipt.data.get('actor_candidate_id') != s['initial']):
+                raise ValueError('MetaRSI release confirmation did not match the request or the seed model')
+            s['released'] = {'claim': deepcopy(args), 'confirmed': confirmed}
+            s['phase'] = 'advance'
+            return None
+        if phase == 'admit_model' and receipt.status == ExecutionStatus.COMPLETED:
+            base, granted = self.context.roles['decision_maker'], receipt.data
+            if granted['role'] != 'decision_maker' or granted['model'] != asdict(replace(base, revision=args['model'])):
+                raise ValueError('Host admitted a different model than the adapter the Lab reported')
+            s['admitted'][args['model']] = deepcopy(granted['model'])
+            s['phase'] = 'advance'
+            return None
         if phase == 'propose' and receipt.status != ExecutionStatus.COMPLETED:
             s['attempts'].append({'operator': args['operator'], 'profile': args['profile'], 'parent': args['parent'],
                 'candidate': None, 'data_count': 0, 'training_performed': False, 'selected': False,
@@ -419,6 +503,7 @@ class ModelMetaRSIController(MetaRSIController):
 
     def report(self):
         return {**super().report(), 'last_released': self.s['last_released'],
-                'policy_decisions': deepcopy(self.s['policy_log']), 'scheduler': deepcopy(self.scheduler),
+                'policy_decisions': deepcopy(self.s['policy_log']), 'admitted_models': sorted(self.s['admitted']),
+                'scheduler': deepcopy(self.scheduler),
                 'program_invalidations': deepcopy(self.s['program_invalidations']),
                 'operator_policies': deepcopy(self.s['operator_policies'])}

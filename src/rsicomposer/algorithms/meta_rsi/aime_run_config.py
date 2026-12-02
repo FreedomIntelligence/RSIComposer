@@ -11,6 +11,21 @@ from .lab import validate_config as validate_lab
 
 ARMS = ('adaptive', 'frozen', 'reference', 'data', 'prompt', 'model-after-data', 'fixed-order',
          'uniform-admissible', 'diagnostic-router')
+ENGINE_BACKEND = 'math_engine'
+
+
+def decision_model_config(lab):
+    """The run-config entries a model-driven run needs for its decision calls.
+
+    The Controller calls the model under improvement through the host, and the
+    Math Lab serves that model from its own engine: a backend of kind `lab`,
+    and `roles.decision_maker` bound to it. The role's revision names the base
+    weights; the host admits each trained adapter as a further revision.
+    """
+    from .engine import FixtureEngine
+    model = Path(lab['base_model']).name if lab.get('engine', 'fixture') == 'transformers' else FixtureEngine.name
+    return {'backends': {ENGINE_BACKEND: {'kind': 'lab'}},
+            'roles': {'decision_maker': {'backend_id': ENGINE_BACKEND, 'model_id': model, 'revision': 'base'}}}
 
 
 def model_driven_config(config, *, paper_kernel=False, steps=4):
@@ -25,9 +40,17 @@ def model_driven_config(config, *, paper_kernel=False, steps=4):
     method['name'] = METHOD_NAME
     options = method['config']
     old, lab = options['controller'], options['labs']['math']
+    # Per proposal at most six steps (propose, search, validation, compare, diagnose and one host.admit_model for
+    # a newly selected adapter) and per term the release, its confirmation and an adoption; decision calls run
+    # inside decide() and cost none.
     config['max_decision_steps'] = (max(100, old['campaign']['terms'] * (12 * steps + 16))
                                     if 'test' in lab['split_roles'] else 100)
     lab['model_driven'] = True
+    for section, entries in decision_model_config(lab).items():
+        for name in config.get(section, {}).keys() & entries.keys():
+            raise ValueError(f'The config already defines `{section}.{name}`; a model-driven run binds it to the '
+                             'engine that the Math Lab serves')
+        config[section] = {**config.get(section, {}), **entries}
     options['controller'] = {'warmup': 0, 'steps': steps, 'campaign': old['campaign'], 'scheduler': seed_scheduler(
         old['order'], operator_budget=steps, evidence='ledger',
         diagnostics=('candidate_validation' if paper_kernel else

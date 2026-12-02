@@ -11,6 +11,7 @@ from rsicomposer.api import Application, ApplicationConfig, MathAttempt, Operati
 from rsicomposer.algorithms.meta_rsi import aime_synthesis as screen
 from rsicomposer.algorithms.meta_rsi.aime_curriculum import derive_subset_residue_certificate, render_subset_residue_completion
 from rsicomposer.algorithms.meta_rsi.aime_domain_policy import AUTHORED, FAMILY, materialize_authored, materialize_task, quality_approved, solve_contract
+from rsicomposer.algorithms.meta_rsi.aime_run_config import decision_model_config
 from rsicomposer.algorithms.meta_rsi.engine import FixtureEngine, digest
 
 
@@ -38,7 +39,8 @@ class PaperDataTests(unittest.TestCase):
         if exclusion is not None:
             path = self.root/'private.json'; payload = json.dumps(exclusion).encode(); path.write_bytes(payload)
             lab['paper_data_exclusion'] = {'file': str(path), 'sha256': sha256(payload).hexdigest()}
-        cfg = ApplicationConfig.from_dict({**raw, 'data_dir': str(self.root/'run')}, base_dir=PRESET.parent)
+        cfg = ApplicationConfig.from_dict({**raw, **decision_model_config(lab), 'data_dir': str(self.root/'run')},
+                                          base_dir=PRESET.parent)
         app = self.enterContext(Application(cfg, modules=Registry().build(selection)))
         lab = app.assembly.lab_execution._labs['math']
         lab.execute(OperationCall('seed', {}))

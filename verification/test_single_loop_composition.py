@@ -10,6 +10,7 @@ from rsicomposer.api import (ActionPermissions, Application, ApplicationConfig, 
                              ControllerDefinition, ControllerVersion, Decision, LocalSnapshotCapture,
                              MethodDefinition, OperationCall, OperationResult, OperationSpec, Registry, restore_snapshot,
                              save_controller_version)
+from rsicomposer.algorithms.meta_rsi.aime_run_config import decision_model_config
 from rsicomposer.nested_worker import _build_modules
 from rsicomposer.runtime.evidence.retrieval import BasicEvidenceRepository
 from rsicomposer.runtime.evidence.storage import InMemoryExperienceStore
@@ -470,7 +471,8 @@ class MethodBindingTest(unittest.TestCase):
                       'warmup': 0, 'steps': 2, 'min_delta': 0.2}
         for style, name in (('method', 'meta_rsi'), ('pair', 'meta_rsi_model')):
             with self.subTest(style=style, name=name), TemporaryDirectory() as temp:
-                cfg = ApplicationConfig('release gate', Path(temp) / 'invalid', {}, {})
+                cfg = ApplicationConfig.from_dict({'objective': 'release gate', 'data_dir': 'invalid',
+                                                   **decision_model_config(math)}, base_dir=Path(temp))
                 with self.assertRaisesRegex(ValueError, 'weaker than the controller margin'):
                     with Application(cfg, modules=self.modules(style, controller, math, name)):
                         self.fail('Weak release bound')

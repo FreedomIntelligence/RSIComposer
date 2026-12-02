@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 from rsicomposer.api import Application, ApplicationConfig, Registry
 from rsicomposer.algorithms.meta_rsi import paper_harness as harness
+from rsicomposer.algorithms.meta_rsi.aime_run_config import decision_model_config
 from rsicomposer.algorithms.meta_rsi.engine import FixtureEngine
 
 
@@ -133,7 +134,8 @@ class PaperHarnessContract(unittest.TestCase):
             TemporaryDirectory() as root,
             patch.object(FixtureEngine, 'generate', autospec=True, side_effect=generate),
         ):
-            app_config = ApplicationConfig.from_dict({**config, 'data_dir': root}, base_dir=PRESET.parent)
+            app_config = ApplicationConfig.from_dict({**config, **decision_model_config(lab), 'data_dir': root},
+                                                     base_dir=PRESET.parent)
             with Application(app_config, modules=Registry().build(selection)) as app:
                 result = app.run(wait_for_jobs=True)
                 report = app.controller_report()

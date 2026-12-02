@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import unittest
 
 from rsicomposer.api import Application, ApplicationConfig, ArtifactRef, ControllerVersion, Registry
+from rsicomposer.algorithms.meta_rsi.aime_run_config import decision_model_config
 from rsicomposer.algorithms.meta_rsi.engine import digest
 from rsicomposer.algorithms.meta_rsi.evidence import trial_score
 from rsicomposer.algorithms.meta_rsi.lab import MetaRSILab
@@ -186,7 +187,9 @@ class TrialInputTests(unittest.TestCase):
                         'config': controller}, 'labs': {'math': {'name': 'meta_rsi', 'config': lab},
                                                        'reflect': {'name': 'self_reflection'}}})
                     root = self.root / (controller_mode + '-' + lab_mode)
-                    cfg = ApplicationConfig('operation mode', root, {}, {})
+                    # Only a model-driven Lab serves the decision model; rule-based scheduling declares no backend.
+                    cfg = ApplicationConfig.from_dict({'objective': 'operation mode', 'data_dir': str(root), **(
+                        decision_model_config(lab) if lab_mode != 'rule' else {})}, base_dir=root)
                     if controller_mode != lab_mode:
                         with self.assertRaisesRegex(ValueError, 'operation modes differ'), Application(cfg, modules=modules):
                             self.fail('Mismatched operation signatures were admitted')

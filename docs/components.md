@@ -40,6 +40,10 @@ The [reusable Math Lab](#labs) evaluates a fixed actor and does not train it.
 
 `meta_rsi` uses rule-based scheduling by default. Set
 `framework.method.config.labs.math.model_driven = true` for model-authored scheduling.
+The Controller then calls the model under improvement itself, on a `lab` backend
+that the Math Lab serves, so the run config also declares that backend and
+`roles.decision_maker`; see the
+[MetaRSI guide](../src/rsicomposer/algorithms/meta_rsi/README.md#model-driven-decision-calls).
 
 A preset is a starting configuration, not a verified reproduction. Datasets are
 not included; prepare the files that each preset names. A dash in the Guide

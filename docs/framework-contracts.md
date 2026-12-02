@@ -64,7 +64,8 @@ each component must implement. Import public types from `rsicomposer.api`.
   when a custom adapter restores the Lab last. A direct
   provider implements `validate_bindings(requirements)` to route these checks.
   The Policy receives neither a live Lab nor its private data. MetaRSI uses this
-  port for matched training data, independent development cohorts and release thresholds.
+  port for matched training data, independent development cohorts, release thresholds
+  and the decision model that its Lab serves.
 - A Lab that trains models can implement `export_model(model_id) -> TrainingResult`.
   `model_id` is the Lab's own name for a model it produced, such as the `model`
   in its training receipt; `candidate.affected_roles` states which model roles

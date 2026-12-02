@@ -1,24 +1,25 @@
 """MetaRSI domain-agent operators over frozen math cohorts and verified rollouts."""
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, replace
 import json
 import math
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from threading import RLock
+from threading import Lock, RLock
 from unicodedata import normalize
 
 from rsicomposer.api import (
-    MathAttempt, MathLab, ModelRef, OperationCall, OperationResult, OperationSpec, json_bytes, reject_unknown_options)
+    Candidate, GenerationResponse, LabToolError, MathAttempt, MathLab, ModelRef, ModelTransportError, OperationCall,
+    OperationResult, OperationSpec, TrainingResult, json_bytes, reject_unknown_options)
 from rsicomposer.labs.math.tasks import load_splits
 from rsicomposer.loops.contracts.domain_agent import DomainAgentSpec, runtime_identity
-from rsicomposer.loops.contracts.execution import LabToolError
 from rsicomposer.loops.contracts.profiles import SPLIT_ROLES
 from rsicomposer.runtime.storage.files import atomic_write
 
 from . import aime, aime_synthesis
 from .engine import (
-    FixtureEngine, TransformersEngine, digest, fit_checkpoint, inherit_checkpoint, model_identity, model_stamp, read_checkpoint,
+    POLICY_MAX_NEW_TOKENS, FixtureEngine, TransformersEngine, digest, fit_checkpoint, inherit_checkpoint, model_identity,
+    model_stamp, read_checkpoint,
 )
 from .trial_inputs import mounted_inputs, validate_inputs, validate_seed_id
 
@@ -219,6 +220,77 @@ class _Runtime:
         return [answers[0] for answers in self.lab._generate(domain_agent, problems, count=1)]
 
 
+class _ServedEngine:
+    """Serve the Lab's own weights to the Host model service: the base, or an adapter the Host activated.
+
+    The Host calls this from Controller decisions and checkpoint boundaries, outside
+    the Lab's operation lock, so it keeps its own lock and never takes the Lab's. A
+    call reads only published, immutable files and runs the engine. The hosted LoRA
+    engine loads the base and the adapter in a fresh leased worker for every
+    generation, so activation only registers a revision: nothing is loaded ahead.
+    """
+
+    def __init__(self, lab, base):
+        self._lab, self.base = lab, base
+        self._lock = Lock()
+        self._held, self._active = {}, set()
+
+    def hold(self, model, data):
+        """Record an adapter of a published candidate. Candidates that share weights share one entry."""
+        with self._lock:
+            if model['checkpoint'] not in self._held:
+                self._held[model['checkpoint']] = {'harness': self._lab._seed['harness'], 'data': deepcopy(data),
+                                                   'model': deepcopy(model)}
+
+    def held(self, revision):
+        with self._lock:
+            return self._held.get(revision)
+
+    def forget(self):
+        """Lab state was replaced: serve only what the restored candidates hold and the Host activates again."""
+        with self._lock:
+            self._held.clear()
+            self._active.clear()
+
+    def validate_activation_route(self, base, model, *, prepared):
+        with self._lock:
+            known = model.revision in (self._active if prepared else self._held)
+        if base != self.base or replace(model, revision=base.revision) != base:
+            raise ValueError(f'the MetaRSI Lab serves only adapters of {self.base.model_id!r} on backend '
+                             f'{self.base.backend_id!r}')
+        if not known:
+            raise ValueError(f'the MetaRSI Lab has not activated revision {model.revision!r}' if prepared else
+                             f'the MetaRSI Lab holds no adapter {model.revision!r}')
+
+    def activate(self, result, *, idempotency_key):
+        self.validate_activation_route(result.base, result.model, prepared=False)
+        with self._lock:
+            self._active.add(result.model.revision)
+        return result.model
+
+    def generate(self, request):
+        model = request.model
+        if replace(model, revision=self.base.revision) != self.base:
+            raise ModelTransportError(f'The MetaRSI Lab serves only {self.base.model_id!r} on backend '
+                                      f'{self.base.backend_id!r}')
+        # One fixed decode. A request for any other is refused, so the recorded decode label stays true.
+        if (request.messages is None or request.tools or request.response_schema is not None
+                or request.temperature != 0 or request.top_p is not None or request.stop is not None
+                or request.enable_thinking is not False or request.max_output_tokens != POLICY_MAX_NEW_TOKENS
+                or type(request.seed) is not int or not 0 <= request.seed <= 4096):
+            raise ModelTransportError('The MetaRSI Lab decodes decisions one way only: chat messages, temperature 0, '
+                                      f'enable_thinking false, max_output_tokens {POLICY_MAX_NEW_TOKENS} and the '
+                                      'round (0 to 4096) as seed')
+        with self._lock:
+            view = (self._lab._seed if model == self.base else
+                    self._held[model.revision] if model.revision in self._active else None)
+        if view is None:
+            raise ModelTransportError(f'The MetaRSI Lab has not activated revision {model.revision!r}; '
+                                      'admit the adapter with host.admit_model first')
+        text = self._lab._policy_completion(view, request.chat_messages(), request.seed)
+        return GenerationResponse(text, model, simulated=self._lab.engine.simulated)
+
+
 class MetaRSILab(MathLab):
     profile = PROFILE
     source_budgets = False
@@ -299,6 +371,13 @@ class MetaRSILab(MathLab):
                 seed = self._import_snapshot(inherited)
         self._seed = seed
         self._seed_id = self._id(seed)
+        # A model-driven Controller authors its decisions with these weights through the Host model service.
+        # The Lab serves its engine as the `lab` backend that roles.decision_maker names; that revision is the base.
+        self._served = None
+        base = context.roles.get('decision_maker') if self.model_driven else None
+        if base is not None:
+            self._served = _ServedEngine(self, base)
+            context.serve_backend(base.backend_id, self._served)
 
     def validate_binding(self, requirement):
         mode = 'paper_kernel' if self.paper_kernel is not None else 'model' if self.model_driven else 'rule'
@@ -332,13 +411,17 @@ class MetaRSILab(MathLab):
             validate_inputs(expected)
             if self._mounted_inputs != expected:
                 raise ValueError('Mounted MetaRSI trial inputs differ from parent approval')
-        elif mode != 'rule' and fields == {'min_delta'}:
+        elif mode != 'rule' and fields == {'min_delta', 'decision_model'}:
             if type(requirement['min_delta']) not in (int, float) or not 0 <= requirement['min_delta'] <= 1:
                 raise ValueError('Invalid model-driven MetaRSI release requirement')
             if self.paper_kernel is not None:
                 from .aime_release import validate_release_options
                 if validate_release_options(self.paper_kernel)['min_gain'] < requirement['min_delta']:
                     raise ValueError('Fixed paired release cannot be weaker than the controller margin')
+            if self._served is None or requirement['decision_model'] != asdict(self._served.base):
+                raise ValueError('The model-driven MetaRSI Controller calls the model under improvement through the '
+                                 'host: declare a backend with kind "lab" in the run config and bind '
+                                 'roles.decision_maker to it, so the Math Lab serves that model from its engine')
         else:
             raise ValueError('Unknown MetaRSI Controller binding requirement')
 
@@ -388,17 +471,19 @@ class MetaRSILab(MathLab):
                   read_only=True),
         ) + ((_spec('diagnose', 'Read the frozen aggregate signal from a completed development evaluation.', {
             'candidate': _string(), 'split': _string(aime.DEV_ROLES)}, read_only=True),) if self.aime is not None else ()) + (
-            (_spec('policy', 'Propose one contract-bound action using the target model.', {
-                'candidate': _string(), 'round': {'type': 'integer', 'minimum': 0, 'maximum': 4096},
-                'request': {'type': 'object'}}),) if self.model_driven else ()) + (
             (_spec('compare', 'Apply the fixed paired development release gate.', {
-                'incumbent': _string(), 'candidate': _string()}),) if self.paper_kernel is not None else ())
+                'incumbent': _string(), 'candidate': _string()}),
+             _spec('confirm_release', 'Confirm that a scheduler review describes the term release this Lab deployed.', {
+                'term': {'type': 'integer', 'minimum': 1}, 'candidate': _string(),
+                'decision': _string(('released', 'retained')), 'incumbent': _string()}, read_only=True),
+             ) if self.paper_kernel is not None else ())
 
     def binding(self):
         return {**super().binding(), 'profile': PROFILE, 'cohorts': dict(self.cohorts), 'seed_candidate': self._seed_id,
                 'cohort_protocols': dict(self._protocols),
                  **({'aime': dict(self.aime)} if self.aime is not None else {}),
                  **({'model_driven': True} if self.model_driven else {}),
+                 **({'decision_model': asdict(self._served.base)} if self._served is not None else {}),
                  **({'data_gate': aime_synthesis.SCREEN, 'exclusion_sha256': self._exclusion_hash}
                     if self.paper_kernel is not None else {}),
                  **({'paper_kernel_sha256': digest(self.paper_kernel)} if self.paper_kernel is not None else {})}
@@ -443,6 +528,10 @@ class MetaRSILab(MathLab):
                 if path.is_symlink() or path.read_bytes() != json_bytes(release):
                     raise ValueError('Published MetaRSI selection changed since the checkpoint')
             self._candidates, self._measured, self._selected = candidates, deepcopy(measured), selected
+            if self._served is not None:
+                self._served.forget()
+            for candidate in candidates.values():
+                self._hold_adapter(candidate)
             if self.paper_kernel is not None and selected is not None and not self._release_qualified(selected):
                 raise ValueError('Checkpointed selection no longer passes the paired release chain')
             self._approved_trial_inputs = deepcopy(approved)
@@ -455,8 +544,8 @@ class MetaRSILab(MathLab):
                 if set(args) != {'incumbent', 'candidate'}:
                     raise LabToolError('Invalid paired selection request')
                 return self._receipt(call, self._compare_candidates(args['incumbent'], args['candidate'], publish=True))
-            if call.name == 'policy' and self.model_driven:
-                return self._model_policy(call)
+            if call.name == 'confirm_release' and self.paper_kernel is not None:
+                return self._confirm_release(call)
             if call.name == 'seed' and args == {}:
                 key = self._write_candidate(self._seed)
                 data = self._candidate_data(key, self._seed)
@@ -543,49 +632,37 @@ class MetaRSILab(MathLab):
         # The hosted worker represents length-capped generations with a non-string status.
         return groups[0][0] if isinstance(groups[0][0], str) else ''
 
-    def _model_policy(self, call):
-        from .model_policy import PolicyRequest, run_policy
+    def _confirm_release(self, call):
+        from .aime_release import deployed_candidate
         args = call.arguments
-        if (set(args) != {'candidate', 'round', 'request'} or type(args['round']) is not int
-                or not 0 <= args['round'] <= 4096 or not aime.candidate_id(args['candidate'])):
-            raise LabToolError('Invalid MetaRSI policy operation arguments')
-        request = PolicyRequest.from_wire(args['request'])
-        candidate = self._candidate(args['candidate'])
-        actor_id = args['candidate']
-        if self.paper_kernel is not None and request.role == 'rewrite_scheduler':
-            from .aime_release import deployed_candidate
-            evidence = args['request']['evidence']
-            term = evidence.get('term')
-            record = self._read_owned(self.root, f'term-release-{term}.json') if type(term) is int else None
-            # The meta-review reads the released state, but its own parameters (psi) never change.
-            if (record is None or (self.root / f'term-release-{term + 1}.json').exists() or
-                    deployed_candidate(record['verdict']) != actor_id or self._selected != actor_id or
-                    evidence.get('term_release') != record['verdict']['decision'] or
-                    args['request']['contract']['incumbent_id'] != actor_id):
-                raise LabToolError('Scheduler review requires the actual released candidate')
-            actor_id, candidate = self._seed_id, self._seed
-        name = f'policy-{digest(call.call_id)}.json'
-        existing = self._read_owned(self.root, name)
-        request_sha = digest(args)
-        decode = 'same-pinned-target-greedy-no-thinking-768-v1'
-        if existing is None:
-            messages = request.messages()
-            if self.paper_kernel is not None:
-                from .kernel_evidence import operator_card
-                messages[0]['content'] += '\nHost operator contracts: ' + json.dumps(
-                    [operator_card(op).wire() for op in OPERATORS], sort_keys=True)
-            response = self._policy_completion(candidate, messages, args['round'])
-            output = run_policy(request, response)
-            record = {'request_sha256': request_sha, 'response_sha256': digest(response), 'outcome': output,
-                      'decode': decode, **({'actor_candidate_id': actor_id} if self.paper_kernel is not None else {})}
-            self._write_named(name, record)
-        else:
-            record = existing
-        if (record.get('request_sha256') != request_sha or record.get('decode') != decode
-                or self.paper_kernel is not None and record.get('actor_candidate_id') != actor_id
-                or not aime.sha256_text(record.get('response_sha256')) or not isinstance(record.get('outcome'), dict)):
-            raise LabToolError('Published MetaRSI policy receipt does not match its request')
-        return self._receipt(call, {**record, 'candidate_id': args['candidate']})
+        if set(args) != {'term', 'candidate', 'decision', 'incumbent'}:
+            raise LabToolError('Invalid release confirmation request')
+        term, actor_id = args['term'], args['candidate']
+        record = self._read_owned(self.root, f'term-release-{term}.json') if type(term) is int else None
+        # The meta-review reads the released state, but its own parameters (psi) never change: the seed writes it.
+        if (record is None or (self.root / f'term-release-{term + 1}.json').exists() or
+                deployed_candidate(record['verdict']) != actor_id or self._selected != actor_id or
+                args['decision'] != record['verdict']['decision'] or args['incumbent'] != actor_id):
+            raise LabToolError('Scheduler review requires the actual released candidate')
+        return self._receipt(call, {'term': term, 'candidate_id': actor_id, 'decision': args['decision'],
+                                    'actor_candidate_id': self._seed_id})
+
+    def _hold_adapter(self, candidate):
+        if self._served is not None and candidate['model']['checkpoint'] is not None:
+            self._served.hold(candidate['model'], candidate['data'])
+
+    def export_model(self, model_id):
+        """Describe an adapter that a `propose model` operator published, for Host admission. Read-only."""
+        with self._lock:
+            view = self._served.held(model_id) if self._served is not None and isinstance(model_id, str) else None
+            if view is None:
+                raise LabToolError(f'The MetaRSI Lab holds no adapter {model_id!r}: only the checkpoint of a published '
+                                   'candidate can be exported, and only when the Lab serves roles.decision_maker')
+            self._checkpoint(view['model'], view)
+            base = self._served.base
+            return TrainingResult(base, replace(base, revision=model_id),
+                                  Candidate(model_id, base.revision, {}, ('decision_maker',)),
+                                  simulated=self.engine.simulated)
 
     def _release_term(self, call):
         from .aime_release import deployed_candidate
@@ -760,7 +837,9 @@ class MetaRSILab(MathLab):
         available = [*(['data'] if len(data) < self._capacity else []), 'harness', *(['model'] if model_available else [])]
         return {'candidate_id': key, 'available_operators': available, 'data_count': len(data),
                 'training_performed': training,
-                 **({'data_fresh': model_available} if self.aime is not None else {})}
+                 **({'data_fresh': model_available} if self.aime is not None else {}),
+                 # The Lab's ID for the candidate's weights (see export_model); None means the base model.
+                 **({'model': value['model']['checkpoint']} if self.model_driven else {})}
 
     def _receipt(self, call, values, *, components=None):
         data = {'protocol': PROFILE, 'simulated': self.engine.simulated, **deepcopy(values)}
@@ -1207,6 +1286,7 @@ class MetaRSILab(MathLab):
                                 components=candidate if key is not None else None)
         if key is not None:
             self._candidates[key] = candidate
+            self._hold_adapter(candidate)
         return receipt
 
     def _assert_base(self):

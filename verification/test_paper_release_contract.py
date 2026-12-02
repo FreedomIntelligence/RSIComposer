@@ -8,16 +8,19 @@ from unittest.mock import patch
 
 from rsicomposer.api import Application, ApplicationConfig, OperationCall, Registry
 from rsicomposer.algorithms.meta_rsi.aime_release import compare, deployed_candidate, make_measurement
+from rsicomposer.algorithms.meta_rsi.aime_run_config import decision_model_config
 from rsicomposer.algorithms.meta_rsi.engine import digest
 from rsicomposer.algorithms.meta_rsi.lab import MetaRSILab
+from rsicomposer.algorithms.meta_rsi.model_controller import ModelMetaRSIController
 from rsicomposer.loops.contracts.execution import LabToolError
+from rsicomposer.runtime.storage.codec import decode
 
 
 PRESET = Path(__file__).resolve().parents[1] / 'src/rsicomposer/algorithms/meta_rsi/configs/cpu/aime_campaign.json'
 
 
 class PaperReleaseTests(unittest.TestCase):
-    def run_terms(self, *, threshold, rewrites=()):
+    def run_terms(self, *, threshold, rewrites=(), misreport_release=False):
         raw = json.loads(PRESET.read_text())
         framework = raw.pop('framework')
         method = framework['method']
@@ -29,16 +32,19 @@ class PaperReleaseTests(unittest.TestCase):
                                       manifest=str(PRESET.parent / 'data/manifest.json'))
         del config['labs']['math']['split_roles']['test']
         root = Path(self.enterContext(TemporaryDirectory()))
-        app_config = ApplicationConfig.from_dict({**raw, 'data_dir': str(root)}, base_dir=PRESET.parent)
+        app_config = ApplicationConfig.from_dict({**raw, **decision_model_config(config['labs']['math']),
+                                                  'data_dir': str(root)}, base_dir=PRESET.parent)
         actors, labs, routes = [], [], []
         rewrite_calls = []
 
         def actor(lab, candidate, messages, round_number):
+            # The Lab's engine decodes every reply. Decision calls reach it through the backend the Lab serves,
+            # which acts by weights: `weights` is the adapter that answers, or None for the seed model.
             req, _ = json.JSONDecoder().raw_decode(messages[1]['content'])
             labs.append(lab)
-            role = req.get('role')
+            role, weights = req.get('role'), candidate['model']['checkpoint']
             if role == 'route':
-                routes.append((lab._id(candidate), req['scheduler']['operator_budget']))
+                routes.append((weights, req['scheduler']['operator_budget']))
                 if req['evidence']['term'] == 1 and rewrites and req['rewrite_operators']:
                     self.assertEqual(req['evidence']['vertical_remaining'], 2 - len(rewrite_calls))
                     out = {'action': 'update_operator', 'operator': 'data', 'attribution': 'Checked term experience',
@@ -63,7 +69,7 @@ class PaperReleaseTests(unittest.TestCase):
                         modified_surfaces=['instruction'], diff=[{'path': 'operators.data.instruction',
                         'before': req['current']['instruction'], 'after': advice}])
             elif role == 'rewrite_scheduler':
-                actors.append((lab._id(candidate), req['contract']['incumbent_id'], req['evidence']))
+                actors.append((weights, req['contract']['incumbent_id'], req['evidence']))
                 out = {'action': 'keep', 'contract_id': req['contract']['contract_id']}
                 if len(actors) == 1:
                     out.update(action='rewrite_scheduler', patch={'operator_budget': 1},
@@ -79,15 +85,31 @@ class PaperReleaseTests(unittest.TestCase):
                 out = {'candidates': [{'learning_rate_scale': 'half'}]}
             return json.dumps(out)
 
+        review = ModelMetaRSIController._schedule_request
+
+        def misreported(controller):
+            # A scheduler review that names another incumbent than the candidate the Lab released.
+            released = controller.s['last_released']
+            controller.s['last_released'] = 'metarsi-' + '0' * 64
+            try:
+                return review(controller)
+            finally:
+                controller.s['last_released'] = released
+
         app = self.enterContext(Application(app_config, modules=Registry().build(framework)))
-        with patch.object(MetaRSILab, '_policy_completion', actor):
+        with (patch.object(MetaRSILab, '_policy_completion', actor),
+              patch.object(ModelMetaRSIController, '_schedule_request', misreported if misreport_release else review)):
             result = app.run(wait_for_jobs=True)
         self.assertEqual((result.status, result.stop_reason), ('finished', 'researcher_finished'))
         report = app.controller_report()
         deployed = [row for row in app.experience.retrieve(kinds=('controller_event',))
                     if row.details['event']['kind'] == 'controller_adopted']
-        self.assertEqual(len(deployed), 1)
-        self.assertIsNotNone(report['terms'][1]['controller_version'])
+        self.assertEqual(len(deployed), 0 if misreport_release else 1)
+        self.confirmations = [(event['status'], event['output']['error'], event['output']['data'])
+                              for row in app.experience.retrieve(kinds=('runtime_feedback',))
+                              if (event := decode(row.details['event']))['request']['name'] == 'math.confirm_release']
+        if not misreport_release:
+            self.assertIsNotNone(report['terms'][1]['controller_version'])
         return report, actors, routes, labs[-1]
 
     def test_passed_release_deploys_next_term_with_new_scheduler_and_fixed_meta_model(self):
@@ -98,13 +120,26 @@ class PaperReleaseTests(unittest.TestCase):
         first, second = report['terms']
         self.assertEqual((first['term_release']['decision'], first['released_id'], second['start_id']),
                          ('released', trained, trained))
-        self.assertEqual(routes, [(start, 2), (trained, 1)])
-        self.assertEqual([(actor, subject) for actor, subject, _ in actors], [(start, trained)] * 2)
+        adapter = report['attempts'][1]['transition']['training']['checkpoint']
+        # Each term is routed by its working candidate's weights; the released adapter routes term 2.
+        self.assertEqual(routes, [(None, 2), (adapter, 1)])
+        # The scheduler review is about the released candidate, and the seed model always writes it.
+        self.assertEqual([(weights, subject) for weights, subject, _ in actors], [(None, trained)] * 2)
+        reviews = [row for row in report['policy_decisions'] if row['phase'] == 'model_meta']
+        self.assertEqual([(row['actor_candidate_id'], row['candidate'], row['model']['revision']) for row in reviews],
+                         [(start, trained, 'base')] * 2)
+        self.assertEqual(report['admitted_models'], [adapter])
+        # Before each review the Lab confirmed the Controller's claim about the release and named the seed.
+        self.assertEqual([(status, data['term'], data['candidate_id'], data['decision'], data['actor_candidate_id'])
+                          for status, _, data in self.confirmations],
+                         [('completed', 1, trained, 'released', start), ('completed', 2, trained, 'retained', start)])
         self.assertEqual(actors[0][2]['term_release'], 'released')
         self.assertEqual(actors[0][2]['dev_items_scored'], 6)
         costs = [row['operation'] for row in first['task_operation_costs']]
         self.assertIn('math.compare', costs)
-        self.assertIn('math.policy', costs)
+        # The Controller's own decision calls are in the same cost ledger, under the port it called.
+        self.assertIn('models.generate', costs)
+        self.assertNotIn('math.policy', costs)
         for term in (1, 4):
             with self.assertRaisesRegex(LabToolError, 'advance in order'):
                 lab.execute(OperationCall('select', {'candidate': trained, 'term_start': start, 'term': term}))
@@ -118,8 +153,55 @@ class PaperReleaseTests(unittest.TestCase):
         self.assertFalse(model['paired_selection']['eligible'])
         self.assertFalse(model['selected'])
         self.assertEqual(report['terms'][0]['term_release']['decision'], 'retained')
-        self.assertEqual([(actor, subject) for actor, subject, _ in actors], [(start, start)] * 2)
-        self.assertEqual((routes, lab._selected), ([(start, 2), (start, 1)], start))
+        self.assertEqual([(weights, subject) for weights, subject, _ in actors], [(None, start)] * 2)
+        self.assertEqual((routes, lab._selected), ([(None, 2), (None, 1)], start))
+        self.assertEqual(report['admitted_models'], [])
+
+    def test_scheduler_review_is_refused_unless_the_lab_confirms_the_release_it_describes(self):
+        report, actors, routes, lab = self.run_terms(threshold=0., misreport_release=True)
+        trained = report['attempts'][1]['candidate']
+        self.assertEqual([term['term_release']['decision'] for term in report['terms']], ['released', 'retained'])
+        self.assertEqual(lab._selected, trained)
+        # The Lab refused both claims, so no model was called for either review: not the seed, not the adapter.
+        self.assertEqual(self.confirmations, [
+            ('failed', 'LabToolError: Scheduler review requires the actual released candidate', {})] * 2)
+        self.assertEqual(actors, [])
+        reviews = [row for row in report['policy_decisions'] if row['phase'] == 'model_meta']
+        self.assertEqual([(row['candidate'], row['outcome'], row['error']) for row in reviews], [
+            (trained, {'accepted': False, 'reason': 'operation_failed'},
+             'Scheduler review requires the actual released candidate')] * 2)
+        self.assertFalse(any({'request_sha256', 'response_sha256', 'model'} & row.keys() for row in reviews))
+        # The refused review still spends the term's one outer request, and the scheduler is kept.
+        for term in report['terms']:
+            self.assertEqual((term['phase_ledger']['meta']['spent'], term['phase_ledger']['meta']['outcomes']),
+                             (1, {'rejected': 1}))
+        self.assertEqual([row['decision'] for row in report['meta']], ['kept', 'kept'])
+        self.assertEqual([budget for _, budget in routes], [2, 2])
+
+    def test_lab_confirms_only_the_latest_release_it_deployed(self):
+        report, _, _, lab = self.run_terms(threshold=0.)
+        start, trained = report['initial'], report['attempts'][1]['candidate']
+        claim = {'term': 2, 'candidate': trained, 'decision': 'retained', 'incumbent': trained}
+
+        def confirm(**changes):
+            return lab.execute(OperationCall('confirm_release', {**claim, **changes})).data
+
+        confirmed = confirm()
+        self.assertEqual({key: confirmed[key] for key in ('term', 'candidate_id', 'decision', 'actor_candidate_id')},
+                         {'term': 2, 'candidate_id': trained, 'decision': 'retained', 'actor_candidate_id': start})
+        refused = ({'term': 1, 'decision': 'released'},  # a later release exists
+                   {'term': 3},                          # no such release
+                   {'decision': 'released'},             # not what the Lab decided
+                   {'candidate': start, 'incumbent': start},  # not the deployed candidate
+                   {'incumbent': start})                 # the review is about another incumbent
+        for changes in refused:
+            with self.subTest(changes=changes), self.assertRaisesRegex(LabToolError, 'actual released candidate'):
+                confirm(**changes)
+        # The Lab's own selection must still be that candidate when the review is made.
+        with patch.object(lab, '_selected', start), self.assertRaisesRegex(LabToolError, 'actual released candidate'):
+            confirm()
+        with self.assertRaisesRegex(LabToolError, 'Invalid release confirmation request'):
+            lab.execute(OperationCall('confirm_release', {'term': 2}))
 
     def test_vertical_limit_charges_declines_and_last_attempt_without_spending_horizontal_budget(self):
         for outcomes in [('kept', 'rejected'), ('rejected', 'installed')]:

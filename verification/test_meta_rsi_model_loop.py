@@ -7,6 +7,7 @@ import unittest
 from unittest.mock import patch
 
 from rsicomposer.api import Application, ApplicationConfig, Registry
+from rsicomposer.algorithms.meta_rsi.aime_run_config import decision_model_config
 from rsicomposer.algorithms.meta_rsi.engine import FixtureEngine, digest, read_checkpoint
 from rsicomposer.algorithms.meta_rsi.controller import NAME
 from rsicomposer.algorithms.meta_rsi.model_policy import PolicyRequest
@@ -20,7 +21,7 @@ MODEL_PROPOSAL = {'learning_rate_scale': 'half'}
 SCHEDULE_PATCH = {'operator_budget': 2, 'order': ['harness', 'model', 'data']}
 
 
-def _configuration(root, *, terms, sealed=False, paper_kernel=False):
+def _configuration(root, *, terms, sealed=False, paper_kernel=False, base_model=None):
     raw = json.loads(PRESET.read_text())
     selection = raw.pop('framework')
     method = selection['method']
@@ -30,12 +31,15 @@ def _configuration(root, *, terms, sealed=False, paper_kernel=False):
         **opts['controller']['campaign'], 'terms': terms}}
     lab = opts['labs']['math']
     lab.update(manifest=str(PRESET.parent / 'data/manifest.json'), model_driven=True)
+    if base_model is not None:
+        lab.update(engine='transformers', base_model=str(base_model))
     if paper_kernel:
         lab['paper_kernel'] = {}
         opts['controller']['paper_kernel'] = True
     if not sealed:
         del lab['split_roles']['test']
-    return ApplicationConfig.from_dict({**raw, 'data_dir': str(root)}, base_dir=PRESET.parent), selection
+    return ApplicationConfig.from_dict({**raw, **decision_model_config(lab), 'data_dir': str(root)},
+                                       base_dir=PRESET.parent), selection
 
 
 def _rewrite(**changes):
@@ -326,19 +330,21 @@ class ModelMetaRSILoopTests(unittest.TestCase):
         self.assertAlmostEqual(model['gain'], 1. - report['scores'][initial])
         self.assertEqual(report['last_released'], joint)
 
-        policy_calls = [args for name, args in ops if name == 'math.policy']
+        # The Controller makes each decision call itself; the Lab has no `policy` operation.
+        self.assertNotIn('math.policy', [name for name, _ in ops])
         policy_replies = [row for row in requests if not row[0].startswith('domain:')]
-        for args, (_, wire, _, _, reply), decision in zip(policy_calls, policy_replies,
-                                                         report['policy_decisions'], strict=True):
-            self.assertEqual(set(args), {'candidate', 'round', 'request'})
-            self.assertEqual(args['request'], wire)
+        for (_, wire, _, weights, reply), decision in zip(policy_replies, report['policy_decisions'], strict=True):
+            args = {'candidate': decision['candidate'], 'round': decision['round'], 'request': wire}
             self.assertEqual(decision['request_sha256'], digest(args))
             self.assertEqual(decision['response_sha256'], digest(reply))
+            self.assertEqual(decision['decode'], 'same-pinned-target-greedy-no-thinking-768-v1')
+            self.assertEqual(decision['actor_candidate_id'], decision['candidate'])
+            self.assertEqual(decision['model']['revision'], weights or 'base')
         legal_before_data = requests[0][1]['legal_operators']
         self.assertNotIn('model', legal_before_data)
         self.assertIn('model', requests[0][1]['rewrite_operators'])
         self.assertEqual(requests[1][1]['operator'], 'model')
-        self.assertEqual(policy_calls[-2]['candidate'], initial)
+        self.assertEqual(report['policy_decisions'][-2]['candidate'], initial)
         self.assertEqual(report['policy_decisions'][-2]['outcome'], {'accepted': True, 'proposal': DATA_MODEL})
         self.assertFalse(report['program_invalidations'])
         self.assertEqual(report['operator_policies']['model'], {'profile': 'detailed', 'instruction': ADVICE})
@@ -358,7 +364,8 @@ class ModelMetaRSILoopTests(unittest.TestCase):
         # Observe the native adoption boundary, not just a controller's optimistic report.
         self.assertEqual(len(adoptions), 1)
         self.assertEqual(adoptions[0]['output']['controller_version'], report['active_version'])
-        [(build, reflection), (adopt, _)] = [row for row in ops if row[0].startswith(('reflect.', 'host.'))]
+        [(build, reflection), (adopt, _), (admit, admitted)] = [
+            row for row in ops if row[0].startswith(('reflect.', 'host.'))]
         self.assertEqual((build, adopt), ('reflect.build_candidate', 'host.adopt_controller'))
         version = reflection['version']
         self.assertEqual(version['version_id'], report['active_version'])
@@ -374,6 +381,10 @@ class ModelMetaRSILoopTests(unittest.TestCase):
         self.assertEqual(second['order'], SCHEDULE_PATCH['order'])
         _, second_route, _, _, _ = requests[4]
         self.assertEqual(requests[-1][3], checkpoint)  # The released adapter acts on the post-term request.
+        # The Host admitted that adapter once, when it first had to act, after the Controller swap.
+        self.assertEqual((admit, admitted), ('host.admit_model', {'lab': 'math', 'model': checkpoint,
+                                                                  'role': 'decision_maker'}))
+        self.assertEqual(report['admitted_models'], [checkpoint])
         self.assertEqual(second_route['evidence']['term'], 2)
         self.assertNotIn('model', second_route['legal_operators'])
         self.assertIn('model', second_route['program_operators'])
