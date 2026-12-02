@@ -1,8 +1,10 @@
 """Run with a Python environment containing the installed wheel, not an editable checkout."""
 import json
+from hashlib import sha256
 import os
 from pathlib import Path
 import subprocess
+from shutil import copytree
 import sysconfig
 from tempfile import TemporaryDirectory
 
@@ -70,7 +72,23 @@ def main():
         report = result['controller_report']
         assert report['simulated'] and report['meta'][0]['decision'] == 'adopted', report
         assert not report['attempts'][2]['training_performed'], report
-    print('Installed CLI wheel: durable ReST^EM run/resume and MetaRSI adoption passed')
+
+        # Exercise the installed cold-start renderer without downloading weights or scoring a benchmark.
+        from rsicomposer.algorithms.meta_rsi.aime_run_config import build_config
+        from rsicomposer.algorithms.meta_rsi.aime_synthesis import build_exclusion_index
+        assert (meta_fixture.parents[1] / 'AIME.md').is_file()
+        bundle = copytree(meta_fixture / 'data', root / 'corpus')
+        base = root / 'base'; base.mkdir()
+        (base / 'config.json').write_text('{}'); (base / 'model.safetensors').touch()
+        index = json.dumps(build_exclusion_index(json.loads(line)['prompt'] for line in
+                           (bundle / 'test.jsonl').read_text().splitlines())).encode()
+        (bundle / 'paper-data-exclusion.json').write_bytes(index)
+        (bundle / 'provenance.json').write_text(json.dumps({'paper_data_exclusion_sha256': sha256(index).hexdigest(),
+            'manifests': {'manifest.json': sha256((bundle / 'manifest.json').read_bytes()).hexdigest()}}))
+        paper = build_config(bundle=bundle, model=base, run=root / 'paper', paper_kernel=True)['framework']['method']
+        assert paper['name'] == 'meta_rsi_model' and paper['config']['controller']['paper_kernel'] is True
+        assert 'test' in paper['config']['labs']['math']['split_roles'] and 'trial_lab' not in paper['config']['controller']
+    print('Installed CLI wheel: durable run/resume, MetaRSI adoption and cold-start AIME configuration passed')
 
 
 if __name__ == '__main__':

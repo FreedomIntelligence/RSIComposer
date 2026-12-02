@@ -332,8 +332,13 @@ def _write_bundle(directory, split_rows, sealed, selected, train_stats, pilot):
         encoded = _json_bytes({'schema_version': 1, 'splits': {split: entries[split] for split in splits}})
         (directory / filename).write_bytes(encoded)
         manifests[filename] = sha256(encoded).hexdigest()
+    # The exclusion corpus stays complete even when only a pilot subset is scored.
+    from .aime_synthesis import build_exclusion_index
+    exclusion = _json_bytes(build_exclusion_index([row['prompt'] for exam in sealed.values() for row in exam]))
+    (directory / 'paper-data-exclusion.json').write_bytes(exclusion)
     (directory / 'provenance.json').write_bytes(_json_bytes({
         'schema_version': 1,
+        'paper_data_exclusion_sha256': sha256(exclusion).hexdigest(),
         'sources': {name: source.provenance() for name, source in _SOURCES.items()},
         'licensing': _LICENSE_NOTES,
         'answer_key_audit': {

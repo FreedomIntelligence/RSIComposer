@@ -13,6 +13,21 @@ _QWEN35_MOE_TARGETS = (r'model\.language_model\.layers\.\d+\.'
                       r'(?:self_attn\.(?:q_proj|v_proj)|linear_attn\.(?:in_proj_qkv|out_proj))')
 
 
+def adapter_options(config):
+    """Materialize bounded text-attention PEFT settings for local fresh fits."""
+    rank, alpha = config.get('adapter_rank', 8), config.get('adapter_alpha', 16)
+    group = config.get('attention_targets', 'standard')
+    if (type(rank) is not int or rank not in (4, 8) or type(alpha) is not int or alpha not in (8, 16)
+            or group not in ('standard', 'value_output')):
+        raise ValueError('Unsupported local LoRA adapter dimensions or target group')
+    if config.get('model_kind') == 'qwen3_5_moe' or ('adapter_rank' in config and config.get('model_kind') == 'qwen3_5'):
+        targets = (_QWEN35_MOE_TARGETS if group == 'standard' else
+                   r'model\.language_model\.layers\.\d+\.(?:self_attn\.v_proj|linear_attn\.out_proj)')
+    else:
+        targets = ['q_proj', 'v_proj'] if group == 'standard' else ['v_proj']
+    return dict(r=rank, lora_alpha=alpha, target_modules=targets, lora_dropout=0.0, task_type='CAUSAL_LM')
+
+
 def _mask_supervised_labels(labels, quota, row_number):
     # Position zero has no causal predecessor and does not contribute to the model's loss.
     positions = [i for i in range(1, len(labels)) if labels[i] != -100]
@@ -233,9 +248,7 @@ class LoRAEngine:
         model, tokenizer = self._load(ref, train=True)
         try:
             moe = self.config.get('model_kind') == 'qwen3_5_moe'
-            targets = _QWEN35_MOE_TARGETS if moe else ['q_proj', 'v_proj']
-            model = get_peft_model(model, LoraConfig(r=8, lora_alpha=16, lora_dropout=0.0,
-                target_modules=targets, task_type='CAUSAL_LM'))
+            model = get_peft_model(model, LoraConfig(**adapter_options(self.config)))
             model.config.use_cache = False
             # Pass cache control through the conditional wrapper to the nested text model.
             train_options = {'use_cache': False} if moe else {}

@@ -11,7 +11,7 @@ import sqlite3
 from rsicomposer.runtime.state.recovery import DurableRecovery
 
 from . import aime
-from .aime_domain_policy import recover_task
+from .aime_domain_policy import AUTHORED, materialize_authored, recover_task
 from .aime_results import optimizer_evidence
 from .aime_wide_loop import load_bootstrap
 from .aime_wide_loop_audit import _check_launch_method, _read_candidate, _training_summary, host_adoptions, host_releases
@@ -190,7 +190,7 @@ def _proof(root, key, parent, proof, *, base, verify_candidates):
 
 
 def _regrade_synthetic(root, key, proof, synthesis):
-    """Independently grade every admitted synthetic completion without any cohort reads."""
+    """Recheck executable witnesses or inspect independent-review receipts, without cohort reads."""
     candidate = MetaRSILab._read_owned(root, f'{key}.json')
     data = candidate['data']
     added = data[proof['previous_count']:]
@@ -204,7 +204,17 @@ def _regrade_synthetic(root, key, proof, synthesis):
         raise ValueError('Duplicate synthetic admission evidence')
     regraded, originals, seen = [], 0, set()
     for row in added:
-        recovered = recover_task(row['id'])
+        authored = row['id'].startswith(AUTHORED + '-')
+        if authored:
+            pin = row['id'][len(AUTHORED) + 1:]
+            if not aime.sha256_text(pin):
+                raise ValueError('Invalid authored AIME task identity')
+            spec = MetaRSILab._read_owned(root, f'authored-task-{pin}.json')
+            recovered = materialize_authored(spec)
+            if recovered[0].id != row['id']:
+                raise ValueError('Authored AIME task differs from its reviewed draft')
+        else:
+            recovered = recover_task(row['id'])
         if recovered is None:
             originals += 1
             continue
@@ -216,15 +226,26 @@ def _regrade_synthetic(root, key, proof, synthesis):
             raise ValueError('Owned synthetic row failed independent admission regrading')
         seen.add(problem.id)
         published_proof = receipt.get('certificate_sha256')
+        if authored:
+            ref = MetaRSILab._read_owned(root, f'curriculum-row-{digest(row)}.json') or {}
+            gate = ref.get('admission_sha256')
+            rec = MetaRSILab._read_owned(root, f'data-record-{gate}.json') if aime.sha256_text(gate) else None
+            if (not rec or digest(rec) != gate or published_proof is not None
+                    or ref.get('row_sha256') != digest(row) or rec.get('row_sha256') != digest(row)
+                    or not aime.sha256_text(rec.get('directive_sha256'))
+                    or rec.get('train_protocol') != proof['train_protocol_id'] or rec.get('lane') != ref.get('lane')
+                    or rec.get('protocol') != 'paper-three-record-gates/v1'
+                    or rec.get('correctness') not in {'independent_blind_and_semantic_review', 'independent_arithmetic'}):
+                raise ValueError('Authored training row has no bound independent admission evidence')
         if published_proof is not None:
             from .aime_curriculum import check_subset_residue_completion, subset_residue_spec_from_id
-            tail = '\n'.join(row['completion'].strip().splitlines()[-2:])
-            checked = digest(check_subset_residue_completion(subset_residue_spec_from_id(problem.id), tail))
+            checked = digest(check_subset_residue_completion(subset_residue_spec_from_id(problem.id), row['completion'].strip()))
             expected = published_proof[0] if isinstance(published_proof, list) and published_proof else published_proof
             if checked != expected:
                 raise ValueError('Structured synthetic witness changed after validation')
         # Do not publish the completion-derived digests or the two blind response hashes.
         regraded.append({'item_sha256': digest(problem.id), **provenance,
+                         **({'lane': lane, 'independent_review_receipt_verified': True} if authored else {}),
                          **({'lane': lane, 'certificate_regraded': True} if published_proof is not None else {})})
     if by_hash or originals != synthesis['verified_original_recoveries']:
         raise ValueError('Synthetic admission receipts do not cover exactly the added rows')
@@ -276,8 +297,12 @@ def _attempts(run, state, *, base=None, verify_candidates=False, real=False, wid
                 if synthesis is None:
                     raise ValueError('Model-driven Data is missing synthesis evidence')
                 regraded = _regrade_synthetic(root, key, proof, synthesis)
-                entry['synthesis'].update(independently_regraded_synthetic_rows=len(regraded),
-                                          independently_regraded_provenance=regraded)
+                reviewed = [r for r in regraded if r.get('independent_review_receipt_verified')]
+                checked = [r for r in regraded if not r.get('independent_review_receipt_verified')]
+                entry['synthesis'].update(independently_regraded_synthetic_rows=len(checked),
+                                          independently_regraded_provenance=checked)
+                if reviewed:
+                    entry['synthesis']['review_receipt_verified_rows'] = reviewed
         elif key is not None and op == 'model':
             proof, original = staged.get(parent, (None, None))
             training = transition.get('training', {})

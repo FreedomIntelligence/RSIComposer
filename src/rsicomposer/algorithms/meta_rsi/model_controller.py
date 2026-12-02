@@ -2,6 +2,7 @@
 from copy import deepcopy
 import json
 from itertools import permutations
+from time import monotonic
 
 from rsicomposer.api import ExecutionStatus
 
@@ -64,6 +65,11 @@ class ModelMetaRSIController(MetaRSIController):
         self.s['term'].update(order=list(self.scheduler['order']),
                               profiles={k: v['profile'] for k, v in self.s['operator_policies'].items()},
                               policy_sha256=digest(self.scheduler))
+        if self.paper_kernel:
+            # H horizontal units remain intact. Each term separately funds at most H rewrites and one meta review.
+            limit = self.scheduler['operator_budget']
+            self.s['term']['phase_ledger'] = {axis: {'limit': cap, 'spent': 0, 'seconds': 0., 'outcomes': {}}
+                for axis, cap in (('horizontal', limit), ('vertical', limit), ('meta', 1))}
         self.s.update(staged=None, rewritten=[], rewrite_operator=None, declined_route=None, program=[],
                       program_stop=None, vertical_directive=None)
 
@@ -87,10 +93,13 @@ class ModelMetaRSIController(MetaRSIController):
             evidence.update({k: released[k] for k in ('start_score', 'released_score', 'gain', 'operator_calls',
                              'trained_candidates', 'dev_items_scored', 'task_operation_seconds')})
         if self.paper_kernel:
+            ledger = term['phase_ledger']
+            evidence.update(vertical_remaining=ledger['vertical']['limit'] - ledger['vertical']['spent'],
+                            vertical_calls=ledger['vertical']['spent'], vertical_seconds=ledger['vertical']['seconds'])
             for action, row in zip(actions, rows, strict=True):
                 trans = row.get('transition') or {}
                 screen = trans.get('candidate_screen', {}).get('candidates', [])
-                action.update(typed_edges=trans.get('edges', []),
+                action.update(round=row['round'], diagnosis=row.get('diagnosis'), typed_edges=trans.get('edges', []),
                               candidate_trials=len(screen),
                               training_trials=len(screen) if row['operator'] == 'model' else 0,
                               screening_items=sum(entry.get('count', entry.get('search_count', 0)) for entry in screen))
@@ -103,9 +112,10 @@ class ModelMetaRSIController(MetaRSIController):
             if reviewing:
                 evidence['training_trials'] = sum(action['training_trials'] for action in actions)
                 evidence['screening_items'] = sum(action['screening_items'] for action in actions)
-                evidence['vertical_rewrites'] = sum(row['phase'] == 'model_vertical' and
-                    row['outcome'].get('proposal', {}).get('action') == 'rewrite_operator'
-                    for row in s['policy_log'] if row['term'] == term['index'])
+                changes = [{'round': row['round'], 'operator': p['operator'], 'diff': deepcopy(p['diff'])}
+                           for row in s['policy_log'] if row['term'] == term['index'] and row['phase'] == 'model_vertical'
+                           and row['outcome'].get('accepted') is True and (p := row['outcome']['proposal'])['action'] == 'rewrite_operator']
+                evidence.update(vertical_rewrites=len(changes), vertical_changes=changes)
                 evidence['resource_spent'] = s['spent'] - term['spent_at_start']
                 release = released['term_release']
                 evidence['term_release'] = release['decision']
@@ -129,6 +139,13 @@ class ModelMetaRSIController(MetaRSIController):
         return self.scheduler['operator_budget'] - (s['spent'] - s['term']['spent_at_start'])
 
     def _request_policy(self, phase, request):
+        if self.paper_kernel and phase in ('model_vertical', 'model_meta'):
+            ledger = self.s['term']['phase_ledger']['vertical' if phase == 'model_vertical' else 'meta']
+            if ledger['spent'] >= ledger['limit']:
+                raise ValueError('MetaRSI policy phase budget exhausted')
+            ledger['spent'] += 1
+            if phase == 'model_meta':
+                self.s['terms'][-1]['phase_ledger'] = deepcopy(self.s['term']['phase_ledger'])
         return self._send(phase, 'math.policy', candidate=self.s['current'], round=self.s['spent'], request=request.wire())
 
     def _close_term(self):
@@ -151,6 +168,7 @@ class ModelMetaRSIController(MetaRSIController):
                 s['phase'] = 'done'
                 return self.decide(window)
             self._open_term(term['index'] + 1)
+            term = s['term']
         if (self._remaining() <= 0 or s['declined_route'] is not None or
                 (self.paper_kernel and not s['program'] and s['program_stop'] == 'stop') or
                 self.scheduler.get('stop') == 'on_solved' and s['scores'][s['current']] == 1.):
@@ -180,6 +198,8 @@ class ModelMetaRSIController(MetaRSIController):
         if not legal:
             return self._close_term()
         rewrite = [op for op in self.scheduler['order'] if self.paper_kernel or op not in s['rewritten']]
+        if self.paper_kernel and term['phase_ledger']['vertical']['spent'] >= term['phase_ledger']['vertical']['limit']:
+            rewrite = []
         return self._request_policy('model_route', compile_route_request(legal, rewrite_operators=rewrite,
                                     allow_stop=True, evidence=self._evidence(),
                                     operator_policies=s['operator_policies'], scheduler=self.scheduler,
@@ -191,6 +211,8 @@ class ModelMetaRSIController(MetaRSIController):
         s = self.s
         parent = s['staged']['candidate'] if s['staged'] else s['current']
         s['spent'] += step['step_budget'] if step is not None else 1
+        if self.paper_kernel:
+            s['term']['phase_ledger']['horizontal']['spent'] += step['step_budget']
         s['cycle'].append(operator)
         policy = s['operator_policies'][operator]
         return self._send('propose', 'math.propose', parent=parent, operator=operator, round=s['spent'],
@@ -203,11 +225,16 @@ class ModelMetaRSIController(MetaRSIController):
         from .model_policy import PolicyRequest, run_policy
         phase, args, s = pending['phase'], pending['args'], self.s
         outcome = {'accepted': False, 'reason': 'operation_failed'}
-        audit = {'term': s['term']['index'], 'phase': phase, 'candidate': args['candidate']}
+        audit = {'term': s['term']['index'], 'round': s['spent'], 'phase': phase, 'candidate': args['candidate']}
         if receipt.status == ExecutionStatus.COMPLETED:
             report = receipt.data
             if report.get('candidate_id') != args['candidate'] or report.get('request_sha256') != digest(args):
                 raise ValueError('MetaRSI actor receipt did not match the Host-issued request')
+            if self.paper_kernel:
+                expected_actor = s['initial'] if phase == 'model_meta' else args['candidate']
+                if report.get('actor_candidate_id') != expected_actor:
+                    raise ValueError('MetaRSI actor receipt did not match the bound role model')
+                audit['actor_candidate_id'] = expected_actor
             outcome = report['outcome']
             audit.update(request_sha256=report['request_sha256'], response_sha256=report['response_sha256'])
             if outcome.get('accepted') is True:
@@ -217,6 +244,13 @@ class ModelMetaRSIController(MetaRSIController):
         audit['outcome'] = deepcopy(outcome)
         s['policy_log'].append(audit)
         proposal = outcome.get('proposal') if outcome.get('accepted') is True else None
+        if self.paper_kernel and phase in ('model_vertical', 'model_meta'):
+            ledger = s['term']['phase_ledger']['vertical' if phase == 'model_vertical' else 'meta']
+            disposition = ('rejected' if proposal is None else 'kept' if proposal['action'] == 'keep' else
+                           'installed' if phase == 'model_vertical' else 'adoption_requested')
+            ledger['outcomes'][disposition] = 1 + ledger['outcomes'].get(disposition, 0)
+            if phase == 'model_meta':
+                s['terms'][-1]['phase_ledger'] = deepcopy(s['term']['phase_ledger'])
         s['phase'] = 'advance'
         if phase == 'model_route':
             if proposal is None or proposal['action'] == 'stop':
@@ -269,6 +303,21 @@ class ModelMetaRSIController(MetaRSIController):
 
     def _consume(self, pending, receipt):
         phase, args, s = pending['phase'], pending['args'], self.s
+        if self.paper_kernel and s['term'] and 'issued_at' in pending:
+            # All in-term calls, including policy and paired selection, use one cost ledger.
+            pending = dict(pending)
+            elapsed = max(0., monotonic() - pending.pop('issued_at'))
+            axis = {'model_vertical': 'vertical', 'model_meta': 'meta'}.get(phase)
+            if axis is None and phase in ('propose', 'search', 'validation', 'paired_selection', 'diagnose'):
+                axis = 'horizontal'
+            if axis is not None:
+                s['term']['phase_ledger'][axis]['seconds'] += elapsed
+            metrics = receipt.data.get('execution_metrics', {})
+            s['term']['task_operations'].append({'operation': pending['name'], 'phase': phase, 'elapsed_seconds': elapsed,
+                'subsplit': args.get('split'), 'evaluated_items': receipt.data.get('count', 0) if
+                phase in ('search', 'validation') and receipt.status == ExecutionStatus.COMPLETED else 0,
+                **{key: metrics.get(key, 0 if key.endswith('_samples') else None) for key in
+                   ('input_tokens_reported_samples', 'output_tokens_reported_samples', 'input_tokens', 'output_tokens')}})
         if phase in ('model_route', 'model_vertical', 'model_meta'):
             return self._model_decision(pending, receipt)
         if phase == 'propose' and receipt.status != ExecutionStatus.COMPLETED:
@@ -338,11 +387,15 @@ class ModelMetaRSIController(MetaRSIController):
             return None
         if phase == 'term_release' and receipt.status == ExecutionStatus.COMPLETED:
             if self.paper_kernel:
+                from .aime_release import deployed_candidate
                 verdict = receipt.data['term_release']
                 released = receipt.data['candidate_id']
                 if (verdict['start'] != s['term']['start'] or verdict['working_end'] != s['current'] or
-                        verdict['term'] != s['term']['index'] or released not in (verdict['start'], verdict['working_end'])):
+                        verdict['term'] != s['term']['index'] or released != deployed_candidate(verdict)):
                     raise ValueError('Host release must match the executed term, its origin and its working end')
+                if verdict['comparison'] is not None and abs(verdict['comparison']['delta'] -
+                        (s['scores'][s['current']] - s['scores'][verdict['start']])) > 1e-12:
+                    raise ValueError('Term release differs from the frozen development scores')
                 if released != s['current']:
                     s['capability_epoch'] += 1
                     s.update(current=released, available=s['candidate_data'][released]['available'])
@@ -351,7 +404,8 @@ class ModelMetaRSIController(MetaRSIController):
             self._record_term()
             if self.paper_kernel:
                 s['terms'][-1].update(term_release=deepcopy(verdict), operator_budget=self.scheduler['operator_budget'],
-                                      resource_spent=s['spent'] - s['term']['spent_at_start'])
+                                      resource_spent=s['spent'] - s['term']['spent_at_start'],
+                                      phase_ledger=deepcopy(s['term']['phase_ledger']))
             s['terms'][-1]['policy_sha256'] = s['term']['policy_sha256']
             s['last_released'] = s['current']
             s['phase'] = 'advance'

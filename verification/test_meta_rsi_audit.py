@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import unittest
 
 from rsicomposer.algorithms.meta_rsi import aime_model_loop_audit as model_audit
-from rsicomposer.algorithms.meta_rsi import aime_model_stage, aime_wide_loop, aime_wide_loop_audit
+from rsicomposer.algorithms.meta_rsi import aime_model_stage, aime_run_config, aime_wide_loop_audit
 from rsicomposer.algorithms.meta_rsi.campaign import campaign_config
 
 
@@ -22,7 +22,9 @@ ROLES = {'train': 'train', 'search': 'search', 'validation': 'validation'}
 def model_config(run, *, paper_kernel=False):
     options = {'controller': {'order': ['data', 'model', 'harness'], 'campaign': {'track': 'adaptive'}},
                'labs': {'math': {'manifest': str(MANIFEST), 'split_roles': ROLES, 'aime': {}}, 'reflect': {}}}
-    return aime_wide_loop.model_driven_config({'data_dir': str(run), 'framework': {
+    return aime_run_config.model_driven_config({
+        'objective': 'Validate target-driven MetaRSI mechanisms on historical development only',
+        'data_dir': str(run), 'framework': {
         'method': {'name': 'meta_rsi', 'config': options}}}, paper_kernel=paper_kernel)
 
 
