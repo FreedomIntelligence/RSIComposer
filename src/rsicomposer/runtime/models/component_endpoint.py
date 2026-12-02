@@ -4,6 +4,7 @@ Tokens select a host session, never a client-supplied provider or component.
 In-process plugins remain trusted Python code, not an isolation boundary.
 """
 from contextlib import contextmanager
+from dataclasses import asdict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import secrets
@@ -11,7 +12,7 @@ import threading
 import time
 from uuid import uuid4
 
-from rsicomposer.loops.contracts.model_service import GenerationRequest, ModelTransportError, ModelResponseError
+from rsicomposer.loops.contracts.model_service import GenerationRequest, ModelTransportError, ModelResponseError, TokenUsage
 from rsicomposer.runtime.models.accounting import HostAdmissionStop
 from rsicomposer.runtime.models.model_session import HostModelSession
 from rsicomposer.runtime.execution.budget import BudgetExhausted
@@ -262,7 +263,11 @@ class ComponentModelServer:
                     import re
                     reason = error.reason if isinstance(error.reason, str) and re.fullmatch(r'[a-z_]{1,64}', error.reason) else 'provider_rejected'
                     self.reply(502, {'error': {'message': 'Host model provider rejected its response',
-                        'type': 'ModelResponseError', 'reason': reason, 'retryable': bool(error.retryable)}})
+                        'type': 'ModelResponseError', 'reason': reason, 'retryable': bool(error.retryable),
+                        'finish_reason': error.finish_reason if error.finish_reason in ('stop', 'length', 'tool_calls', 'content_filter') else None,
+                        'provider_model': error.provider_model if any(model.model_id == error.provider_model
+                            for model in credential._session.models) else None,
+                        'usage': asdict(error.usage) if isinstance(error.usage, TokenUsage) else None}})
                 except ModelTransportError:
                     self.reply(502, {'error': {'message': 'Host model provider failed'}})
                 except (ValueError, TypeError, KeyError):

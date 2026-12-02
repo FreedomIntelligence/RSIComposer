@@ -1,0 +1,54 @@
+objective = "Improve the solver over ten consecutive rounds of Self-Reflection on the 60 AIME 2024 and 2025 development problems."
+data_dir = "../run"
+max_decision_steps = 512
+
+[budget]
+# One shared baseline, ten rule proposals and twenty single-proposal trials.
+seconds = 604800
+model_calls = 1500
+
+[backends.chat]
+kind = "chat_completions"
+endpoint = "http://127.0.0.1:8014/v1"
+json_mode = false
+timeout_seconds = 3600
+
+[roles.actor]
+backend_id = "chat"
+model_id = "Qwen/Qwen3.5-9B"
+revision = "c202236235762e1c871ad0ccb60c8ee5ba337b9a"
+
+[roles.decision_maker]
+backend_id = "chat"
+model_id = "Qwen/Qwen3.5-9B"
+revision = "c202236235762e1c871ad0ccb60c8ee5ba337b9a"
+
+[framework.controller]
+name = "drsi_reflection_parent"
+
+[framework.controller.config]
+rounds = 10
+initial_instruction = "Solve the math problem and check your answer."
+task_description = "Solve competition mathematics problems and return the final integer in the required format."
+max_output_tokens = 32768
+trial_budget = { seconds = 14400, model_calls = 64 }
+
+[framework.controller.config.trial_lab]
+evaluation_concurrency = 8
+manifest = "/home/jovyan/projects/RSIComposer/.local/drsi-aime/manifest-dev-2024-2025.json"
+split_roles = { dev = "dev" }
+primary_metric = { aggregate = "pooled-accuracy" }
+max_output_tokens = 32768
+
+[framework.labs.math]
+name = "drsi_reflection_math"
+
+[framework.labs.math.config]
+evaluation_concurrency = 8
+manifest = "/home/jovyan/projects/RSIComposer/.local/drsi-aime/manifest-dev-2024-2025.json"
+split_roles = { dev = "dev" }
+primary_metric = { aggregate = "pooled-accuracy" }
+max_output_tokens = 32768
+
+[framework.labs.reflect]
+name = "self_reflection"

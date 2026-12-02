@@ -178,7 +178,10 @@ class NativeChatBackend(RemoteModelBackend):
             reject('model_identity_mismatch')
         if data.get('model_revision', request.model.revision) != request.model.revision:
             reject('model_revision_mismatch')
+        usage = None
         try:
+            counts = data.get('usage')
+            usage = TokenUsage(counts.get('prompt_tokens'), counts.get('completion_tokens')) if counts else None
             message = data['choices'][0]['message']
             if not isinstance(message, dict):
                 reject('malformed_message', retryable=True)
@@ -211,9 +214,8 @@ class NativeChatBackend(RemoteModelBackend):
                     reject('invalid_json', retryable=True)
                 if not isinstance(decoded, dict):
                     reject('nonobject_json', retryable=True)
-            usage = data.get('usage')
-            usage = TokenUsage(usage.get('prompt_tokens'), usage.get('completion_tokens')) if usage else None
-        except ModelResponseError:
+        except ModelResponseError as error:
+            error.usage = usage
             raise
         except (KeyError, IndexError, TypeError, AttributeError, ValueError):
             reject('malformed_response_fields', retryable=True)
@@ -281,14 +283,7 @@ class NativeChatBackend(RemoteModelBackend):
                         'capture_truncated': len(body) > response_limit})
                 if (code == 502 and (self.binding.credential_env or '').startswith('RSICOMPOSER_NESTED_MODEL_TOKEN_')
                         and len(body) <= response_limit):
-                    try:
-                        details = json.loads(body)['error']
-                        if (details.get('type') == 'ModelResponseError' and isinstance(details.get('reason'), str)
-                                and type(details.get('retryable')) is bool):
-                            delegated_error = ModelResponseError('Nested model provider rejected its response',
-                                reason=details['reason'], retryable=details['retryable'])
-                    except (ValueError, TypeError, KeyError, AttributeError):
-                        pass
+                    delegated_error = self._gateway_response_error(body)
             finally:
                 exc.close()
             if delegated_error is not None:

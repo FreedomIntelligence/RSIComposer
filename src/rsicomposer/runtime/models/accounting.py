@@ -12,7 +12,7 @@ from collections.abc import Mapping
 from dataclasses import asdict, replace
 from pathlib import Path
 
-from rsicomposer.loops.contracts.model_service import ModelRef, ModelResponseError
+from rsicomposer.loops.contracts.model_service import ModelRef, ModelResponseError, TokenUsage
 from rsicomposer.runtime.models.activation import validate_activation_route
 from rsicomposer.runtime.storage.files import atomic_write, json_bytes
 
@@ -217,7 +217,8 @@ class AccountedModelBackend:
             self._append('model_errors.jsonl', {'call': ident, 'at': time.time(), **attribution,
                 'response_attempt': response_attempt,
                 **({'reason': exc.reason, 'retryable': exc.retryable,
-                    'finish_reason': exc.finish_reason, 'provider_model': exc.provider_model}
+                    'finish_reason': exc.finish_reason, 'provider_model': exc.provider_model,
+                    'usage': asdict(exc.usage) if isinstance(exc.usage, TokenUsage) else None}
                    if isinstance(exc, ModelResponseError) else {}),
                 'error': f'{type(exc).__name__}: {exc}'})
             raise

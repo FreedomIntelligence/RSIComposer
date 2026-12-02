@@ -82,7 +82,10 @@ class _DelegatedSession(HostModelSession):
         counter = self._counters.get(request.model.backend_id)
         if counter is None:
             raise NotImplementedError('This delegated provider has no native token counter')
-        return _with_active(self._budget, lambda _: counter(request))
+        # Admit tokenization while the allocation is live, then release its ledger
+        # lock before waiting for the provider. Generation reserves independently.
+        _with_active(self._budget, lambda _: None)
+        return counter(request)
 
     def derive(self, budget):
         return _DelegatedSession(self.backends, self.models, budget=budget, counters=self._counters)
@@ -115,6 +118,10 @@ def prepare_nested_models(access, child_budget, call_id, host_config, version, l
     approved_routes = {model_route_key(config) for config in _configured_routes(host_config)}
     with access._lock:
         existing_components = tuple(access._components.values())
+    # A fallback provider account serves the mounted child Labs. Inherit the
+    # parallelism their parent already grants, including when labs are inherited.
+    capacity = max((item.max_concurrent for item in existing_components
+                    if item.name.startswith('lab:') and (labs is None or item.name[4:] in labs)), default=1)
     for existing in existing_components:
         with existing._lock:
             approved_routes.update(existing._route_configs)
@@ -213,7 +220,7 @@ def prepare_nested_models(access, child_budget, call_id, host_config, version, l
                 wire = (raw if getattr(raw, 'supports_response_schema', False) else
                         access.transport_factory(native_binding, models={model: model.model_id for model in selected}))
                 account = component._account('nested-backend:' + backend_id, wire,
-                                              max_input_tokens=None, models=selected)
+                                              max_concurrent=capacity, max_input_tokens=None, models=selected)
                 raw = wire
             if account.token_counter is not None or account.provider_token_counter or account.tokenizer is not None:
                 counter = account.count_tokens

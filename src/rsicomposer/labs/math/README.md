@@ -39,6 +39,11 @@ shows the entry for the `framework.labs.math` alias of a run config.
 }
 ```
 
+`evaluation_concurrency` (default 1) bounds the number of questions the instruction
+runtime can send to the actor at once. A value of 8 keeps up to eight independent
+requests in flight. The Lab records results in split order and includes the active
+concurrency in the benchmark protocol.
+
 `grading_workers` (default 1) grades with verifiers that must run on a main
 thread, such as `math_verify`, in that many worker processes.
 
@@ -138,7 +143,7 @@ a domain agent that sets fields it does not accept.
 
 | Runtime | Domain agent | Settings recorded in the protocol | Trust | Used by |
 | --- | --- | --- | --- | --- |
-| `instruction` | An instruction; one actor call per problem | `temperature`, `max_output_tokens` | `data` | `MathLab` |
+| `instruction` | An instruction; one actor call per problem | `temperature`, `max_output_tokens`, `evaluation_concurrency` when greater than 1 | `data` | `MathLab` |
 | `prompt-template` | An instruction rendered into a versioned prompt, answered by the actor under a call budget | `template`, `system`, `temperature`, `top_p`, `seed`, `max_output_tokens`, `max_model_calls` | `data` | GEPA, OPRO |
 | `step-program` | A `step(problem, history)` program run in a bwrap sandbox, with the Lab calling a fixed model pool for it | `max_calls`, `seed`, `temperature`, `max_tokens`, `timeout`, `trials`, `sandbox_timeout` | `sandboxed-code` | the RRSI and Meta-Agent harness Lab |
 | `checkpoint` | A checkpoint reference; an engine the Lab owns generates | `engine`, `temperature`, `max_new_tokens` | `data` | ReST^EM, STaR, FT-Agent |

@@ -23,7 +23,7 @@ batches. `run` is a Run: this call's own context and the resources the Lab lends
 nothing about one evaluation is stored on the Lab and two evaluations cannot see each
 other. A runtime never reaches the host's artifacts, graders or other splits.
 """
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextvars import copy_context
 from dataclasses import dataclass, field
 from hashlib import sha256
@@ -64,16 +64,53 @@ class InstructionRuntime:
     model_access: str = 'lab-mediated'
     accepts: DomainAgentSpec = DomainAgentSpec('instruction', {'instruction': {'type': 'string', 'required': True}}, 'data')
 
+    evaluation_concurrency: int = field(default=1, kw_only=True)
+
+    def __post_init__(self):
+        if type(self.evaluation_concurrency) is not int or self.evaluation_concurrency < 1:
+            raise ValueError('evaluation_concurrency must be a positive integer')
+
     @property
     def settings(self):
-        return _settings(temperature=self.temperature, max_output_tokens=self.max_output_tokens)
+        settings = _settings(temperature=self.temperature, max_output_tokens=self.max_output_tokens)
+        # Serial evaluations keep the protocol ID of existing receipts and checkpoints.
+        if self.evaluation_concurrency > 1:
+            settings['evaluation_concurrency'] = self.evaluation_concurrency
+        return settings
 
     def run(self, domain_agent, problems, run):
         instruction = domain_agent['instruction']
         if not isinstance(instruction, str) or not instruction.strip():
             raise LabToolError('instruction must be nonempty text')
-        return [run.ask(problem, instruction, seed=None, temperature=self.temperature,
-                        max_output_tokens=self.max_output_tokens) for problem in problems]
+
+        def answer(problem):
+            return run.ask(problem, instruction, seed=None, temperature=self.temperature,
+                           max_output_tokens=self.max_output_tokens)
+
+        if self.evaluation_concurrency == 1:
+            return [answer(problem) for problem in problems]
+
+        rows = tuple(problems)
+        attempts = [None] * len(rows)
+        next_index = 0
+        pending = {}
+        # Only the caller writes attempts. Each submitted row gets its own Host operation
+        # context. Leaving the pool on error drains all admitted calls before the Lab fails.
+        with ThreadPoolExecutor(max_workers=self.evaluation_concurrency) as pool:
+            while pending or next_index < len(rows):
+                while next_index < len(rows) and len(pending) < self.evaluation_concurrency:
+                    future = pool.submit(copy_context().run, answer, rows[next_index])
+                    pending[future] = next_index
+                    next_index += 1
+                completed, _ = wait(pending, return_when=FIRST_COMPLETED)
+                for future in completed:
+                    index = pending.pop(future)
+                    try:
+                        attempts[index] = future.result()
+                    except Exception as error:
+                        error.add_note(f'Actor generation failed for math problem {rows[index].id!r}')
+                        raise
+        return attempts
 
 
 @dataclass(frozen=True)
@@ -195,7 +232,8 @@ class CheckpointRuntime:
 
 
 RUNTIMES = {
-    'instruction': lambda options: InstructionRuntime(**_only(options, {'temperature', 'max_output_tokens'}, 'instruction')),
+    'instruction': lambda options: InstructionRuntime(**_only(
+        options, {'temperature', 'max_output_tokens', 'evaluation_concurrency'}, 'instruction')),
     'step-program': lambda options: StepProgramRuntime(**_only(
         options, {'max_calls', 'seed', 'temperature', 'max_tokens', 'timeout', 'trials', 'sandbox_timeout'},
         'step-program')),

@@ -35,7 +35,7 @@ together, the config declares primary_metric, either {"benchmark": name} or
 {"aggregate": "pooled-accuracy" | "benchmark-mean"}, and `accuracy` is that value.
 """
 from concurrent.futures import ProcessPoolExecutor
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, replace
 import json
 import multiprocessing
 from time import monotonic
@@ -52,7 +52,7 @@ from rsicomposer.loops.contracts.profiles import DEV, SEALED, TRAIN, MetricSpec
 from rsicomposer.runtime.observation import report_samples
 
 from .attempt import Attempt
-from .runtimes import Run
+from .runtimes import InstructionRuntime, Run
 from .tasks import load_splits
 from .verifiers import VERIFIERS
 
@@ -77,7 +77,7 @@ class MathLab:
     # The runtime that answers problems; all of its settings are recorded in every benchmark's protocol.
     # A subclass makes its own in make_runtime() and runs it from solve(): a Lab never runs one runtime
     # while recording another.
-    runtime_factory = staticmethod(lambda: __import__('rsicomposer.labs.math.runtimes', fromlist=['x']).InstructionRuntime())
+    runtime_factory = staticmethod(InstructionRuntime)
 
     def __init__(self, context, config):
         self.validate_config(config)
@@ -88,6 +88,19 @@ class MathLab:
         self.roles = {name: _SPLIT_ROLES[role] for name, role in self.role_names.items()}
         self.max_output_tokens = config.get('max_output_tokens', 32768)
         self.runtime = self.make_runtime(config)
+        concurrency = config.get('evaluation_concurrency', 1)
+        runtime_options = {}
+        if 'actor_temperature' in config:
+            runtime_options['temperature'] = self.checked_actor_temperature(config['actor_temperature'])
+        if concurrency > 1:
+            runtime_options['evaluation_concurrency'] = concurrency
+        if runtime_options:
+            if not isinstance(self.runtime, InstructionRuntime):
+                raise ValueError('actor_temperature and evaluation_concurrency require the instruction runtime')
+            self.runtime = replace(self.runtime, **runtime_options)
+        # The Host creates this Lab's metered actor account lazily on its first call.
+        if concurrency > 1 and hasattr(self.models, 'max_concurrent'):
+            self.models.max_concurrent = max(self.models.max_concurrent, concurrency)
         self.datasets, self.bindings, self.manifest_sha256, self.benchmarks = load_splits(
             config['manifest'], self.roles, verifiers=self.verifiers, role_names=self.role_names,
             budgets=self.source_budgets, max_output_tokens=self.max_output_tokens,
@@ -111,11 +124,20 @@ class MathLab:
         return actor
 
     @staticmethod
+    def checked_actor_temperature(value):
+        """Canonical temperature for the native actor request and its versioned protocol."""
+        if type(value) not in (int, float) or not 0 <= value <= 2:
+            raise ValueError('actor_temperature must be a finite number from 0 through 2')
+        return float(value or 0.0)
+
+    @staticmethod
     def validate_config(config):
         required = {'manifest', 'split_roles'}
         if not required <= config.keys() or config.keys() - required - {
-                'max_output_tokens', 'grading_workers', 'primary_metric'}:
+                'max_output_tokens', 'grading_workers', 'evaluation_concurrency', 'actor_temperature', 'primary_metric'}:
             raise ValueError('Math Lab requires manifest and split_roles')
+        if 'actor_temperature' in config:
+            MathLab.checked_actor_temperature(config['actor_temperature'])
         manifest, roles = config['manifest'], config['split_roles']
         if not isinstance(manifest, str) or not manifest.strip():
             raise ValueError('Math Lab manifest must be a nonempty file path')
@@ -124,7 +146,7 @@ class MathLab:
                        for name, role in roles.items())
                 or list(roles.values()).count('sealed') > 1):
             raise ValueError('Assign math splits train, dev or sealed, with at most one combined sealed split')
-        for key, default in (('max_output_tokens', 32768), ('grading_workers', 1)):
+        for key, default in (('max_output_tokens', 32768), ('grading_workers', 1), ('evaluation_concurrency', 1)):
             value = config.get(key, default)
             if type(value) is not int or value < 1:
                 raise ValueError(f'{key} must be a positive integer')
@@ -294,12 +316,9 @@ class MathLab:
         try:
             response = (generate or self.models.generate)(request)
         except ModelResponseError as error:
-            if error.finish_reason == 'length':
-                status = 'truncated'
-            elif error.reason == 'empty_response':
-                status = 'invalid_format'
-            else:
+            if error.reason not in ('output_truncated', 'empty_response', 'empty_or_invalid_content'):
                 raise
+            status = 'truncated' if error.reason == 'output_truncated' or error.finish_reason == 'length' else 'invalid_format'
             return Attempt(None, status, error.finish_reason, _usage(error.usage), False,
                            round(monotonic() - started, 6))
         return Attempt(response.text, 'truncated' if response.finish_reason == 'length' else 'answered',

@@ -62,6 +62,21 @@ class RemoteModelBackend:
     def _auth_headers(self, key):
         return {'Authorization': f'Bearer {key}'} if key else {}
 
+    @staticmethod
+    def _gateway_response_error(body):
+        """Restore the sanitized metadata of one host-rejected provider attempt."""
+        try:
+            details = json.loads(body)['error']
+            if (details.get('type') != 'ModelResponseError' or not isinstance(details.get('reason'), str)
+                    or type(details.get('retryable')) is not bool):
+                return None
+            usage = details.get('usage')
+            return ModelResponseError('Nested model provider rejected its response',
+                reason=details['reason'], retryable=details['retryable'], finish_reason=details.get('finish_reason'),
+                provider_model=details.get('provider_model'), usage=TokenUsage(**usage) if usage is not None else None)
+        except (ValueError, TypeError, KeyError, AttributeError):
+            return None
+
     def _post(self, route, payload):
         import os
         from urllib.error import HTTPError, URLError
@@ -86,7 +101,15 @@ class RemoteModelBackend:
                 body = response.read(self.binding.max_response_bytes + 1)
         except HTTPError as exc:
             status = exc.code
-            exc.close()
+            try:
+                if status == 502 and (self.binding.credential_env or '').startswith('RSICOMPOSER_NESTED_MODEL_TOKEN_'):
+                    body = exc.read(self.binding.max_response_bytes + 1)
+                    if len(body) <= self.binding.max_response_bytes:
+                        rejected = self._gateway_response_error(body)
+                        if rejected is not None:
+                            raise rejected from None
+            finally:
+                exc.close()
             raise ModelTransportError(f"Model service returned HTTP {status}") from None
         except (URLError, TimeoutError, OSError):
             raise ModelTransportError("Model service could not be reached or timed out") from None

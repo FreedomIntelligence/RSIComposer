@@ -1,0 +1,50 @@
+objective = "Compare the current and proposed rewrite-rule Controllers in one matched pair of native child AIME runs."
+data_dir = "../run"
+max_decision_steps = 128
+
+[budget]
+seconds = 86400
+model_calls = 200
+
+[backends.chat]
+kind = "chat_completions"
+endpoint = "http://127.0.0.1:8001/v1"
+json_mode = false
+timeout_seconds = 3600
+
+[roles.actor]
+backend_id = "chat"
+model_id = "Qwen/Qwen3.5-9B"
+revision = "c202236235762e1c871ad0ccb60c8ee5ba337b9a"
+
+[roles.decision_maker]
+backend_id = "chat"
+model_id = "Qwen/Qwen3.5-9B"
+revision = "c202236235762e1c871ad0ccb60c8ee5ba337b9a"
+
+[framework.controller]
+name = "drsi_reflection_parent"
+
+[framework.controller.config]
+initial_instruction = "Solve the math problem and check your answer."
+task_description = "Solve competition mathematics problems and return the final integer in the required format."
+max_output_tokens = 32768
+trial_budget = { seconds = 14400, model_calls = 64 }
+
+[framework.controller.config.trial_lab]
+manifest = "/home/jovyan/projects/RSIComposer/.local/drsi-aime/manifest-dev-2024-2025.json"
+split_roles = { dev = "dev" }
+primary_metric = { aggregate = "pooled-accuracy" }
+max_output_tokens = 32768
+
+[framework.labs.math]
+name = "drsi_reflection_math"
+
+[framework.labs.math.config]
+manifest = "/home/jovyan/projects/RSIComposer/.local/drsi-aime/manifest-dev-2024-2025.json"
+split_roles = { dev = "dev" }
+primary_metric = { aggregate = "pooled-accuracy" }
+max_output_tokens = 32768
+
+[framework.labs.reflect]
+name = "self_reflection"
