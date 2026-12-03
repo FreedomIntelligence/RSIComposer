@@ -138,7 +138,7 @@ class OPROController:
                 self.emit('candidate', {'candidate_id': candidate_id(instruction),
                                         'instruction': instruction, 'round': self.round})
                 key = candidate_id(instruction)
-                report_version(key, label=f'Prompt {key[:8]}', round_index=self.round + 1,
+                report_version(key, label=f"Prompt {key.removeprefix('prompt-')[:6]}", round_index=self.round + 1,
                                parent_ids=(), source_decision_ids=tuple(ident for _, ident in history[-24:]))
                 emit_observation('opro.proposal', observation_id('opro.proposal', key), subject=key,
                                  scope=f'round-{self.round + 1}', links={'evidence': [ident for _, ident in history[-128:]]},
@@ -157,6 +157,9 @@ class OPROController:
             key = request['candidate_id']
             if instruction == self.initial:
                 report_version(key, label='Baseline', round_index=0, parent_ids=())
+                # Publish the initial instruction too, so every candidate can be compared with it.
+                emit_observation('opro.proposal', observation_id('opro.proposal', key), subject=key, scope='round-0',
+                                 fields={'round': 0}, components={'instruction': instruction})
             report_version_evaluation(key, feedback.call_id)
             self.emit('evaluation', {'candidate_id': candidate_id(instruction), 'instruction': instruction,
                 'phase': label, 'score': score, 'count': count, 'round': request['round'],
