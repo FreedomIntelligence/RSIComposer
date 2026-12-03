@@ -217,6 +217,7 @@ class ComponentModelServer:
             raise ValueError('Endpoint limits must be positive integers')
         self._lock, self._tokens, self._closed = threading.RLock(), {}, False
         self._issued_tokens = set()
+        self._max_connections = max_connections
         owner = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -279,23 +280,31 @@ class ComponentModelServer:
 
         class Server(ThreadingHTTPServer):
             daemon_threads = False
-            slots = threading.BoundedSemaphore(max_connections)
+            request_queue_size = 128
+            connections, guard = 0, threading.Lock()
+
+            def release(self):
+                with self.guard:
+                    self.connections -= 1
 
             def process_request(self, request, client_address):
-                if not self.slots.acquire(blocking=False):
+                with self.guard:
+                    admitted = self.connections < owner._connection_limit()
+                    self.connections += admitted
+                if not admitted:
                     self.shutdown_request(request)
                     return
                 try:
                     super().process_request(request, client_address)
                 except BaseException:
-                    self.slots.release()
+                    self.release()
                     raise
 
             def process_request_thread(self, request, client_address):
                 try:
                     super().process_request_thread(request, client_address)
                 finally:
-                    self.slots.release()
+                    self.release()
 
         if (not isinstance(bind_host, str) or not bind_host or not isinstance(advertise_host, str)
                 or not advertise_host or any(c in advertise_host for c in '/:@?#')):
@@ -304,6 +313,16 @@ class ComponentModelServer:
         self.base_url = f'http://{advertise_host}:{self.server.server_port}/v1'
         self.thread = threading.Thread(target=lambda: self.server.serve_forever(poll_interval=.05), daemon=True)
         self.thread.start()
+
+    def _connection_limit(self):
+        """max_connections for control calls, plus one per generation the issued sessions admit at once.
+
+        A session queues generations beyond its own concurrency, so a connection it would
+        admit must not be dropped here.
+        """
+        with self._lock:
+            return self._max_connections + sum(backend.max_concurrent for credential in self._tokens.values()
+                                               for backend in credential._session.backends.values())
 
     @property
     def secret_values(self):
