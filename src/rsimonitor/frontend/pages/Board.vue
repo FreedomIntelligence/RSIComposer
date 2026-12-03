@@ -3,7 +3,7 @@
   <section class="card">
     <header>
       <h2>{{ t('执行泳道') }}</h2>
-      <span class="note">{{ t('竖线是 Controller 决策（浅色 = 没有上报理由），色块是操作；彩色块是评测，蓝色闪烁是正在运行') }}</span>
+      <span class="note">{{ t('竖线是 Controller 的决策，色块是操作；绿色是评测，蓝色是正在运行') }}</span>
       <span class="space"></span>
       <div class="seg" role="group" :aria-label="t('横轴')">
         <button type="button" :aria-pressed="mode === 'seq'" @click="mode = 'seq'">{{ t('按顺序') }}</button>
@@ -33,7 +33,7 @@ const mode = ref('seq');
 const select = id => { store.selectedId = id; };
 </script>
 <style scoped>
-.feed-split { display: grid; grid-template-columns: minmax(0, 1.3fr) minmax(320px, 1fr); gap: 14px; align-items: start; }
-.foot-note { margin: 0; padding: 0 14px 10px; font-size: 12px; color: var(--ink-3); }
+.feed-split { display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(340px, 1fr); gap: 16px; align-items: start; }
+.foot-note { margin: 0; padding: 0 20px 14px; font-size: 12px; color: var(--ink-3); }
 @media (max-width: 1100px) { .feed-split { grid-template-columns: minmax(0, 1fr); } }
 </style>

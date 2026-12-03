@@ -91,12 +91,12 @@ const metricSeries = computed(() => views.value.map((item, i) => {
 }));
 </script>
 <style scoped>
-.head h1 { font-size: 20px; font-weight: 600; margin: 0; }
+.head h1 { font-size: 26px; font-weight: 600; letter-spacing: -.02em; margin: 0; }
 .sub { color: var(--ink-2); font-size: 13px; margin: 3px 0 0; }
 .pad { padding: 16px; }
 .table-wrap { overflow-x: auto; }
 table { border-collapse: collapse; width: 100%; }
-th, td { padding: 8px 12px; border-bottom: 1px solid var(--line); font-size: 13px; text-align: left; white-space: nowrap; }
+th, td { padding: 8px 12px; border-bottom: .5px solid var(--line); font-size: 13px; text-align: left; white-space: nowrap; }
 th { font-weight: 500; font-size: 12px; color: var(--ink-3); }
 .r { text-align: right; }
 .swatch { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 8px; vertical-align: middle; }
@@ -104,5 +104,5 @@ th { font-weight: 500; font-size: 12px; color: var(--ink-3); }
 .tiny { font-size: 11px; padding: 0 5px; margin-left: 6px; }
 .strong { font-weight: 600; }
 .foot-note { margin: 0; padding: 8px 14px 12px; font-size: 12px; color: var(--ink-3); }
-select { padding: 4px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); font: 12px var(--mono); max-width: 100%; }
+select { padding: 5px 10px; border: 0; border-radius: 8px; background: var(--sunk); font: 12px var(--mono); max-width: 100%; }
 </style>

@@ -7,6 +7,7 @@ const LIVE = new Set(['running', 'starting', 'waiting', 'pending']);
 export const SEALED_PHASE = 'host_finish';
 
 export function operationsOf(snap) {
+  let round = null;
   return rows(snap.decisions).filter(row => typeof row.operation === 'string')
     .map((row, order) => ({row, order}))
     .sort((a, b) => (time(a.row.started_at) ?? 0) - (time(b.row.started_at) ?? 0) || a.order - b.order)
@@ -14,7 +15,8 @@ export function operationsOf(snap) {
       const alias = row.operation.includes('.') ? row.operation.split('.')[0] : row.operation;
       const host = row.actor ? row.actor === 'host' : row.phase === SEALED_PHASE || alias === 'host';
       const lab = row.lab || (alias !== 'host' ? alias : null);
-      return {...row, id: row.call_id || row.decision_id, index, alias, lab, actor: host ? 'host' : 'lab',
+      if (Number.isFinite(row.round)) round = row.round;
+      return {...row, phaseRound: round, id: row.call_id || row.decision_id, index, alias, lab, actor: host ? 'host' : 'lab',
         lane: host ? 'host' : 'lab:' + lab, name: row.operation.slice(row.operation.indexOf('.') + 1),
         sealed: row.phase === SEALED_PHASE, live: LIVE.has(row.status),
         start: time(row.started_at), end: time(row.finished_at)};
@@ -78,8 +80,10 @@ export function budgetOf(snap, decisions) {
   };
 }
 
+/** Lanes in a fixed order: Controller, then the Host only when it ran something, then each Lab. */
 export function lanesOf(ops) {
-  return ['controller', 'host', ...new Set(ops.filter(op => op.actor === 'lab').map(op => op.lane))];
+  return ['controller', ...(ops.some(op => op.actor === 'host') ? ['host'] : []),
+    ...new Set(ops.filter(op => op.actor === 'lab').map(op => op.lane))];
 }
 
 export function derive(snap) {
@@ -103,6 +107,20 @@ export function resultSummary(view, split = 'dev') {
     sealed: view.evals.filter(ev => ev.sealed && Number.isFinite(ev.value)),
     count: list.length,
   };
+}
+
+/** Running best on one split, as a step series: the score the run could stand on after each evaluation. */
+export function bestSoFar(view, split) {
+  let best = null;
+  return view.evals.filter(ev => !ev.sealed && Number.isFinite(ev.value)).map((ev, i) => {
+    if (ev.split === split && (best === null || (view.primary.lower ? ev.value < best : ev.value > best))) best = ev.value;
+    return best === null ? null : {x: i + 1, y: best};
+  }).filter(Boolean);
+}
+
+/** Operations that failed, newest first. */
+export function failures(view) {
+  return view.ops.filter(op => op.status === 'failed').reverse();
 }
 
 /** The split used for selection: dev when present, else whichever split has most evaluations. */
@@ -133,4 +151,14 @@ export function logText(message, t) {
   if (match) return `${match[1]} · ${t({started: '开始', completed: '完成', failed: '失败', cancelled: '已取消', unknown: '未知'}[match[2]])}`;
   const old = /^(.*) · 开始$/.exec(message || '');
   return old ? `${old[1]} · ${t('开始')}` : message;
+}
+
+/** The latest Controller reason that names what the run is doing. */
+export function latestReason(view) {
+  for (let i = view.decisions.list.length - 1; i >= 0; i--) {
+    const reason = view.decisions.list[i].reason;
+    if (typeof reason === 'string' && reason.trim()) return reason.trim();
+  }
+  const op = view.ops.findLast(item => typeof item.reason === 'string' && item.reason.trim());
+  return op ? op.reason.trim() : '';
 }

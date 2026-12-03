@@ -19,7 +19,8 @@
         <h3>{{ group.name || t('未分组') }} <span class="faint">{{ group.charts.length }}</span></h3>
         <div class="grid">
           <article v-for="chart in group.charts" :key="chart.name" class="mcard">
-            <header><span class="mono">{{ chart.short }}</span><b class="num">{{ metricText(chart.name, chart.last) }}</b></header>
+            <header><span class="mono">{{ chart.short }}</span><b class="num">{{ metricText(chart.name, chart.last) }}</b>
+              <button type="button" class="ghost expand" :title="t('放大')" :aria-label="t('放大 {p0}', {p0: chart.name})" @click="expanded = chart.name"><Icon name="maximize-2" /></button></header>
             <LineChart :series="chart.series" :height="170" :integer-x="axis !== 'elapsed'" :smoothing="smoothing" :direct-labels="false"
               :y-format="metricFormat(chart.name)" :x-title="xTitle" :label="chart.name" />
             <p class="faint small num">{{ t('{p0} 个点', {p0: chart.count}) }}<template v-if="chart.folded"> · {{ t('只画前 {p0} 个序列', {p0: MAX_SERIES}) }}</template></p>
@@ -28,16 +29,27 @@
       </section>
     </div>
   </section>
+  <div v-if="big" class="overlay" @click.self="expanded = ''">
+    <section class="card big" role="dialog" aria-modal="true" :aria-label="big.name">
+      <header><h2 class="mono">{{ big.name }}</h2><span class="note">{{ t('拖动框选放大，双击还原') }}</span><span class="space"></span>
+        <button type="button" class="ghost" :aria-label="t('关闭')" @click="expanded = ''"><Icon name="x" /></button></header>
+      <div class="body">
+        <LineChart :series="big.series" :height="440" :smoothing="smoothing" :direct-labels="false" :integer-x="axis !== 'elapsed'"
+          :y-format="metricFormat(big.name)" :x-title="xTitle" :label="big.name" />
+      </div>
+    </section>
+  </div>
 </template>
 <script setup>
-import {computed, ref, watch} from 'vue';
+import {computed, onBeforeUnmount, onMounted, ref, watch} from 'vue';
+import Icon from '../components/Icon.vue';
 import LineChart from '../components/LineChart.vue';
 import {t} from '../app/i18n.js';
 import {duration, metricFormat, metricText} from '../app/format.js';
 import {metricGroups, namespaceOf} from '../app/model.js';
 const props = defineProps({view: {type: Object, required: true}});
 const MAX_SERIES = 8, COLORS = ['var(--s1)', 'var(--s2)', 'var(--s3)', 'var(--s4)', 'var(--s5)', 'var(--s6)', 'var(--s7)', 'var(--s8)'];
-const query = ref(''), smoothing = ref(0);
+const query = ref(''), smoothing = ref(0), expanded = ref('');
 const byName = computed(() => metricGroups(props.view.snap));
 const names = computed(() => [...byName.value.keys()].sort());
 const hasStep = computed(() => [...byName.value.values()].some(points => points.some(p => Number.isFinite(p.step))));
@@ -58,6 +70,10 @@ function chartOf(name) {
     points: bySeries.get(key).map((p, ordinal) => ({x: xOf(p, ordinal + 1), y: p.value})).filter(p => Number.isFinite(p.x))}));
   return {name, short: name.slice(name.lastIndexOf('/') + 1), series, last: points.at(-1).value, count: points.length, folded: keys.length > MAX_SERIES};
 }
+const closeOnEscape = event => { if (event.key === 'Escape' && expanded.value) { expanded.value = ''; event.stopPropagation(); } };
+onMounted(() => addEventListener('keydown', closeOnEscape, true));
+onBeforeUnmount(() => removeEventListener('keydown', closeOnEscape, true));
+const big = computed(() => expanded.value && byName.value.has(expanded.value) ? chartOf(expanded.value) : null);
 const groups = computed(() => {
   const needle = query.value.trim().toLowerCase(), map = new Map();
   for (const name of names.value) {
@@ -70,14 +86,18 @@ const groups = computed(() => {
 });
 </script>
 <style scoped>
-.search { padding: 4px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); font-size: 12px; width: 160px; }
-.group + .group { margin-top: 18px; }
-.group h3 { font-size: 13px; font-weight: 600; margin: 0 0 8px; }
+.group + .group { margin-top: 22px; }
+.group h3 { font-size: 13px; font-weight: 600; margin: 0 0 10px; }
 .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 12px; }
-.mcard { border: 1px solid var(--line); border-radius: var(--r); padding: 10px 12px; min-width: 0; }
-.mcard header { display: flex; justify-content: space-between; gap: 8px; align-items: baseline; margin-bottom: 4px; }
-.mcard header span { font-size: 12px; color: var(--ink-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.mcard header b { font-size: 15px; font-weight: 500; }
-.small { font-size: 11px; margin: 2px 0 0; }
-.window-note { margin: 0; padding: 6px 14px; font-size: 12px; color: var(--warn); background: var(--warn-soft); }
+.mcard { background: var(--sunk); border-radius: 12px; padding: 12px 14px; min-width: 0; }
+.mcard header { display: flex; gap: 8px; align-items: baseline; margin-bottom: 6px; }
+.mcard header span { font-size: 12px; color: var(--ink-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
+.mcard header b { font-size: 15px; font-weight: 600; }
+.expand { min-width: 24px; height: 24px; align-self: center; }
+.small { font-size: 11px; margin: 4px 0 0; }
+.window-note { margin: 0 20px 6px; padding: 6px 10px; font-size: 12px; color: var(--warn); background: var(--warn-soft); border-radius: 8px; }
+.overlay { position: fixed; inset: 0; z-index: 40; display: grid; place-items: center; padding: 24px; background: rgba(0, 0, 0, .3);
+  -webkit-backdrop-filter: blur(4px); backdrop-filter: blur(4px); }
+.big { width: min(1100px, 100%); box-shadow: 0 24px 80px rgba(0, 0, 0, .3); }
+.big h2 { font-size: 14px; }
 </style>

@@ -50,9 +50,8 @@ const target = line => {
 };
 </script>
 <style scoped>
-.search { padding: 4px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); font-size: 12px; width: 160px; }
 .logs { font: 12px var(--mono); }
-.line { display: grid; grid-template-columns: 70px 64px 90px minmax(0, 1fr) auto; gap: 10px; padding: 4px 0; border-bottom: 1px solid var(--line); }
+.line { display: grid; grid-template-columns: 70px 64px 90px minmax(0, 1fr) auto; gap: 10px; padding: 5px 6px; border-bottom: .5px solid var(--line); }
 .msg { overflow-wrap: anywhere; white-space: pre-wrap; }
 .lv-ERROR, .lv-CRITICAL { color: var(--crit); }
 .lv-WARNING, .lv-WARN { color: var(--warn); }

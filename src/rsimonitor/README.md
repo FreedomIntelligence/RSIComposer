@@ -43,34 +43,43 @@ The bundled decision endpoint also provides `observed_decisions()` as a detached
 ## Dashboard
 
 Each run has three views. The run list on the left puts live runs first and shows each
-run's method, last update and a sparkline of its primary metric.
+run's method, how long a live run has been going and a sparkline of its primary metric.
+Hover a run and tick it to compare.
 
-- **Board.** A status strip shows decision steps used against the limit, operations and
-  failures, evaluation receipts, model calls against the limit, elapsed time, and the
-  operation running now with its own timer. A warning appears when a live run has
-  published nothing for ten minutes, when the run is simulated, and when monitoring is
-  degraded. Below it:
-  - *Quality* plots the primary metric of every evaluation receipt, one line per split.
-    The result card lists the first, best and latest scores on the selection split (dev
-    when present) and, separately, the sealed final evaluations that the Host runs after
-    the Controller finishes.
-  - *Execution lanes* draw one lane for Controller decisions, one for the Host
-    (capabilities such as `host.adopt_controller` and sealed evaluations) and one per Lab,
-    by order or by time. A faint decision tick means the Controller gave no reason.
-  - *Versions* appears when the method reports versions (see below).
-  - *Operations* lists every operation, newest first, filterable by Lab, evaluations or
-    failures. Selecting one opens its receipt: the Controller decision and reason, the
-    call's public arguments, the Lab's receipt summary or error, metrics, method events,
-    samples, artifacts and log lines.
+- **Board.** The header says in one sentence what the run is doing (the Controller's latest
+  reason and the operation running now, with its timer), then the best score on the selection
+  split and its gain over the first evaluation. Cards show decision steps and model calls
+  against their limits, operations, evaluation receipts and elapsed time. A red banner names
+  the latest failed operation and opens its receipt. Flags mark a simulated run, degraded
+  monitoring and a live run that has published nothing for ten minutes. Below:
+  - *Quality* opens with a sentence such as "Best 0.667 (operation #26, round 3), 33.3 pt
+    above the first", plots the primary metric of every evaluation receipt per split with a
+    dashed best-so-far line on the selection split, and lists first, best, latest and the
+    sealed final evaluations that the Host runs after the Controller finishes.
+  - *Execution lanes* draw one lane for Controller decisions, one for the Host when it ran
+    something (capabilities such as `host.adopt_controller`, sealed evaluations) and one per
+    Lab, by order or by time. A faint decision tick means the Controller gave no reason.
+  - *Versions* appears when the method reports versions; a row opens the version's published
+    text as a line diff against its parent.
+  - *Operations* lists every operation, newest first and grouped by round, filterable by Lab,
+    evaluations or failures. Selecting one opens its receipt: the Controller decision and
+    reason, the call's public arguments, the Lab's receipt summary or error, metrics, method
+    events, samples, artifacts and log lines. When the snapshot window is full, earlier
+    operations can be loaded from the event log (name and status only).
 - **Metrics.** Every reported scalar, grouped by the prefix before the last `/`, with one
   line per reported `series`. The x axis is the reported step, observation order or elapsed
-  time; an EMA can be overlaid on the raw line.
+  time; an EMA can be overlaid on the raw line. A chart opens enlarged; drag to zoom,
+  double-click to reset.
 - **Logs.** The run log, filterable by level, source and text, with links to the
   operation each line belongs to.
 
 **Compare** overlays the primary metric of up to six runs on their selection split, lists
 their budgets, first, best and sealed scores, and overlays any metric they share. The
 selection is part of the URL (`?compare=a,b#compare`).
+
+The browser tab shows the run's status and best score, and the bell in the toolbar sends a
+desktop notification when a live run ends. Keyboard: `1`–`4` switch views, `/` searches,
+`j`/`k` move through operations, `Esc` returns to the newest, `?` lists the shortcuts.
 
 ## Version lineage
 

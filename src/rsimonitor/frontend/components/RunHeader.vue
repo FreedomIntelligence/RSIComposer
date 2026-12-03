@@ -1,45 +1,52 @@
 <template>
-  <div class="head">
+  <header class="head">
     <div class="titlebox">
       <div class="title-row">
-        <h1>{{ snap.experiment_name || snap.run_id }}</h1>
-        <StatusPill :status="snap.status" />
-        <span v-if="snap.simulated === true" class="flag">{{ t('模拟数据：mock 模型，分数不代表真实效果') }}</span>
+        <h1 :title="snap.objective || undefined">{{ snap.experiment_name || snap.run_id }}</h1>
+        <StatusPill :status="snap.status" pill />
+        <span v-if="snap.simulated === true" class="flag" :title="t('模拟数据：mock 模型，分数不代表真实效果')">{{ t('模拟数据') }}</span>
         <span v-if="snap.observation_status === 'degraded'" class="flag">{{ t('监控降级：部分观测没有记录') }}</span>
         <span v-if="stale" class="flag">{{ t('{p0} 没有新事件', {p0: ago(store.now - updated)}) }}</span>
       </div>
-      <p class="sub">{{ subline }}</p>
-      <details v-if="snap.objective" class="objective"><summary>{{ t('实验目标') }}</summary><p>{{ snap.objective }}</p></details>
+      <p class="headline">{{ headline }}</p>
+      <p class="facts">{{ facts }}</p>
     </div>
-    <div class="tabs" role="tablist" :aria-label="t('实验视图')">
+    <div class="seg tabs" role="tablist" :aria-label="t('实验视图')">
       <button v-for="[key, label] in TABS" :key="key" type="button" role="tab" :aria-selected="store.view === key" @click="setView(key)">{{ t(label) }}</button>
     </div>
+  </header>
+  <div v-if="failed.length" class="alert" role="alert">
+    <Icon name="circle-alert" />
+    <div class="alert-text">
+      <strong>{{ snap.status === 'failed' ? t('实验失败') : t('{p0} 个操作失败', {p0: failed.length}) }}</strong>
+      <span>{{ t('最近一次：#{p0} {p1}', {p0: failed[0].index + 1, p1: failed[0].operation}) }}{{ failed[0].error ? ' — ' + failed[0].error : '' }}</span>
+    </div>
+    <button type="button" class="alert-action" @click="openOperation(failed[0].id)">{{ t('看回执') }}</button>
   </div>
   <dl class="kpis">
     <div class="kpi">
-      <dt>{{ t('决策步') }}<span v-if="view.budget.steps.derived" class="faint" :title="t('快照没有上报预算，这是按决策记录数出的近似值')"> ≈</span></dt>
-      <dd class="num">{{ view.budget.steps.used }}<small v-if="view.budget.steps.limit">/ {{ view.budget.steps.limit }}</small></dd>
-      <div v-if="view.budget.steps.limit" class="meter"><i :style="{width: Math.min(100, view.budget.steps.used / view.budget.steps.limit * 100) + '%'}"></i></div>
+      <dt>{{ t('决策步') }}<span v-if="view.budget.steps.derived" :title="t('快照没有上报预算，这是按决策记录数出的近似值')"> ≈</span></dt>
+      <dd class="num">{{ view.budget.steps.used }}<small v-if="view.budget.steps.limit"> / {{ view.budget.steps.limit }}</small></dd>
+      <div v-if="view.budget.steps.limit" class="meter"><i :style="{width: share(view.budget.steps.used, view.budget.steps.limit)}"></i></div>
     </div>
-    <div class="kpi"><dt>{{ t('操作') }}</dt><dd class="num">{{ view.ops.length }}<small :class="{bad: view.failed}">{{ view.failed ? t('失败 {p0}', {p0: view.failed}) : t('无失败') }}</small></dd></div>
-    <div class="kpi"><dt>{{ t('评测回执') }}</dt><dd class="num">{{ view.evals.length }}<small v-if="sealedCount">{{ t('封存 {p0}', {p0: sealedCount}) }}</small></dd></div>
-    <div class="kpi"><dt>{{ t('模型调用') }}</dt>
-      <dd class="num">{{ view.budget.calls ? view.budget.calls.attempted : '—' }}<small v-if="view.budget.calls?.limit">/ {{ view.budget.calls.limit }}</small></dd>
-      <div v-if="view.budget.calls?.limit" class="meter"><i :style="{width: Math.min(100, view.budget.calls.attempted / view.budget.calls.limit * 100) + '%'}"></i></div>
+    <div class="kpi"><dt>{{ t('操作') }}</dt><dd class="num">{{ view.ops.length }}<small :class="{bad: view.failed}"> {{ view.failed ? t('失败 {p0}', {p0: view.failed}) : t('无失败') }}</small></dd></div>
+    <div class="kpi"><dt>{{ t('评测回执') }}</dt><dd class="num">{{ view.evals.length }}<small v-if="sealedCount"> {{ t('封存 {p0}', {p0: sealedCount}) }}</small></dd></div>
+    <div v-if="view.budget.calls && (view.budget.calls.attempted || view.budget.calls.limit)" class="kpi">
+      <dt>{{ t('模型调用') }}</dt>
+      <dd class="num">{{ view.budget.calls.attempted }}<small v-if="view.budget.calls.limit"> / {{ view.budget.calls.limit }}</small></dd>
+      <div v-if="view.budget.calls.limit" class="meter"><i :style="{width: share(view.budget.calls.attempted, view.budget.calls.limit)}"></i></div>
     </div>
     <div class="kpi"><dt>{{ t('运行时长') }}</dt><dd class="num">{{ duration(elapsed) }}</dd></div>
-    <div class="kpi current"><dt>{{ current?.live ? t('正在运行') : t('最后一个操作') }}</dt>
-      <dd class="mono" :title="current?.operation">{{ current ? current.operation : '—' }}</dd>
-      <div v-if="current" class="faint small num">{{ current.live ? t('已运行 {p0}', {p0: duration((store.now - current.start) / 1000)}) : statusName(current.status) }}</div>
-    </div>
   </dl>
 </template>
 <script setup>
 import {computed} from 'vue';
+import Icon from './Icon.vue';
 import StatusPill from './StatusPill.vue';
 import {t} from '../app/i18n.js';
-import {ago, dateTime, duration, statusName} from '../app/format.js';
-import {setView, store} from '../app/store.js';
+import {ago, dateTime, duration, metricText, splitName} from '../app/format.js';
+import {failures, latestReason, resultSummary, selectionSplit} from '../app/model.js';
+import {openOperation, setView, store} from '../app/store.js';
 const props = defineProps({view: {type: Object, required: true}});
 const TABS = [['board', '看板'], ['metrics', '指标'], ['logs', '日志']];
 const STALE_MS = 10 * 60 * 1000;
@@ -48,35 +55,54 @@ const updated = computed(() => Date.parse(snap.value.updated_at));
 const stale = computed(() => props.view.live && store.now - updated.value > STALE_MS);
 const sealedCount = computed(() => props.view.evals.filter(ev => ev.sealed).length);
 const elapsed = computed(() => props.view.live && props.view.start ? (store.now - props.view.start) / 1000 : snap.value.workflow?.elapsed_seconds);
-const current = computed(() => props.view.ops.findLast(op => op.live) || props.view.ops.at(-1) || null);
-const subline = computed(() => [snap.value.config?.method, snap.value.config?.model_id,
-  t('开始于 {p0}', {p0: dateTime(snap.value.started_at)}),
-  snap.value.project && snap.value.project.project_id !== 'unassigned' ? snap.value.project.name : '',
-  snap.value.parent_run_id ? t('父实验 {p0}', {p0: snap.value.parent_run_id}) : ''].filter(Boolean).join(' · '));
+const failed = computed(() => failures(props.view));
+const share = (used, limit) => Math.min(100, used / limit * 100) + '%';
+const current = computed(() => props.view.ops.findLast(op => op.live) || null);
+
+/** What the run is doing now, in one sentence: the Controller's own words when it gave them. */
+const headline = computed(() => {
+  const view = props.view, op = current.value, reason = latestReason(view);
+  if (snap.value.status === 'failed' && failed.value.length) return t('失败于 {p0}', {p0: failed.value[0].operation}) + (failed.value[0].error ? '：' + failed.value[0].error : '');
+  if (op) {
+    const where = [op.split ? splitName(op.split) : '', Number.isFinite(op.phaseRound) ? t('第 {p0} 轮', {p0: op.phaseRound}) : ''].filter(Boolean).join('，');
+    const doing = t('正在运行 {p0}', {p0: op.operation}) + (where ? `（${where}）` : '') + ' · ' + t('已运行 {p0}', {p0: duration((store.now - op.start) / 1000)});
+    return reason ? `${reason} — ${doing}` : doing;
+  }
+  return reason || (view.live ? t('等待 Controller 的下一个决策') : t('实验已结束'));
+});
+/** The numbers that answer "is it working": best score, its gain, budget and start. */
+const facts = computed(() => {
+  const view = props.view, split = selectionSplit(view), summary = resultSummary(view, split);
+  const parts = [];
+  if (summary.best) {
+    const gain = summary.first && summary.best !== summary.first ? summary.best.value - summary.first.value : null;
+    parts.push(t('{p0} 最好 {p1}', {p0: splitName(split), p1: metricText(view.primary.name, summary.best.value)})
+      + (gain !== null ? t('（较首次 {p0}）', {p0: (gain >= 0 ? '+' : '−') + metricText(view.primary.name, Math.abs(gain))}) : ''));
+  }
+  if (summary.sealed.length) parts.push(t('封存集 {p0}', {p0: summary.sealed.map(ev => metricText(view.primary.name, ev.value)).join(' / ')}));
+  parts.push(snap.value.config?.method, snap.value.config?.model_id, t('开始于 {p0}', {p0: dateTime(snap.value.started_at)}));
+  if (snap.value.parent_run_id) parts.push(t('父实验 {p0}', {p0: snap.value.parent_run_id}));
+  return parts.filter(Boolean).join(' · ');
+});
 </script>
 <style scoped>
-.head { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 10px 18px; }
-.titlebox { min-width: 0; flex: 1 1 360px; }
-.title-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
-h1 { font-size: 20px; font-weight: 600; margin: 0; overflow-wrap: anywhere; }
-.sub { color: var(--ink-2); font-size: 13px; margin: 3px 0 0; }
-.objective { font-size: 13px; color: var(--ink-2); margin-top: 4px; }
-.objective summary { cursor: pointer; color: var(--ink-3); font-size: 12px; }
-.objective p { margin: 4px 0 0; max-width: 72ch; }
-.tabs { display: flex; gap: 2px; background: var(--sunk); padding: 3px; border-radius: 8px; }
-.tabs button { padding: 5px 14px; border-radius: 6px; color: var(--ink-2); }
-.tabs button[aria-selected="true"] { background: var(--panel); color: var(--ink); box-shadow: 0 1px 2px rgb(0 0 0 / .08); }
-.kpis { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)) minmax(0, 1.4fr); margin: 0; border: 1px solid var(--line); border-radius: var(--r); background: var(--panel); }
-.kpi { padding: 10px 14px; border-left: 1px solid var(--line); min-width: 0; }
-.kpi:first-child { border-left: 0; }
+.head { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 12px 20px; }
+.titlebox { min-width: 0; flex: 1 1 420px; }
+.title-row { display: flex; flex-wrap: wrap; gap: 8px 10px; align-items: center; }
+h1 { font-size: 26px; font-weight: 600; letter-spacing: -.02em; overflow-wrap: anywhere; line-height: 1.2; }
+.headline { margin-top: 8px; font-size: 15px; color: var(--ink); max-width: 90ch; overflow-wrap: anywhere; }
+.facts { margin-top: 2px; font-size: 13px; color: var(--ink-3); overflow-wrap: anywhere; }
+.tabs button { padding: 5px 16px; font-size: 13px; }
+.alert { display: flex; align-items: center; gap: 12px; padding: 12px 16px; border-radius: var(--r); background: var(--crit-soft); color: var(--crit); }
+.alert-text { display: flex; flex-direction: column; min-width: 0; flex: 1; }
+.alert-text span { color: var(--ink-2); font-size: 13px; overflow-wrap: anywhere; }
+.alert-action { background: var(--crit); color: #fff; border-radius: 99px; padding: 4px 14px; font-size: 13px; font-weight: 500; white-space: nowrap; }
+.kpis { display: flex; flex-wrap: wrap; gap: 10px; margin: 0; }
+.kpi { flex: 1 1 140px; min-width: 0; padding: 12px 16px; border-radius: var(--r); background: var(--panel); box-shadow: var(--shadow); }
 .kpi dt { font-size: 12px; color: var(--ink-3); }
-.kpi dd { margin: 2px 0 0; font-size: 18px; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.kpi dd small { font-size: 12px; color: var(--ink-3); font-weight: 400; margin-left: 4px; }
+.kpi dd { margin: 2px 0 0; font-size: 22px; font-weight: 600; letter-spacing: -.02em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.kpi dd small { font-size: 12px; color: var(--ink-3); font-weight: 400; letter-spacing: 0; margin-left: 4px; }
 .kpi dd small.bad { color: var(--crit); }
-.kpi.current dd { font-size: 13px; padding-top: 4px; }
-.small { font-size: 12px; }
-.meter { height: 3px; background: var(--sunk); border-radius: 2px; margin-top: 6px; overflow: hidden; }
-.meter i { display: block; height: 100%; background: var(--accent); }
-@media (max-width: 1100px) { .kpis { grid-template-columns: repeat(3, minmax(0, 1fr)); } .kpi:nth-child(4) { border-left: 0; } .kpi:nth-child(n+4) { border-top: 1px solid var(--line); } }
-@media (max-width: 560px) { .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); } .kpi { border-left: 0 !important; border-top: 1px solid var(--line); } .kpi:nth-child(-n+2) { border-top: 0; } .kpi:nth-child(even) { border-left: 1px solid var(--line) !important; } }
+.meter { height: 4px; background: var(--sunk); border-radius: 2px; margin-top: 8px; overflow: hidden; }
+.meter i { display: block; height: 100%; background: var(--accent); border-radius: 2px; }
 </style>

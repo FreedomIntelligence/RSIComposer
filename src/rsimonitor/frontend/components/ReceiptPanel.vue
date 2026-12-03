@@ -1,7 +1,7 @@
 <template>
   <aside v-if="op" class="card receipt" :aria-label="t('回执详情')">
     <header>
-      <h2 class="mono">{{ op.operation }}</h2><StatusPill :status="op.status" />
+      <h2>{{ op.operation }}</h2><StatusPill :status="op.status" />
       <span class="space"></span>
       <span class="note num">#{{ op.index + 1 }} · {{ elapsed }}</span>
       <button v-if="pinned" type="button" class="link" @click="emit('select', '')">{{ t('跟随最新') }}</button>
@@ -109,14 +109,15 @@ const fieldsOf = event => Object.entries(event.fields || {}).filter(([, value]) 
 const elapsed = computed(() => op.value?.start ? duration(((op.value.end ?? (op.value.live ? store.now : null)) - op.value.start) / 1000) : '—');
 </script>
 <style scoped>
-.receipt { position: sticky; top: 12px; max-height: calc(100vh - 24px); overflow: auto; }
-.receipt h2 { font-size: 13px; overflow-wrap: anywhere; }
+.receipt { position: sticky; top: calc(var(--topbar) + 16px); max-height: calc(100vh - var(--topbar) - 32px); overflow: auto; }
+.receipt h2 { font: 600 13px var(--mono); overflow-wrap: anywhere; }
+.receipt > header { align-items: center; }
 .body { display: flex; flex-direction: column; gap: 14px; }
 h3 { font-size: 12px; font-weight: 500; color: var(--ink-3); margin: 0 0 4px; }
 .flow { list-style: none; margin: 0; padding: 0; }
 .flow li { position: relative; padding: 0 0 12px 24px; }
-.flow li::before { content: ""; position: absolute; left: 3px; top: 5px; width: 10px; height: 10px; border-radius: 50%; border: 2px solid currentColor; background: var(--panel); }
-.flow li::after { content: ""; position: absolute; left: 8px; top: 19px; bottom: 0; width: 2px; background: var(--line); }
+.flow li::before { content: ""; position: absolute; left: 3px; top: 5px; width: 10px; height: 10px; border-radius: 50%; background: currentColor; }
+.flow li::after { content: ""; position: absolute; left: 7px; top: 19px; bottom: 2px; width: 2px; border-radius: 1px; background: var(--line); }
 .flow li:last-child::after { display: none; }
 .flow li.ctrl::before { color: var(--ctrl); } .flow li.host::before { color: var(--host); } .flow li.lab::before { color: var(--lab); }
 .prose { margin: 4px 0 0; overflow-wrap: anywhere; white-space: pre-line; }
@@ -126,11 +127,11 @@ h3 { font-size: 12px; font-weight: 500; color: var(--ink-3); margin: 0 0 4px; }
 .kv dt { color: var(--ink-3); }
 .kv dd { margin: 0; font: 12px var(--mono); overflow-wrap: anywhere; text-align: right; }
 .samples { border-collapse: collapse; width: 100%; }
-.samples td, .samples th { font-size: 12px; padding: 4px 6px; border-bottom: 1px solid var(--line); text-align: left; }
+.samples td, .samples th { font-size: 12px; padding: 4px 6px; border-bottom: .5px solid var(--line); text-align: left; }
 .samples th { color: var(--ink-3); font-weight: 500; }
 .tagset { display: flex; flex-wrap: wrap; gap: 4px; }
-.tagset span { font-size: 12px; background: var(--sunk); border-radius: 3px; padding: 1px 6px; }
-.loglines { margin: 0; font: 12px var(--mono); background: var(--sunk); border-radius: 4px; padding: 8px 10px; max-height: 180px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+.tagset span { font-size: 12px; background: var(--sunk); border-radius: 6px; padding: 1px 8px; }
+.loglines { margin: 0; font: 12px var(--mono); background: var(--sunk); border-radius: 8px; padding: 8px 10px; max-height: 180px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
 .events { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; font-size: 12px; }
 .events .field { margin-left: 10px; }
 .ids summary { cursor: pointer; color: var(--ink-3); font-size: 12px; }

@@ -1,39 +1,41 @@
 <template>
-  <div ref="box" class="lanes">
+  <div ref="box" class="lanes" @pointerleave="leave">
     <svg :viewBox="`0 0 ${width} ${height}`" :width="width" :height="height" role="img"
       :aria-label="t('Controller、Host 与各 Lab 的操作泳道')">
-      <g v-for="(lane, k) in view.lanes" :key="lane">
-        <rect v-if="k % 2 === 0" x="0" :y="laneY(lane)" :width="width" :height="ROW" class="band" />
-        <text x="8" :y="laneY(lane) + 19" :class="['lane-role', role(lane).cls]">{{ role(lane).name }}</text>
-        <text :x="8 + role(lane).name.length * 7.4 + 6" :y="laneY(lane) + 19" class="lane-sub">{{ role(lane).sub }}</text>
+      <g v-for="lane in view.lanes" :key="lane">
+        <rect x="0" :y="laneY(lane) + 2" :width="width" :height="ROW - 4" rx="8" class="band" />
+        <text x="12" :y="laneY(lane) + 19" :class="['lane-role', role(lane).cls]">{{ role(lane).name }}</text>
+        <text :x="12 + role(lane).name.length * 7.2 + 6" :y="laneY(lane) + 19" class="lane-sub">{{ role(lane).sub }}</text>
       </g>
-      <g>
-        <template v-for="tick in ticks" :key="tick.id">
-          <rect v-if="tick.kind === 'invoke'" :x="tick.x" :y="laneY('controller') + 7" width="2" :height="ROW - 14" rx="1"
-            :class="['tick', {quiet: !tick.reason}]"><title>{{ tick.title }}</title></rect>
-          <circle v-else-if="tick.kind === 'wait'" :cx="tick.x + 1" :cy="laneY('controller') + ROW / 2" r="3" class="tick-wait"><title>{{ tick.title }}</title></circle>
-          <path v-else :d="`M${tick.x + 1} ${laneY('controller') + 8}l5 7l-5 7l-5 -7z`" :class="['tick-other', {bad: tick.status === 'rejected'}]"><title>{{ tick.title }}</title></path>
-        </template>
-      </g>
-      <rect v-for="bar in bars" :key="bar.id" :x="bar.x" :y="laneY(bar.lane) + 6" :width="bar.w" :height="ROW - 12" rx="2"
-        :class="['bar', bar.cls, {selected: bar.id === selected}]" @click="emit('select', bar.id)">
-        <title>{{ bar.title }}</title>
-      </rect>
+      <template v-for="tick in ticks" :key="tick.id">
+        <rect v-if="tick.kind === 'invoke'" :x="tick.x" :y="laneY('controller') + 8" width="2" :height="ROW - 16" rx="1"
+          :class="['tick', {quiet: !tick.reason}]" @pointerenter="show(tick, $event)" />
+        <circle v-else-if="tick.kind === 'wait'" :cx="tick.x + 1" :cy="laneY('controller') + ROW / 2" r="3" class="tick-wait" @pointerenter="show(tick, $event)" />
+        <path v-else :d="`M${tick.x + 1} ${laneY('controller') + 8}l5 7l-5 7l-5 -7z`" :class="['tick-other', {bad: tick.status === 'rejected'}]" @pointerenter="show(tick, $event)" />
+      </template>
+      <rect v-for="bar in bars" :key="bar.id" :x="bar.x" :y="laneY(bar.lane) + 8" :width="bar.w" :height="ROW - 16" rx="3"
+        :class="['bar', bar.cls, {selected: bar.id === selected, hovered: bar.id === store.hoverId}]"
+        @pointerenter="show(bar, $event); store.hoverId = bar.id" @click="emit('select', bar.id)" />
+      <line v-if="nowX !== null" :x1="nowX" :x2="nowX" y1="0" :y2="view.lanes.length * ROW" class="now" />
       <text :x="LW" :y="height - 4" class="axis">{{ mode === 'seq' ? '#1' : '0 s' }}</text>
       <text :x="width - 8" :y="height - 4" text-anchor="end" class="axis">{{ mode === 'seq' ? '#' + view.ops.length : duration(span / 1000) }}</text>
     </svg>
+    <div v-if="tip" class="tip" :style="{left: tip.left + 'px', top: tip.top + 'px'}">
+      <div class="tip-head">{{ tip.head }}</div>
+      <div class="tip-body">{{ tip.body }}</div>
+    </div>
   </div>
 </template>
 <script setup>
-/** One lane per actor: Controller decisions, Host capabilities and sealed evaluations, then each Lab's operations. */
+/** One lane per actor: Controller decisions, the Host (when it ran something) and each Lab's operations. */
 import {computed, onBeforeUnmount, onMounted, ref} from 'vue';
 import {t} from '../app/i18n.js';
 import {duration, statusName} from '../app/format.js';
 import {store} from '../app/store.js';
 const props = defineProps({view: {type: Object, required: true}, mode: {type: String, default: 'seq'}, selected: {type: String, default: ''}});
 const emit = defineEmits(['select']);
-const ROW = 30, LW = 150, MIN_SLOT = 3;
-const box = ref(null), boxWidth = ref(800);
+const ROW = 32, LW = 150, MIN_SLOT = 3;
+const box = ref(null), boxWidth = ref(800), tip = ref(null);
 let observer;
 onMounted(() => {
   observer = new ResizeObserver(([entry]) => { boxWidth.value = Math.round(entry.contentRect.width); });
@@ -48,6 +50,7 @@ const now = computed(() => props.view.live ? store.now : props.view.end);
 const span = computed(() => Math.max(1, now.value - (props.view.start ?? now.value)));
 const X = fraction => LW + fraction * (width.value - LW - 8);
 const at = ms => X(Math.min(1, Math.max(0, (ms - props.view.start) / span.value)));
+const nowX = computed(() => props.view.live && props.mode === 'time' ? X(1) : null);
 function role(lane) {
   if (lane === 'controller') return {name: 'Controller', cls: 'ctrl', sub: t('决策')};
   if (lane === 'host') return {name: 'Host', cls: 'host', sub: t('可信边界')};
@@ -58,8 +61,8 @@ const bars = computed(() => props.view.ops.map(op => {
   if (props.mode === 'seq') { x = X(op.index / n.value); w = Math.max(2, X((op.index + 1) / n.value) - x - 1); }
   else { x = at(op.start ?? props.view.start); w = Math.max(2, at(op.end ?? now.value) - x); }
   const cls = op.status === 'failed' ? 'failed' : op.live ? 'live' : op.name === 'evaluate' || op.sealed ? 'eval-' + op.actor : '';
-  return {id: op.id, lane: op.lane, x, w, cls,
-    title: `#${op.index + 1} ${op.operation} · ${statusName(op.status)} · ${duration(((op.end ?? now.value) - op.start) / 1000)}`};
+  return {id: op.id, lane: op.lane, x, w, cls, head: `#${op.index + 1} ${op.operation}`,
+    body: [statusName(op.status), duration(((op.end ?? now.value) - op.start) / 1000), op.split, op.error || op.feedback_summary].filter(Boolean).join(' · ')};
 }));
 const ticks = computed(() => {
   const first = new Map(props.view.ops.map(op => [op.id, op]));
@@ -73,26 +76,38 @@ const ticks = computed(() => {
     const kind = decision.kind === 'invoke' || decision.kind === 'wait' ? decision.kind : 'other';
     const reason = typeof decision.reason === 'string' && decision.reason.trim() ? decision.reason.trim() : '';
     return {id: decision.decision_id + i, x, kind, reason, status: decision.status,
-      title: [decision.kind, reason || t('未上报理由'), decision.error].filter(Boolean).join(' · ')};
+      head: `Controller · ${decision.kind}${decision.status === 'rejected' ? ' · ' + statusName('rejected') : ''}`,
+      body: [reason || t('未上报理由'), decision.error].filter(Boolean).join(' · ')};
   });
 });
+function show(item, event) {
+  const rect = box.value.getBoundingClientRect(), x = event.clientX - rect.left + box.value.scrollLeft;
+  tip.value = {head: item.head, body: item.body, left: Math.min(x + 12, box.value.scrollLeft + rect.width - 290), top: event.clientY - rect.top + 14};
+}
+function leave() { tip.value = null; store.hoverId = ''; }
 </script>
 <style scoped>
-.lanes { overflow-x: auto; min-width: 0; }
+.lanes { position: relative; overflow-x: auto; min-width: 0; }
 svg { display: block; }
-.band { fill: var(--sunk); opacity: .6; }
+.band { fill: var(--sunk); opacity: .7; }
 .lane-role { font-size: 12px; font-weight: 600; }
 .lane-role.ctrl { fill: var(--ctrl); } .lane-role.host { fill: var(--host); } .lane-role.lab { fill: var(--lab); }
-.lane-sub, .axis { font: 11px var(--mono); fill: var(--ink-3); }
-.tick { fill: var(--ctrl); } .tick.quiet { opacity: .4; }
+.lane-sub, .axis { font: 11px var(--sans); fill: var(--ink-3); }
+.tick { fill: var(--ctrl); } .tick.quiet { opacity: .35; }
 .tick-wait { fill: none; stroke: var(--ctrl); stroke-width: 1.5; opacity: .7; }
 .tick-other { fill: var(--ctrl); } .tick-other.bad { fill: var(--crit); }
 .bar { fill: var(--bar); cursor: pointer; }
-.bar:hover { fill: var(--bar-hover); }
+.bar:hover, .bar.hovered { fill: var(--bar-hover); }
 .bar.eval-lab { fill: var(--lab); } .bar.eval-host { fill: var(--host); }
+.bar.eval-lab.hovered, .bar.eval-host.hovered { opacity: .7; }
 .bar.failed { fill: var(--crit); }
 .bar.live { fill: var(--run); }
 .bar.selected { stroke: var(--ink); stroke-width: 2; }
+.now { stroke: var(--run); stroke-width: 1; stroke-dasharray: 2 3; }
+.tip { position: absolute; z-index: 5; pointer-events: none; max-width: 280px; padding: 8px 10px; border-radius: 10px;
+  background: var(--tip-bg); color: var(--tip-ink); font-size: 12px; line-height: 1.5; box-shadow: 0 8px 24px rgba(0, 0, 0, .18); }
+.tip-head { font-weight: 600; font-family: var(--mono); font-size: 11.5px; }
+.tip-body { color: var(--tip-muted); overflow-wrap: anywhere; }
 @media (prefers-reduced-motion: no-preference) { .bar.live { animation: pulse 1.4s ease-in-out infinite; } }
 @keyframes pulse { 50% { opacity: .45; } }
 </style>

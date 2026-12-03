@@ -15,6 +15,9 @@ export const store = reactive({
   selectedId: '',       // operation shown in the receipt panel; empty follows the newest
   compareIds: [],
   theme: 'auto',
+  hoverId: '',          // operation under the pointer, shared by the lanes and the feed
+  notify: false,        // desktop notification when a live run ends
+  help: false,          // keyboard shortcut sheet
 });
 /** Snapshots are large and replaced wholesale, so they stay out of deep reactivity. */
 export const snapshot = shallowRef(null);
@@ -53,6 +56,7 @@ export async function refresh() {
     if (!active()) return;
     if (!Array.isArray(list.runs)) throw new Error('实验清单格式无效');
     store.runs = list.runs.filter(row => row && RUN_ID.test(row.run_id));
+    announceEndings(store.runs);
     if (!store.runs.some(row => row.run_id === store.runId)) {
       store.runId = orderedRuns(store.runs)[0]?.run_id || '';
       store.selectedId = '';
@@ -81,6 +85,27 @@ export async function refresh() {
       if (!document.hidden) timer = setTimeout(refresh, POLL_MS);
     }
   }
+}
+
+// Remember each run's last status so a live run that ends can be announced once.
+const lastStatus = new Map();
+function announceEndings(runs) {
+  for (const run of runs) {
+    const before = lastStatus.get(run.run_id);
+    lastStatus.set(run.run_id, run.status);
+    if (!store.notify || !before || !LIVE.has(before) || LIVE.has(run.status)) continue;
+    try {
+      new Notification(`${run.experiment_name || run.run_id} · ${run.status}`,
+        {body: run.summary?.trend?.length ? `${run.summary.primary_metric}: ${Number(run.summary.trend.at(-1).toFixed(3))}` : '', tag: run.run_id});
+    } catch { /* Notifications are optional. */ }
+  }
+}
+export async function toggleNotify() {
+  if (store.notify) { store.notify = false; return; }
+  if (!('Notification' in window)) return;
+  const permission = Notification.permission === 'granted' ? 'granted' : await Notification.requestPermission();
+  store.notify = permission === 'granted';
+  try { localStorage.setItem('rsimonitor.notify', String(store.notify)); } catch { /* optional */ }
 }
 
 function writeLocation() {
@@ -133,6 +158,7 @@ export function start() {
   const hash = location.hash.slice(1);
   if (VIEWS.includes(hash)) store.view = hash;
   try { const saved = localStorage.getItem('rsimonitor.theme'); if (['light', 'dark'].includes(saved)) setTheme(saved); } catch { /* optional */ }
+  try { store.notify = localStorage.getItem('rsimonitor.notify') === 'true' && Notification.permission === 'granted'; } catch { /* optional */ }
   addEventListener('hashchange', () => {
     const view = location.hash.slice(1);
     if (VIEWS.includes(view) && view !== store.view) { store.view = view; if (view === 'compare') refresh(); }
