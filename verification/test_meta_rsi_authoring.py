@@ -4,7 +4,7 @@ from copy import deepcopy
 from hashlib import sha256
 import json
 from pathlib import Path
-import re
+import sys
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -13,15 +13,16 @@ from rsicomposer.api import Application, ArtifactRef, LabToolError, OperationCal
 from rsicomposer.algorithms.meta_rsi import aime_synthesis, authoring
 from rsicomposer.algorithms.meta_rsi.aime_domain_policy import FAMILY, materialize_authored, materialize_task
 from rsicomposer.algorithms.meta_rsi.engine import FixtureEngine, digest
-from rsicomposer.runtime.storage.files import json_bytes
 from verification import test_meta_rsi_model_loop as loop
 from verification import test_paper_data_contract as paper_data
 from verification import test_paper_harness_contract as paper_harness
 from verification import meta_rsi_driver as driver
 
 
-# Recorded by running these scenarios on commit 6ecffcc, before authoring.py existed (see the module docstring
-# of each scenario below). Each file under the Lab's `meta-rsi` directory maps to the SHA-256 of its bytes.
+# What every scenario below reproduces: its candidate ids, every file the Lab wrote under its `meta-rsi` directory
+# (`portable`) and, for a run with a Controller, the Controller's release decisions (`releases`). After a deliberate
+# change of behaviour, record it again and review the diff:
+#     PYTHONPATH=src python -m verification.test_meta_rsi_authoring --record
 GOLDEN = Path(__file__).resolve().with_name('meta_rsi_authoring_golden.json')
 SPEC = {'family': FAMILY, 'values': [18, 1, 4, 7, 10, 11, 15, 3, 20], 'size': 3, 'modulus': 23, 'residue': 9}
 GUIDANCE = 'Track intermediate arithmetic signs and check the final integer.'
@@ -38,22 +39,22 @@ def manifest(root):
             for path in sorted(root.rglob('*')) if path.is_file()}
 
 
-def released(root, report):
-    """The release decisions of a run, as the files the Lab wrote when it applied the paired release rule.
+def portable(files):
+    """A file manifest that does not depend on where the checkout lives.
 
-    The Controller applies that rule now. Each eligible step comparison is an attempt's `paired_selection`, which
-    the Lab stored as `approval-{candidate}-{incumbent}.json`. `term-release-{term}.json` records the `select`
-    request, which carries the Controller's term verdict; the Lab stored the same verdict with the request it was
-    sent then, `{candidate: working end, term_start, term}`."""
-    files = {f"approval-{row['candidate']}-{row['paired_selection']['incumbent']}.json":
-             sha256(json_bytes(row['paired_selection'])).hexdigest()
-             for row in report['attempts'] if row.get('paired_selection', {}).get('eligible')}
-    for path in root.glob('term-release-*.json'):
-        request = json.loads(path.read_bytes())
-        verdict = request['verdict']
-        recorded = {'candidate': verdict['working_end'], 'term_start': request['term_start'], 'term': request['term']}
-        files[path.name] = sha256(json_bytes({'verdict': verdict, 'request': recorded})).hexdigest()
-    return files
+    The names of `proposal-*` and `prepare-*` files digest the Lab binding, which holds the absolute manifest path of
+    the checkout: each family is kept as the sorted digests of its files' bytes. Every other file keeps its name."""
+    families = ('proposal-', 'prepare-')
+    named = {name: sha for name, sha in files.items() if not name.startswith(families)}
+    return {**named, **{family + '*': sorted(sha for name, sha in files.items() if name.startswith(family))
+                        for family in families}}
+
+
+def releases(report):
+    """The Controller's release decisions: each attempt's paired comparison and each term's verdict."""
+    return {'paired_selection': {row['candidate']: row['paired_selection']
+                                 for row in report['attempts'] if 'paired_selection' in row},
+            'term_release': [term['term_release'] for term in report['terms'] if 'term_release' in term]}
 
 
 class _Scenarios:
@@ -62,12 +63,12 @@ class _Scenarios:
     def _loop(self, script, **options):
         files, _, report, _, _ = loop.ModelMetaRSILoopTests._run(self, script, **options)
         return {'candidates': [report['initial'], *(row['candidate'] for row in report['attempts'])],
-                'files': {**manifest(files), **released(files, report)}}
+                'files': portable(manifest(files)), 'releases': releases(report)}
 
     def _paper_data(self, **options):
         self.root = Path(self.enterContext(TemporaryDirectory()))
         lab, _, _ = paper_data.PaperDataTests.propose(self, **options)
-        return {'candidates': sorted(key for key in lab._candidates), 'files': manifest(lab.root)}
+        return {'candidates': sorted(key for key in lab._candidates), 'files': portable(manifest(lab.root))}
 
     def _paper_harness(self, **options):
         kept = Path(self.enterContext(TemporaryDirectory()))
@@ -78,9 +79,8 @@ class _Scenarios:
 
         with patch.object(paper_harness, 'TemporaryDirectory', keep):
             attempt, _, _, _ = paper_harness.PaperHarnessContract.campaign(self, **options)
-        root = kept / 'meta-rsi'
         return {'candidates': [attempt['parent'], attempt['candidate']],
-                'files': {**manifest(root), **released(root, self.report)}}
+                'files': portable(manifest(kept / 'meta-rsi')), 'releases': releases(self.report)}
 
     # The paper Data contract helpers launch through these names.
     launch = paper_data.PaperDataTests.launch
@@ -138,63 +138,24 @@ class _Scenarios:
         }
 
 
-def _portable(files):
-    """File manifest that does not depend on where the checkout lives.
-
-    A `proposal-*` name digests the Lab binding, which holds the absolute manifest path of this checkout.
-    Compare those files by their contents; every other file by name and contents. The files only `prepare`
-    and `gate_authored` write (the persisted rollouts a Controller-authored proposal replays) did not exist
-    when the goldens were recorded; every recorded file must still be written with the same bytes.
-    """
-    named = {name: sha for name, sha in files.items() if not name.startswith(('proposal-', *PREPARED))}
-    return {**named, 'proposal-*': sorted(sha for name, sha in files.items() if name.startswith('proposal-'))}
-
-
-# Step 2c (the paper Harness search and the Model recipe choice run in the Controller) changed exactly two file
-# families of these runs, and nothing else:
-# - MOVED: the search's memory (each winner's full-split score, `harness-score-*`, and its prompt entries'
-#   origins, `harness-origins-*`) is the Controller's durable state now; the Lab writes neither file.
-# - SCREENED: every candidate a screen evaluates is published by `register` or `derive` (`metarsi-*.json`), and
-#   one measured on the whole search split has its frozen search diagnostic (`diagnose-*`), losers included.
-# Step 2d (the paired release rule runs in the Controller) wrote its decisions to Controller state instead of the
-# `approval-*` files, and the term verdict into the recorded `select` request: `released` maps both back, so each
-# recorded release file still has its exact bytes.
-MOVED = ('harness-score-', 'harness-origins-')
-SEED = 'metarsi-f402f6b543edc48541784a728760543d40b1bf17c41b3da113a231662beb99f9'  # The fixture seed of every run.
-SCREENED = re.compile(r'metarsi-[0-9a-f]{64}\.json|diagnose-(metarsi-[0-9a-f]{64})-([0-9a-f]{64})\.json')
+def record():
+    """Run every scenario and write what it produced to GOLDEN."""
+    case = AuthoringGoldenTests()
+    try:
+        scenarios = case.observe()
+    finally:
+        case.doCleanups()
+    GOLDEN.write_text(json.dumps({'scenarios': scenarios}, indent=1, sort_keys=True) + '\n')
 
 
 class AuthoringGoldenTests(_Scenarios, unittest.TestCase):
-    def test_candidate_ids_and_write_once_files_match_the_pre_refactor_runs(self):
+    def test_scenarios_reproduce_the_recorded_candidates_files_and_release_decisions(self):
         golden = json.loads(GOLDEN.read_text())['scenarios']
-        observed = self.observe()
+        observed = json.loads(json.dumps(self.observe()))
         self.assertEqual(observed.keys(), golden.keys())
         for name, expected in golden.items():
             with self.subTest(scenario=name):
-                self.assertEqual(observed[name]['candidates'], expected['candidates'])
-                files = observed[name]['files']
-                recorded = {path: sha for path, sha in expected['files'].items() if not path.startswith(MOVED)}
-                screened = {path for path in files.keys() - recorded.keys()
-                            if not path.startswith(('proposal-', *PREPARED)) and SCREENED.fullmatch(path)}
-                # Every other recorded file has the same name and bytes, and no other file appeared.
-                self.assertEqual(_portable({path: sha for path, sha in files.items() if path not in screened}),
-                                 _portable(recorded))
-                self.assertFalse([path for path in files if path.startswith(MOVED)])
-                # A new diagnostic belongs to a screened candidate, on the search protocol: a recorded diagnostic's
-                # protocol other than the validation protocol of the seed's baseline (the seed is measured only there).
-                published = {path[:-5] for path in screened if path.startswith('metarsi-')}
-                protocols = [(match[1], match[2]) for path in recorded
-                             if (match := SCREENED.fullmatch(path)) and match[2]]
-                search = {protocol for key, protocol in protocols} - {
-                    protocol for key, protocol in protocols if key == SEED}
-                for path in screened - {key + '.json' for key in published}:
-                    match = SCREENED.fullmatch(path)
-                    self.assertIn(match[1], published | set(expected['candidates']))
-                    self.assertIn(match[2], search)
-
-
-if __name__ == '__main__':
-    unittest.main()
+                self.assertEqual(observed[name], expected)
 
 
 SOLVE = FixtureEngine.generate
@@ -210,8 +171,8 @@ BRIEF_KEYS = {
     ('model', 'data'): COMMON | DATA, ('model', 'harness'): COMMON, ('model', 'model'): COMMON,
     ('paper', 'data'): PAPER | DATA | {'observed_behavior_source', 'evidence', 'experience_sha256', 'review_items',
                                        'recovery_admission'},
-    # Step 2c: no shards (the Controller forms them); the parent's per-item search observation, its harness and
-    # the texts of its verified train rows, which the Controller's search reads.
+    # No shards (the Controller forms them): the parent's per-item search observation, its harness and the texts
+    # of its verified train rows, which the Controller's search reads.
     ('paper', 'harness'): PAPER | {'rollout_id', 'search_protocol_id', 'scores', 'feedback', 'parent_harness',
                                    'exemplar_texts', 'from_model'},
     ('paper', 'model'): PAPER | {'observed_behavior_source', 'evidence'},
@@ -349,11 +310,10 @@ class PrepareAndAuthoredTests(unittest.TestCase):
         return driver.author(self, lab, args)
 
     def compare(self, mode, steps, actor, **options):
-        """The same steps authored outside the Lab (the Controller's part) on a fresh Lab.
+        """Run the steps on a fresh Lab with every reply authored outside it (the Controller's part).
 
-        Before E7 this compared against the Lab decoding the same requests inside `propose`; that path is gone
-        (a bare model-driven `propose` is refused), and the goldens recorded from it remain the evidence that
-        authored runs keep every candidate id and write-once file."""
+        Returns each receipt's candidate, reason and transition, the Lab's files other than PREPARED ones and the
+        number of decodes, and the stages of each `gate_authored` report."""
         model = deepcopy(actor)
         lab = self.launch(mode, model)
         receipts, parent, stages = [], None, []
@@ -366,8 +326,8 @@ class PrepareAndAuthoredTests(unittest.TestCase):
                 with self.assertRaisesRegex(LabToolError, 'decodes no authored request'):
                     lab.execute(OperationCall('propose', args))
                 prepared = {**args, 'prepare_id': self.prepare(lab, args)['prepare_id'], 'authored': {}}
-                # Step 2c: a paper Harness proposal learns which replies it needs from the Controller's shards, so
-                # without them (and its screen) it is refused for that first.
+                # A paper Harness proposal learns which replies it needs from the Controller's shards, so without
+                # them (and its screen) it is refused for that first.
                 with self.assertRaisesRegex(LabToolError, 'supply the authored (quality|diagnosis|proposal) reply '
                                                           'for binding [0-9a-f]{64}|names its screen'):
                     lab.execute(OperationCall('propose', prepared))
@@ -382,7 +342,7 @@ class PrepareAndAuthoredTests(unittest.TestCase):
         return ([(r['candidate_id'], r.get('reason'), r['transition']) for r in receipts], files,
                 model.policy_calls), stages
 
-    def test_model_mode_data_harness_and_model_match_today(self):
+    def test_model_mode_data_model_and_harness_are_authored_outside_the_lab(self):
         problem, _ = materialize_task(SPEC)
         actor = _Model(tasks=[SPEC], harness={'instruction': 'compact', 'exemplars': [], 'guidance': GUIDANCE},
                        model=loop.MODEL_PROPOSAL, solver=_synthetic_solver(problem))
@@ -392,7 +352,7 @@ class PrepareAndAuthoredTests(unittest.TestCase):
         (receipts, _, _), _ = self.compare('model', ('harness',), actor)
         self.assertIsNotNone(receipts[0][0])
 
-    def test_paper_data_with_reviewed_recoveries_then_model_portfolio_match_today(self):
+    def test_paper_data_with_reviewed_recoveries_then_model_portfolio_are_authored_outside_the_lab(self):
         actor = _Model(model={'candidates': [loop.MODEL_PROPOSAL, {'learning_rate_scale': 'base'}]})
         actor.solver = _worked_solver(FixtureEngine())
         (receipts, files, _), _ = self.compare('paper', ('data', 'model'), actor, semantic=True)
@@ -411,7 +371,7 @@ class PrepareAndAuthoredTests(unittest.TestCase):
         self.assertEqual({name.split('-')[0] + '-' + name.split('-')[1] for name in files if name.startswith('data-')},
                          {'data-quality', 'data-revision', 'data-record'})
 
-    def test_paper_harness_shards_match_today(self):
+    def test_paper_harness_shards_are_authored_outside_the_lab(self):
         actor = _Model(harness=lambda gap: {'instruction': 'compact', 'exemplars': [], 'guidance': {
             'output_protocol': FORMAT, 'arithmetic_error': ARITHMETIC}[gap['harness_shard']['cause']]},
             solver=_arithmetic_solver)
@@ -500,7 +460,7 @@ class PrepareAndAuthoredTests(unittest.TestCase):
         self.assertEqual(actor.policy_calls, 0)
         self.assertFalse(list(lab.root.glob('data-quality-*.json')))
         # The operation schema says so too: a model-driven `propose` carries the authored replies; with the paper
-        # kernel it may also name its screen (step 2c: shards, chosen and screen of a Harness or Model proposal).
+        # kernel it may also name its screen (shards, chosen and screen of a Harness or Model proposal).
         propose, = [spec for spec in lab.describe() if spec.name == 'propose']
         self.assertEqual(set(propose.input_schema['properties']) - set(propose.input_schema['required']),
                          {'prepare_id', 'shards', 'chosen', 'screen'})
@@ -538,3 +498,10 @@ class PrepareAndAuthoredTests(unittest.TestCase):
                                  (None, 'domain_proposal_declined', False))
         (receipts, _, _), _ = self.compare('model', ('data', 'model'), _Model(tasks=[], model=invalid_recipe))
         self.assertEqual(receipts[-1][:2], (None, 'domain_proposal_declined'))
+
+
+if __name__ == '__main__':
+    if sys.argv[1:] == ['--record']:
+        record()
+    else:
+        unittest.main()
