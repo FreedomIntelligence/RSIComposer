@@ -9,7 +9,8 @@ from dataclasses import asdict
 from operator import gt, lt
 import re
 
-from rsicomposer.api import Decision, ExecutionStatus, OperationCall
+from rsicomposer.api import (Decision, ExecutionStatus, OperationCall, report_version,
+                             report_version_evaluation, report_version_selection)
 
 from .inference_settings import baseline_settings, validate_settings
 from .proposer import SEED_RULE, InferenceProposer, PromptProposer
@@ -169,6 +170,7 @@ class PromptSearchController:
         if adopted:
             self.mutation_rule = candidate
         self.incumbent = self._identity(best)
+        report_version_selection(best['candidate_id'], step=current['round'], action='applied' if improved else 'kept')
         self.stalled_rounds = 0 if improved else self.stalled_rounds + 1
         current.update(winner=winner, solver_improved=improved, rule_adopted=adopted)
         self.phase = 'round'
@@ -206,6 +208,7 @@ class PromptSearchController:
                 raise ValueError('DRSI selection receipt did not confirm the winning candidate')
             self.selection = {'call_id': call_id, 'candidate_id': winning['candidate_id'],
                               'evaluation_call_id': winning['call_id'], **self._selected_fields(winning)}
+            report_version_selection(winning['candidate_id'], step=len(self.rounds), event_id=call_id)
             self.phase = 'finished'
         elif self.registered_id is None:
             key = receipt.data.get('candidate_id')
@@ -213,10 +216,16 @@ class PromptSearchController:
                 raise ValueError(f'DRSI registration {call_id} returned no candidate ID')
             self.registered_id = key
             if self.phase in _ARMS:
-                self.rounds[-1][self.phase]['candidate_id'] = key
+                current = self.rounds[-1]
+                current[self.phase]['candidate_id'] = key
+                report_version(key, label=f"Round {current['round']} {self.phase}", round_index=current['round'],
+                               parent_ids=(current['incumbent_before']['candidate_id'],))
+            else:
+                report_version(key, label='Baseline', round_index=0, parent_ids=())
         else:
             expected = self.initial_candidate if self.phase == 'baseline' else self.rounds[-1][self.phase]
             score = self._score(receipt)
+            report_version_evaluation(score['candidate_id'], receipt.call_id)
             self.evaluations.append({**self._fields(expected), **score})
             self.registered_id = None
             if self.phase == 'baseline':

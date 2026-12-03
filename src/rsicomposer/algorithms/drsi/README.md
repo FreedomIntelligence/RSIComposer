@@ -96,6 +96,10 @@ python3.12 -m rsicomposer run \
   --data-dir "$RUN_DIR" --durable --no-monitor
 ```
 
+## Watch a run in RSIMonitor
+
+The commands above pass `--no-monitor`. To follow a run on the board, omit that flag and put `--data-dir` directly under the directory the Monitor serves (`rsimonitor --runs-dir`); the Monitor reads only what a run publishes while it executes. Every DRSI mode reports each measured solver as a version: the baseline, then `Round N control` and `Round N challenger` in prompt search, or `Round N current rule` and `Round N revised rule` under Self-Reflection. Each version links to its development evaluation, and each round reports whether the incumbent was kept or replaced. The Self-Reflection trials are measured in nested runs; the parent's board shows those evaluations under the `reflect` operation that returned them.
+
 ## Use the prompt search on another task
 
 `drsi_prompt_search` drives any Lab that publishes the `artifact-search/v1` profile and takes `{"instruction": ...}` candidates; `drsi_inference_search` needs `{"instruction": ..., "inference_settings": ...}` candidates. The Host refuses the pairing at startup if the Lab under the Controller's `lab` alias does not publish the profile. The profile does not fix the candidate shape, so a Lab with another shape, such as GEPA's component-keyed candidate, rejects the first `register`. OPRO's Lab, the shared `PromptSearchLab` and the DRSI Lab qualify.

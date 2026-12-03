@@ -236,7 +236,7 @@ class PromptSearchTest(unittest.TestCase):
             (root / 'launch.json').write_text(json.dumps(config))
 
             def cli(*args):
-                proc = subprocess.run([sys.executable, '-B', '-m', 'rsicomposer', *args, '--no-monitor'],
+                proc = subprocess.run([sys.executable, '-B', '-m', 'rsicomposer', *args],
                     cwd=root, env={**os.environ, 'PYTHONPATH': str(SRC), 'no_proxy': '127.0.0.1'},
                     text=True, capture_output=True, timeout=45)
                 self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -249,6 +249,7 @@ class PromptSearchTest(unittest.TestCase):
                 self.assertEqual(paused['status'], 'step_limit')
                 self.assertFalse(any(question in dict(PROBLEMS['test']) for _, question in actor_requests))
                 result = cli('resume', '--data-dir', 'run')
+                monitor = json.loads((root / 'run' / 'monitor.json').read_text())
             finally:
                 server.shutdown()
                 worker.join()
@@ -283,6 +284,18 @@ class PromptSearchTest(unittest.TestCase):
         self.assertEqual(final['operation']['arguments']['candidate_id'], report['selection']['candidate_id'])
         self.assertEqual(report['selection']['evaluation_call_id'], report['rounds'][1]['challenger']['call_id'])
         self.assertEqual(final['receipt']['data']['quality_metrics']['accuracy'], 1.0)
+        # The Monitor shows each measured solver as a version with its evaluation and the round decisions.
+        first, second = report['rounds']
+        seed = first['incumbent_before']
+        self.assertEqual({row['version_id']: (row['label'], row['round'], row.get('parent_ids'), row['evaluation_ids'])
+                          for row in monitor['versions']}, {
+            seed['candidate_id']: ('Baseline', 0, [], [seed['call_id']]),
+            **{arm['candidate_id']: (f'Round {number} {name}', number, [seed['candidate_id']], [arm['call_id']])
+               for number, name, arm in ((1, 'control', first['control']), (2, 'control', second['control']),
+                                         (2, 'challenger', second['challenger']))}})
+        chosen = second['challenger']['candidate_id']
+        self.assertEqual([(row['version_id'], row['step'], row['action']) for row in monitor['version_selections']],
+                         [(seed['candidate_id'], 1, 'kept'), (chosen, 2, 'applied'), (chosen, 2, 'selected')])
 
 
 if __name__ == '__main__':

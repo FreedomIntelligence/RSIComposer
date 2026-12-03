@@ -1,7 +1,8 @@
 """Measure the fixed solver once on development data, select it, then finish."""
 from copy import deepcopy
 
-from rsicomposer.api import Decision, ExecutionStatus, OperationCall
+from rsicomposer.api import (Decision, ExecutionStatus, OperationCall, report_version,
+                             report_version_evaluation, report_version_selection)
 from . import INSTRUCTION, VERSION
 
 
@@ -29,6 +30,7 @@ class StaticController:
         data = receipt.data
         if self.phase == 'register':
             self.candidate_id, self.phase = data['candidate_id'], 'evaluate'
+            report_version(self.candidate_id, label='Fixed solver', round_index=0, parent_ids=())
         elif self.phase == 'evaluate':
             scores = data.get('scores')
             if data.get('valid') is not True or data.get('scored') is not True or not isinstance(scores, list) or not scores:
@@ -36,10 +38,12 @@ class StaticController:
             self.development = {'accuracy': self.metric.value(data), 'count': len(scores),
                                 'simulated': receipt.simulated, 'call_id': receipt.call_id,
                                 'candidate_id': self.candidate_id}
+            report_version_evaluation(self.candidate_id, receipt.call_id)
             self.phase = 'select'
         else:
             if data.get('candidate_id') != self.candidate_id:
                 raise ValueError('DRSI selection receipt did not confirm the measured solver')
+            report_version_selection(self.candidate_id, step=0, event_id=receipt.call_id)
             self.phase = 'finished'
         self.pending_call_id = None
 

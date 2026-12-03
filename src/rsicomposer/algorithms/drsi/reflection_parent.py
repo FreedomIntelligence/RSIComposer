@@ -8,7 +8,8 @@ from pathlib import Path
 
 from rsicomposer.api import (
     ArtifactRef, ControllerVersion, Decision, EvidenceScope, ExecutionStatus, JobRef,
-    OperationCall, load_controller_version,
+    OperationCall, load_controller_version, report_version, report_version_evaluation,
+    report_version_selection,
 )
 
 from . import AIME_TASK_DESCRIPTION, INSTRUCTION
@@ -361,6 +362,8 @@ class ReflectionParentPolicy:
         s.update(parent_run_id=record.run_id, parent_version=version, current_version=version, seed_version=version,
                  baseline={**point, 'binding': trace['binding']}, seed_receipt=None, history=[_history_row(point)])
         s['incumbent'] = s['selection'] = _selection(s, 'parent_seed')
+        report_version(point['candidate_id'], label='Baseline', round_index=0, parent_ids=())
+        report_version_evaluation(point['candidate_id'], point['call_id'])
         return event
 
     def _build(self, key):
@@ -388,6 +391,13 @@ class ReflectionParentPolicy:
         if phase == 'poll':
             return self._send('result', 'reflect.result', {'job': arm['job']}, arm=arm)
         arm.update(_trial_proof(store, arm, self.s['baseline'], self.s['rule_proposal']['history'], self.metric))
+        if arm['development'] is not None:
+            # The child measured this solver; its call is the evaluation the nested result reports.
+            point, s = arm['development'], self.s
+            rule = 'revised' if arm is s['arms'].get('new') else 'current'
+            report_version(point['candidate_id'], label=f"Round {s['round']} {rule} rule", round_index=s['round'],
+                           parent_ids=(s['incumbent']['candidate_id'],))
+            report_version_evaluation(point['candidate_id'], point['call_id'])
         return None
 
     def _compare(self):
@@ -413,6 +423,8 @@ class ReflectionParentPolicy:
                   'comparison', 'selection', 'current_rule', 'current_version', 'adoption')
         row = {**{k: deepcopy(s[k]) for k in fields}, 'previous_round_event_id': s['last_round_event_id']}
         event = self.context.record('reflection_round', row)
+        report_version_selection(s['selection']['candidate_id'], step=s['round'],
+                                 action='applied' if s['selection']['origin'] in ('old', 'new') else 'kept')
         if event.identity.get('controller_version') != s['current_version']:
             raise ValueError('Host attributed the round to a different active ControllerVersion')
         self.completed.append({**row, 'event_id': event.event_id})

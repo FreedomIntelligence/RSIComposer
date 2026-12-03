@@ -94,7 +94,7 @@ class ReflectionPairCLITest(unittest.TestCase):
             server_thread.start()
             try:
                 process = subprocess.run([sys.executable, '-B', '-m', 'rsicomposer', 'run', '--durable',
-                                          '--config', 'config.json', '--no-monitor'],
+                                          '--config', 'config.json'],
                                          cwd=root, env={**os.environ, 'PYTHONPATH': str(ROOT/'src'),
                                                         'PYTHONDONTWRITEBYTECODE': '1', 'no_proxy': '127.0.0.1'},
                                          text=True, capture_output=True, timeout=115)
@@ -151,6 +151,20 @@ class ReflectionPairCLITest(unittest.TestCase):
                 self.assertEqual(report['adoption']['status'], 'adopted')
             else:
                 self.assertEqual(report['adoption']['status'], 'not_requested')
+            # The parent's Monitor shows what each nested trial measured, linked to its solver.
+            monitor = load(run/'monitor.json')
+            arms = {key: report['arms'][key]['development'] for key in ('old', 'new')}
+            self.assertEqual({row['evaluation_id']: (row['split'], row['metrics']['accuracy'])
+                              for row in monitor['evaluations']},
+                             {report['baseline']['call_id']: ('dev', 6/60), arms['old']['call_id']: ('dev', 18/60),
+                              arms['new']['call_id']: ('dev', new_correct/60)})
+            versions = {row['version_id']: (row['label'], row['evaluation_ids']) for row in monitor['versions']}
+            self.assertEqual(versions, {
+                report['baseline']['candidate_id']: ('Baseline', [report['baseline']['call_id']]),
+                arms['old']['candidate_id']: ('Round 1 current rule', [arms['old']['call_id']]),
+                arms['new']['candidate_id']: ('Round 1 revised rule', [arms['new']['call_id']])})
+            self.assertEqual([(row['version_id'], row['step'], row['action']) for row in monitor['version_selections']],
+                             [(report['selection']['candidate_id'], 1, 'applied')])
 
     def test_adopt_the_validated_challenger(self):
         self.run_pair(new_correct=36)
