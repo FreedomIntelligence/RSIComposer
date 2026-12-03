@@ -10,6 +10,7 @@ from string import ascii_uppercase
 from types import SimpleNamespace
 
 PROMPT_OPTIONS = SimpleNamespace(option_inds=list(ascii_uppercase), prompt_format="TQ-SA")
+TRAIN_SIZE, TEST_SIZE = 23059, 7686  # Questions in the pinned TabMWP release files.
 
 
 def load_author(source, name):
@@ -63,7 +64,7 @@ def load_cohort(config):
     data = source / 'data/tabmwp'
     train = json.loads((data / 'problems_train.json').read_text())
     test = json.loads((data / 'problems_test.json').read_text())
-    if len(train) != 23059 or len(test) != 7686:
+    if len(train) != TRAIN_SIZE or len(test) != TEST_SIZE:
         raise ValueError('Unexpected TabMWP release size')
     train_ids, candidates, test_ids = split_data(
         train, test, config['seed'], config['train_count'], config['candidate_count'], config['test_count'])

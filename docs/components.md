@@ -37,6 +37,11 @@ require; check the preset before running it.
 ¹ ReST^EM and STaR provide their own Labs for sampling, training, and evaluation.
 The [reusable Math Lab](#labs) evaluates a fixed actor and does not train it.
 
+`promptpg` trains its example selector on the visible `train` cohort and selects
+the best training epoch. The TabMWP `test` cohort is sealed: after the Controller
+finishes, the Host scores the selected selector and the random and nearest-example
+baselines on it. The PromptPG definitions are version 2.
+
 `meta_rsi` uses rule-based scheduling by default. Set
 `framework.method.config.labs.math.model_driven = true` for model-authored scheduling.
 The Controller then calls the model under improvement itself, on a `lab` backend

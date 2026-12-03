@@ -1,5 +1,5 @@
 {
-  "objective": "Train the PromptPG example selector and compare three conditions on held-out TabMWP",
+  "objective": "Train the PromptPG example selector on TabMWP; the Host compares three conditions on the sealed test cohort",
   "data_dir": "runs/promptpg-tabmwp",
   "max_decision_steps": 400,
   "backends": {
@@ -12,7 +12,7 @@
     "method": {
       "name": "promptpg",
       "config": {
-        "controller": {"epochs": 30, "batch_size": 20, "evaluation_batch_size": 40},
+        "controller": {"epochs": 30, "batch_size": 20},
         "labs": {
           "tabmwp": {
             "source_dir": "external/promptpg",

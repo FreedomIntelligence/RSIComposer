@@ -1,16 +1,26 @@
-"""Choose PromptPG training batches, checkpoint and evaluation arms."""
+"""Choose PromptPG training batches and select the best training epoch.
+
+The Controller sees only the training cohort. The Host scores the selection on
+the sealed test cohort after the Controller finishes (PromptPGLab.final_evaluations).
+"""
 
 from copy import deepcopy
 
 from rsicomposer.api import (
-    Decision, ExecutionStatus, OperationCall, emit_observation, observation_id,
-    report_version, report_version_selection,
+    Decision, ExecutionStatus, OperationCall, reject_unknown_options, report_version, report_version_selection,
 )
 
 from ..shared.experiment import MethodEvents
 
 
 class PromptPGController:
+    @staticmethod
+    def validate_config(config):
+        reject_unknown_options(config, {'epochs', 'batch_size'}, 'the PromptPG Controller config')
+        for key in ('epochs', 'batch_size'):
+            if type(config.get(key)) is not int or config[key] < 1:
+                raise ValueError(f'PromptPG {key} must be a positive integer')
+
     def __init__(self, context, config):
         self.config = config
         self.events = MethodEvents(context, 'promptpg')
@@ -50,41 +60,33 @@ class PromptPGController:
     def received(name, data):
         """The receipt fields the flow reads."""
         if name == 'prepare':
-            return {'train': data['train'], 'test': data['test']}
-        if name in ('train_batch', 'evaluate'):
+            return {'train': data['train']}
+        if name == 'train_batch':
             return {'correct': data['correct']}
         return {}
 
     def required_operations(self):
-        return tuple(f'tabmwp.{name}' for name in ('prepare', 'train_batch', 'save', 'restore', 'evaluate'))
+        return tuple(f'tabmwp.{name}' for name in ('prepare', 'train_batch', 'save', 'select'))
 
     def report(self):
         return self.events.report()
 
     def operations(self):
-        groups = yield 'prepare', {}, 'Prepare frozen TabMWP cohorts and selector'
-        train, test = groups['train'], groups['test']
-        batch, eval_batch = self.config['batch_size'], self.config['evaluation_batch_size']
+        train = (yield 'prepare', {'split': 'train'}, 'Prepare the frozen TabMWP training cohort and selector')['train']
+        batch = self.config['batch_size']
         best_correct, best_epoch, steps = -1, None, 0
         for epoch in range(1, self.config['epochs'] + 1):
             correct = 0
             for start in range(0, len(train), batch):
-                feedback = yield 'train_batch', {'ids': train[start:start + batch]}, f'PromptPG training epoch {epoch}'
+                feedback = yield 'train_batch', {'split': 'train', 'ids': train[start:start + batch]}, f'PromptPG training epoch {epoch}'
                 correct += feedback['correct']
                 steps += 1
             if correct > best_correct:
                 yield 'save', {'epoch': epoch}, 'Save the best training selector'
                 best_correct, best_epoch = correct, epoch
-        yield 'restore', {'epoch': best_epoch}, 'Restore the selected selector'
-        results = {}
-        for arm in ('trained', 'random', 'nearest'):
-            correct = 0
-            for start in range(0, len(test), eval_batch):
-                receipt = yield 'evaluate', {'ids': test[start:start + eval_batch], 'arm': arm}, f'TabMWP evaluation: {arm}'
-                correct += receipt['correct']
-            results[arm] = {'correct': correct, 'total': len(test), 'accuracy': correct / len(test)}
+        yield 'select', {'epoch': best_epoch}, 'Select the best training selector for the final evaluation'
         self.events('finish', {'method': 'promptpg', 'training_steps': steps,
-            'best_train_epoch': best_epoch, 'heldout': results})
+            'best_train_epoch': best_epoch, 'best_train_correct': best_correct})
 
     def decide(self, window):
         feedback = window.feedbacks[0] if window.feedbacks else None
@@ -100,7 +102,7 @@ class PromptPGController:
                 operation = self.pending.name.removeprefix('tabmwp.')
                 if operation == 'prepare':
                     report_version('promptpg-initial', label='Initial selector', round_index=0, parent_ids=())
-                elif operation in ('save', 'restore'):
+                elif operation in ('save', 'select'):
                     epoch = self.pending.arguments['epoch']
                     version = f'promptpg-selector-{epoch}'
                     if operation == 'save':
@@ -113,9 +115,6 @@ class PromptPGController:
                 self.sent.append(value)
                 name, args, reason = self.flow.send(deepcopy(value))
         except StopIteration:
-            for arm, score in self.events.report()['heldout'].items():
-                emit_observation('promptpg.heldout', observation_id('promptpg.heldout', arm),
-                                 subject=arm, fields={'arm': arm, 'correct': score['correct'], 'total': score['total']})
-            return Decision('finish', reason='PromptPG and held-out comparisons completed')
+            return Decision('finish', reason='PromptPG selected its training selector')
         self.pending = OperationCall('tabmwp.' + name, args)
         return Decision.invoke(self.pending, reason=reason)
