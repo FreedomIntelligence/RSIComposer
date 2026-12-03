@@ -46,9 +46,11 @@ class DecisionModelTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(TemporaryDirectory())) / 'run'
 
-    def start(self, script, *, durable=False, **options):
+    def start(self, script, *, durable=False, terms=1, steps=None, **options):
         """A model-driven campaign whose model replies are scripted at the engine; everything else is real."""
-        self.config, self.selection = loop._configuration(self.root, terms=1, **options)
+        self.config, self.selection = loop._configuration(self.root, terms=terms, **options)
+        if steps is not None:
+            self.selection['method']['config']['controller']['steps'] = steps
         self.actor = loop._ScriptedModel(self, script, reject_questions=())
         self.enterContext(patch.object(FixtureEngine, 'generate', autospec=True, side_effect=self.actor.complete))
         return self.open(Application(self.config, modules=Registry().build(self.selection), durable=durable))
@@ -180,6 +182,53 @@ class DecisionModelTests(unittest.TestCase):
                 self.policy.decide(None)
             self.assertEqual(self.policy.s['policy_log'][-1], recorded)
             self.assertEqual(len(_journal(self.root, 'model_requests.jsonl')), 6)
+
+    def test_term_boundary_retires_the_adapter_no_later_call_can_use(self):
+        stop = ('route', {'action': 'stop'})
+        # Term 1 of 2 trains adapter A, which routes a second Data and Model step that trains a better adapter B.
+        script = [('route', loop.DATA_MODEL), ('domain:data', {'tasks': []}), ('domain:model', loop.MODEL_PROPOSAL),
+                  ('route', loop.DATA_MODEL), ('domain:data', {'tasks': []}), ('domain:model', loop.MODEL_PROPOSAL),
+                  stop, KEEP, stop, KEEP]
+        with self.start(script, terms=2, steps=5) as app:
+            generate, first = self.actor.generate, []
+
+            def weaker_first_adapter(engine, rows, count, **options):
+                # A misses the products with an odd first factor, so B, trained on A's refreshed data, beats it.
+                checkpoint = options['model']['checkpoint']
+                if checkpoint is not None and not first:
+                    first.append(checkpoint)
+                out = generate(engine, rows, count, **options)
+                return [['No final answer.'] * count if checkpoint in first and '*' in row['question']
+                        and int(row['question'].split()[1]) % 2 else group for row, group in zip(rows, out)]
+
+            self.actor.generate = weaker_first_adapter
+            self.assertEqual(app.run(wait_for_jobs=True).status, 'finished')
+            report, operations, host = app.controller_report(), loop._operations(app), app.assembly.controller_host
+            _, trained_a, _, trained_b = report['attempts']
+            a, b = (row['transition']['training']['checkpoint'] for row in (trained_a, trained_b))
+            self.assertTrue(trained_a['selected'] and trained_b['selected'])
+            self.assertEqual(self.decisions(), [('route', None), ('route', a), ('route', b), ('rewrite_scheduler', b),
+                                                ('route', b), ('rewrite_scheduler', b)])
+            # After term 1's release only the seed's weights and B can act: A is retired once, before the review.
+            names = [name for name, _ in operations]
+            self.assertEqual(names[names.index('math.select'):], ['math.select', 'host.retire_model', 'math.select'])
+            self.assertEqual([args for name, args in operations if name.startswith('host.')], [
+                {'lab': 'math', 'model': a, 'role': 'decision_maker'}, {'lab': 'math', 'model': b, 'role': 'decision_maker'},
+                {'lab': 'math', 'model': a}])
+            self.assertEqual([event['output']['model_id'] for event in _events(app, 'model_retired')], [a])
+            self.assertEqual((report['admitted_models'], list(host.admitted_models)), ([b], [('math', b)]))
+            # The Lab stops serving A, and its backend refuses A exactly as before A was admitted.
+            self.assertEqual(self.lab._served._active, {b})
+            with self.assertRaisesRegex(ModelTransportError, f"has not activated revision '{a}'"):
+                self.policy.context.models.generate(_probe(replace(BASE, revision=a)))
+            # Should A have to act again, the Controller admits it afresh: the Lab still exports A's checkpoint.
+            _, admission = self.policy._acting_model(trained_a['candidate'])
+            self.assertEqual([(call.name, call.arguments) for call in admission.operations],
+                             [('host.admit_model', {'lab': 'math', 'model': a, 'role': 'decision_maker'})])
+            self.assertEqual(host.request_admission(admission.operations[0].arguments).data['status'], 'pending')
+            self.assertEqual(host.advance().reason, f'Model admitted: math:{a}')
+            self.assertEqual(self.lab._served._active, {a, b})
+        self.assertFalse(self.actor.script)
 
     def test_durable_resume_mid_term_keeps_the_admitted_adapter_callable(self):
         with self.start(TRAIN_THEN_HARNESS, durable=True) as app:

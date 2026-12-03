@@ -81,7 +81,8 @@ each component must implement. Import public types from `rsicomposer.api`.
   `generate(request) -> GenerationResponse`: it maps `request.model` to weights,
   for example `revision` to an adapter, and raises for a ref it does not hold.
   `count_tokens(request)`, `validate_activation_route(base, model, *, prepared)`,
-  `activate(result, *, idempotency_key)` and the `supports_tool_calling` and
+  `activate(result, *, idempotency_key)`, `deactivate(result, *, idempotency_key)`
+  and the `supports_tool_calling` and
   `supports_response_schema` flags are optional and used when present; the Host
   reads nothing else from the transport.
   The Lab then exports models as `ModelRef(backend_id, model_id, revision)`. The
@@ -160,7 +161,12 @@ the route again after the activator returns that ref. The activator is
 is the Host backend that will serve the model, when its transport implements
 `activate(result, *, idempotency_key)`: return `result.model` once the weights are
 ready, raise `ModelActivationPending` while they are not, and treat a repeated key
-as the same operation. A real result with neither is refused.
+as the same operation. A real result with neither is refused. An activator that
+can release a model also implements `deactivate(result, *, idempotency_key)`
+under the activation's key: it lets a call already in progress finish, raises
+`ModelActivationPending` while the release is not complete, treats an unknown or
+repeated key as done and returns `None`. Once it returns, the same key starts a
+new activation.
 A backend with special routing
 rules implements `validate_activation_route(base, model, *, prepared)`; return `None`
 or raise without deploying or granting access. A plain model-ID-only endpoint cannot
@@ -185,15 +191,41 @@ the Controller calls
 `context.models.generate(GenerationRequest(role, ModelRef(**receipt.data['model']), ...))`.
 Repeating a request returns `status: admitted` without another activation.
 
+`host.retire_model` withdraws an admission and is offered wherever
+`host.admit_model` is. It takes exactly `{lab, model}`, the pair that was
+admitted. A model with no admission record, never admitted or already retired,
+gets a failed receipt that says so and lists the Lab's admitted models. An
+accepted receipt carries `model`, `roles` (every role it was admitted under),
+`simulated` and `status`. A queued admission that has not reached the activator
+is cancelled at once: `status: retired`, and nothing is activated. Otherwise the
+receipt says `pending`: at the next checkpoint boundary, before the Controller's
+next decision, the Host revokes the `ModelRef` grant in the model service and
+then calls the activator's `deactivate` under `admitted-model:<lab>:<model>`, so
+the serving backend can drop what it holds; a backend without `deactivate`
+only loses the grant. The boundary is where retirement takes effect because no
+decision is running there, and admission and retirement then keep one order. A
+model call that the model service already admitted completes; from then on a call
+with that `ModelRef` is refused exactly like an unadmitted one. A ref that a
+Controller swap or another admission still uses keeps its grant and stays
+served. While `deactivate` reports `ModelActivationPending` the run returns
+`waiting` and retries the same key. Then the record leaves the inventory and the
+Host records `model_retired` with the same fields as `model_admitted`. Repeating
+the request before then returns `status: pending` again. While a retirement is
+queued or in flight, `host.admit_model` for the same model is refused; once it
+has taken effect, admitting the model again is a fresh admission under the same
+key.
+
 Admission authorizes one `ModelRef` in the run's model service and nothing else.
 It does not rebind `context.roles`, replace the Controller's decision model or
 extend a nested run's pins; a Controller change still goes through
 `host.adopt_controller` and its `decision_maker`-only rule. `ActionPermissions`
-that omit `host.admit_model` block it. Queued and admitted models are Controller
-Host state: durable resume and snapshot restore validate each record, repeat the
-activation call under its key and authorize again, and an activation in flight
-forbids a portable snapshot. Registered methods restore Lab state before Controller
-Host state, so a Lab-served backend holds its models again when that call arrives;
+that omit `host.admit_model` or `host.retire_model` block that capability.
+Admission records are Controller Host state: durable resume and snapshot restore
+validate each record, and only for an admitted model repeat the activation call
+under its key and authorize again. A model whose retirement is queued or in
+flight is never activated again; the next boundary finishes its release. An
+activation or release in flight forbids a portable snapshot. Registered methods
+restore Lab state before Controller Host state, so a Lab-served backend holds its models again when that call arrives;
 a custom `state_factory` must keep the same order.
 The grant extends a Host model session or accounted
 backend; without one the model service does not filter by `ModelRef`, so only the

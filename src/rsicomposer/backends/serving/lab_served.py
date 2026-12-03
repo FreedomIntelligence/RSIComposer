@@ -19,7 +19,8 @@ class LabServedBackend:
     provides them; nothing else on the transport is visible to the Host.
     """
 
-    _OPTIONAL_PORTS = frozenset({'count_tokens', 'activate', 'supports_tool_calling', 'supports_response_schema'})
+    _OPTIONAL_PORTS = frozenset({'count_tokens', 'activate', 'deactivate', 'supports_tool_calling',
+                                 'supports_response_schema'})
 
     def __init__(self, binding: BackendBinding):
         if binding.kind != 'lab':

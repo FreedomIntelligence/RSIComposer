@@ -145,6 +145,15 @@ class AccountedModelBackend:
             if self.allowed_models is not None and model not in self.allowed_models:
                 self.allowed_models += (model,)
 
+    def revoke_prepared_model(self, model):
+        """Host checkpoint port: withdraw a grant made by authorize_prepared_model.
+
+        A configured model keeps its route; a call already admitted completes.
+        """
+        with self.lock:
+            if self.allowed_models is not None and model not in self.configured_models:
+                self.allowed_models = tuple(item for item in self.allowed_models if item != model)
+
     def generate(self, request, *, attribution=None, budget=_ACCOUNT_BUDGET):
         with self._slots:
             original = request

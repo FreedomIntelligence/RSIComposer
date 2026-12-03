@@ -269,6 +269,12 @@ class _ServedEngine:
             self._active.add(result.model.revision)
         return result.model
 
+    def deactivate(self, result, *, idempotency_key):
+        """Stop serving a retired adapter. A generation in progress keeps the view it started with; the adapter
+        stays held, so the Lab can export it again for a new admission."""
+        with self._lock:
+            self._active.discard(result.model.revision)
+
     def generate(self, request):
         model = request.model
         if replace(model, revision=self.base.revision) != self.base:

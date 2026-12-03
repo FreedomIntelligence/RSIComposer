@@ -21,6 +21,12 @@ def validate_model_route(context, model):
         raise PermissionError('Controller model requires a declared route or prepared training result')
 
 
+def model_route_owner(context, model):
+    """What grants and serves model for the run: its model session, else its Host backend (or None)."""
+    session = context.model_session
+    return session if session is not None else context.backends.get(model.backend_id)
+
+
 def prepared_model_target(context, model, training, *, prepared):
     """Resolve the admission owner before deployment and again after the readiness receipt."""
     if not isinstance(model, ModelRef) or model != training.model:
@@ -28,8 +34,7 @@ def prepared_model_target(context, model, training, *, prepared):
     delegated = (getattr(context, '_delegated_models', None) or {}).get('backends', {}).get(model.backend_id)
     if delegated is not None and asdict(model) not in delegated.get('models', ()):
         raise PermissionError('Prepared model is outside the delegated model pins')
-    session = context.model_session
-    target = session if session is not None else context.backends.get(model.backend_id)
+    target = model_route_owner(context, model)
     # An external activator can still report deployment pending, but its ready
     # receipt alone cannot create a host route or expand a delegated pin.
     if prepared and target is None:
@@ -92,3 +97,12 @@ class HostModelSession:
             self.backends[model.backend_id].authorize_prepared_model(model)
             if model not in self.models:
                 self.models += (model,)
+
+    def revoke_prepared_model(self, model):
+        """Withdraw a grant made by authorize_prepared_model; configured models keep theirs."""
+        if not isinstance(model, ModelRef) or model.backend_id not in self.backends:
+            raise PermissionError('Prepared model cannot name an unregistered backend')
+        with self._models_lock:
+            self.backends[model.backend_id].revoke_prepared_model(model)
+            if model not in self.configured_models:
+                self.models = tuple(item for item in self.models if item != model)

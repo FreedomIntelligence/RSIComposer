@@ -63,7 +63,7 @@ class ModelMetaRSIController(MetaRSIController):
             self.release = validate_release_options(config.get('paired_release', {}))
         self.config = deepcopy(config)
         self.scheduler = _scheduler(config)
-        # admitted: adapters the Host admitted for decision calls, by the Lab's model ID. released: the latest
+        # admitted: adapters the Host admitted and has not retired, by the Lab's model ID. released: the latest
         # release claim put to the Lab's `confirm_release` gate, and whether the Lab confirmed it (paper kernel).
         # authoring: the proposal being authored (its request, the Lab's brief, the replies so far and, for a
         # paper Harness or Model proposal, its screen and the facts gathered for it); authoring_log: one record
@@ -208,6 +208,23 @@ class ModelMetaRSIController(MetaRSIController):
             return None, self._send('admit_model', 'host.admit_model', lab='math', model=weights, role='decision_maker')
         return (base if weights is None else ModelRef(**s['admitted'][weights])), None
 
+    def _retirement(self):
+        """At a term boundary, retire one admitted adapter that no later decision call can use, or None.
+
+        From the release on, the scheduler review acts with the seed's weights (paper kernel) or the released
+        candidate's, and the next term starts from the released candidate. Every later acting candidate is
+        therefore the seed, the released candidate or a candidate derived from it, which shares its parent's
+        weights or holds newly trained ones: only the seed's and the released candidate's adapters can act
+        again. Should a retired adapter act after all, _acting_model admits it again. The last term retires
+        nothing, since the run ends with it.
+        """
+        s = self.s
+        if s['term']['index'] == self.campaign['terms']:
+            return None
+        acting = {s['candidate_data'][candidate]['model'] for candidate in (s['initial'], s['current'])}
+        unused = sorted(s['admitted'].keys() - acting)
+        return self._send('retire_model', 'host.retire_model', lab='math', model=unused[0]) if unused else None
+
     def _generate(self, model, messages, seed):
         """One call to the model under improvement with the fixed decode; returns the text and the seconds taken."""
         started = monotonic()
@@ -319,6 +336,10 @@ class ModelMetaRSIController(MetaRSIController):
             # A proposal prepared before the Host admitted its parent's adapter.
             return self._screen() if s['authoring'].get('facts') is not None else self._author()
         if term['stage'] == 'cross_term':
+            # Before the scheduler review, so a Controller version it adopts starts from the same admissions.
+            retirement = self._retirement()
+            if retirement is not None:
+                return retirement
             if not term.get('meta_reviewed'):
                 request = self._schedule_request()
                 if self.paper_kernel:
@@ -735,6 +756,13 @@ class ModelMetaRSIController(MetaRSIController):
             if granted['role'] != 'decision_maker' or granted['model'] != asdict(replace(base, revision=args['model'])):
                 raise ValueError('Host admitted a different model than the adapter the Lab reported')
             s['admitted'][args['model']] = deepcopy(granted['model'])
+            s['phase'] = 'advance'
+            return None
+        if phase == 'retire_model':
+            if receipt.status != ExecutionStatus.COMPLETED or receipt.data['model'] != s['admitted'][args['model']]:
+                raise ValueError('Host did not retire the adapter this Controller admitted: '
+                                 f'{receipt.error or receipt.data}')
+            del s['admitted'][args['model']]
             s['phase'] = 'advance'
             return None
         if phase == 'prepare':

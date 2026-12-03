@@ -51,10 +51,13 @@ class TrainingLab:
 
 
 class Controller:
-    """Scripted Policy: train, admit the trained model, then call it through the host model service."""
-    def __init__(self, context, role):
-        self.context, self.role = context, role
-        self.step, self.receipts, self.reply = 0, [], None
+    """Scripted Policy: train, admit the trained model, then call it through the host model service.
+
+    With `retire`, it then retires the model and calls it once more; `refusal` keeps that call's error.
+    """
+    def __init__(self, context, role, *, retire=False):
+        self.context, self.role, self.retire = context, role, retire
+        self.step, self.receipts, self.reply, self.refusal = 0, [], None, None
 
     def decide(self, window):
         self.step += 1
@@ -68,6 +71,14 @@ class Controller:
             admitted = window.feedbacks[-1].data
             self.reply = self.context.models.generate(
                 GenerationRequest(admitted['role'], ModelRef(**admitted['model']), 'hello'))
+            if self.retire:
+                return Decision.invoke(OperationCall('host.retire_model', {'lab': 'work', 'model': model_id(admitted)}))
+        if self.step == 4 and self.retire:
+            try:
+                retired = window.feedbacks[-1].data
+                self.context.models.generate(GenerationRequest(self.role, ModelRef(**retired['model']), 'again'))
+            except PermissionError as error:
+                self.refusal = error
         return Decision('finish', reason='done')
 
     def state(self):
@@ -77,10 +88,14 @@ class Controller:
         self.step = state['step']
 
 
+def model_id(receipt_data):
+    return receipt_data['model']['revision']  # TrainingLab names each model by its revision
+
+
 class Activator:
-    """Fake deployment: records every call and reports pending until `ready`."""
-    def __init__(self, *, ready=True):
-        self.ready, self.calls = ready, []
+    """Fake deployment: records every call and reports pending until `ready` (activation) or `released` (release)."""
+    def __init__(self, *, ready=True, released=True):
+        self.ready, self.released, self.calls, self.releases = ready, released, [], []
 
     def activate(self, result, *, idempotency_key):
         self.calls.append((result.model, idempotency_key))
@@ -88,15 +103,20 @@ class Activator:
             raise ModelActivationPending('fixture deployment still in flight')
         return result.model
 
+    def deactivate(self, result, *, idempotency_key):
+        self.releases.append((result.model, idempotency_key))
+        if not self.released:
+            raise ModelActivationPending('fixture release still in flight')
+
 
 class ModelAdmissionTests(unittest.TestCase):
-    def modules(self, root, lab=None, *, role='actor', activator=None, recovered=False):
+    def modules(self, root, lab=None, *, role='actor', activator=None, recovered=False, retire=False):
         """A hosted Controller and one training Lab over a model session that admits only BASE."""
         self.lab = lab if lab is not None else TrainingLab()
         self.policies = []
 
         def policy(context, options):
-            self.policies.append(Controller(context, role))
+            self.policies.append(Controller(context, role, retire=retire))
             return self.policies[-1]
 
         definition = ControllerDefinition(policy, harness=lambda context, options: NullHarness())
@@ -332,7 +352,7 @@ class ModelAdmissionTests(unittest.TestCase):
         self.assertEqual(app.run().events[-1]['reason'], 'Model admission activation pending')
         self.assertTrue(app.runner.decision_making.pending_stop_checkpoint())
         self.assertEqual(host.capture()['admitted_models']['work', 'adapter-1']['status'], 'activating')
-        with self.assertRaisesRegex(RuntimeError, 'Pending model activation forbids a portable snapshot'):
+        with self.assertRaisesRegex(RuntimeError, 'A model activation or release in flight forbids a portable snapshot'):
             LocalSnapshotCapture(app).capture('pending')
 
         # A stopping run reports the unsettled activation and never starts another attempt.

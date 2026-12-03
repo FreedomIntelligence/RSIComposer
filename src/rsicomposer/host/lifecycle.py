@@ -100,7 +100,7 @@ class ControllerEndpoint:
     def pending_stop_checkpoint(self):
         """Report unsettled owned work, not a swap that has yet to start."""
         return bool(self.host._retired or self.host._pending_adoption_event is not None
-                    or self.host._activation_pending())
+                    or self.host._model_work_pending())
 
     def stop_checkpoint_boundary(self):
         return self.host.stop_checkpoint()
@@ -358,11 +358,23 @@ def _admission_call(arguments):
     return OperationCall('host.admit_model', dict(arguments))
 
 
+def _retirement_call(arguments):
+    if (not isinstance(arguments, dict) or set(arguments) != {'lab', 'model'}
+            or any(not isinstance(arguments[name], str) or not arguments[name].strip() for name in ('lab', 'model'))):
+        raise OperationArgumentError("host.retire_model requires exactly lab (a mounted Lab alias) and model (that "
+                                     "Lab's ID for a model admitted with host.admit_model)")
+    return OperationCall('host.retire_model', dict(arguments))
+
+
 def _admission_key(lab, model_id):
     return f'admitted-model:{lab}:{model_id}'
 
 
-def controller_capabilities(handler, admit=None):
+# Admitted model records: queued, activation in flight, granted, retirement queued, release in flight.
+_MODEL_STATUSES = ('pending', 'activating', 'admitted', 'retiring', 'releasing')
+
+
+def controller_capabilities(handler, admit=None, retire=None):
     """Construct the host catalog before its initial Controller is built."""
     def validate(arguments):
         if not isinstance(arguments, dict) or set(arguments) != {'version'}:
@@ -381,6 +393,13 @@ def controller_capabilities(handler, admit=None):
                                               'role': {'enum': list(_ADMISSION_ROLES)}},
              'required': ['lab', 'model', 'role'], 'additionalProperties': False})
         capabilities += (Capability.from_spec(spec, _admission_call, admit),)
+    if retire is not None:
+        spec = OperationSpec('host.retire_model',
+            'Request retirement of a model admitted with host.admit_model. The host withdraws its authorization '
+            'and lets the serving backend release it at the next checkpoint boundary.',
+            {'type': 'object', 'properties': {'lab': {'type': 'string'}, 'model': {'type': 'string'}},
+             'required': ['lab', 'model'], 'additionalProperties': False})
+        capabilities += (Capability.from_spec(spec, _retirement_call, retire),)
     return Capabilities(capabilities)
 
 
@@ -402,7 +421,8 @@ class ControllerHost:
         self._version_deliveries = {}
         self._pending_adoption_event = None
         self.prepared_models = {}
-        # Lab-trained models admitted without a Controller swap: (lab, model_id) -> result, roles, status.
+        # Lab-trained models admitted without a Controller swap: (lab, model_id) -> result, roles, status
+        # (one of _MODEL_STATUSES). A retired model leaves the inventory.
         self.admitted_models = {}
         if learner is None and context.with_learning:
             from rsicomposer.harnesses.decision.learner.backends.mock import MockDecisionLearner
@@ -550,6 +570,9 @@ class ControllerHost:
             if entry is not None and not same_metadata(entry['result'], result):
                 raise ValueError('the Lab now reports a different training result for this model ID; '
                                  'use a new model ID for a new model')
+            if entry is not None and entry['status'] in ('retiring', 'releasing'):
+                raise ValueError('its retirement has not taken effect yet; request admission again after the '
+                                 'next checkpoint boundary')
             # Reject a missing backend, an unreachable route or a model outside delegated pins before queueing.
             if result.model.backend_id not in self.context.backends:
                 raise ValueError(f'its backend {result.model.backend_id!r} is not a host model backend; the Lab '
@@ -573,15 +596,50 @@ class ControllerHost:
             (), result.simulated, data={'model': asdict(result.model), 'role': role, 'simulated': result.simulated,
                                         'status': 'admitted' if admitted else 'pending'})
 
-    def _admit_models(self, guard):
-        """Activate one queued admission; a deployment still in flight holds the boundary."""
+    def request_retirement(self, arguments):
+        """Withdraw an admission: cancel a queued one now, or retire a granted one at the next checkpoint boundary."""
+        lab, model_id = (_retirement_call(arguments).arguments[name] for name in ('lab', 'model'))
+        entry = self.admitted_models.get((lab, model_id))
+        if entry is None:
+            admitted = sorted(model for owner, model in self.admitted_models if owner == lab)
+            return OperationResult('Model retirement rejected', (), False, ExecutionStatus.FAILED,
+                f'Cannot retire model {model_id!r} of Lab {lab!r}: it is not admitted (never admitted, or its '
+                f'retirement already took effect); admitted models of Lab {lab!r}: ' + (', '.join(admitted) or 'none'))
+        result = entry['result']
+        if entry['status'] == 'pending':
+            # Nothing was activated or granted: the queued request simply ends.
+            del self.admitted_models[lab, model_id]
+            status = 'retired'
+        else:
+            if entry['status'] in ('activating', 'admitted'):
+                entry['status'] = 'retiring'
+            status = 'pending'
+        return OperationResult('Model retired' if status == 'retired' else
+                               'Model retirement queued for checkpoint boundary', (), result.simulated,
+            data={'model': asdict(result.model), 'roles': list(entry['roles']), 'simulated': result.simulated,
+                  'status': status})
+
+    def _settle_models(self, guard):
+        """Activate one queued admission or retire one model; a deployment or release in flight holds the boundary."""
         for (lab, model_id), entry in self.admitted_models.items():
             if entry['status'] == 'admitted':
                 continue
             if guard is not None:
                 guard()
+            key = _admission_key(lab, model_id)
+            if entry['status'] in ('retiring', 'releasing'):
+                try:
+                    self._retire_model(entry['result'], key)
+                except ModelActivationPending:
+                    entry['status'] = 'releasing'
+                    return LoopStepResult('waiting', reason='Model retirement release pending', decision_steps=0)
+                del self.admitted_models[lab, model_id]
+                self.context.record('model_retired', {'lab': lab, 'model_id': model_id,
+                    'model': asdict(entry['result'].model), 'roles': list(entry['roles']),
+                    'simulated': entry['result'].simulated})
+                return LoopStepResult('progressed', reason=f'Model retired: {lab}:{model_id}', decision_steps=0)
             try:
-                model = self._activate_model(entry['result'], _admission_key(lab, model_id))
+                model = self._activate_model(entry['result'], key)
             except ModelActivationPending:
                 entry['status'] = 'activating'
                 return LoopStepResult('waiting', reason='Model admission activation pending', decision_steps=0)
@@ -591,9 +649,9 @@ class ControllerHost:
             return LoopStepResult('progressed', reason=f'Model admitted: {lab}:{model_id}', decision_steps=0)
         return None
 
-    def _activation_pending(self):
+    def _model_work_pending(self):
         swap = self.pending is not None and self.pending.get('activation_pending', False)
-        return swap or any(entry['status'] == 'activating' for entry in self.admitted_models.values())
+        return swap or any(entry['status'] in ('activating', 'releasing') for entry in self.admitted_models.values())
 
     def stop_checkpoint(self):
         """Finish committed adoption bookkeeping without starting a pending swap."""
@@ -601,11 +659,11 @@ class ControllerHost:
         self._publish_adoption()
 
     def advance(self, *, before_adoption=None):
-        """Admit one model, drain one receipt or atomically adopt; never sample either policy here."""
+        """Admit or retire one model, drain one receipt or atomically adopt; never sample either policy here."""
         self.stop_checkpoint()
-        admission = self._admit_models(before_adoption)
-        if admission is not None:
-            return admission
+        settled = self._settle_models(before_adoption)
+        if settled is not None:
+            return settled
         if self.pending is None:
             return None
         old = self.active
@@ -802,7 +860,7 @@ class ControllerHost:
         return version
 
     def capture(self):
-        return {'schema': 6, 'current_version': deepcopy(self.current_version), 'pending': deepcopy(self.pending),
+        return {'schema': 7, 'current_version': deepcopy(self.current_version), 'pending': deepcopy(self.pending),
                 'archives': deepcopy(self.archives), 'adopted': deepcopy(self._adopted),
                 'active': deepcopy(self.active.capture()), 'learning': self.learning.capture(),
                 'prepared_models': deepcopy(self.prepared_models),
@@ -832,11 +890,30 @@ class ControllerHost:
             authorize(ready)
         return ready
 
+    def _retire_model(self, training, activation_key):
+        """Withdraw the grant, then let the activator release the model; ModelActivationPending propagates.
+
+        A ref that a Controller swap or another admitted record still uses keeps its grant and stays served.
+        """
+        from rsicomposer.runtime.models.model_session import model_route_owner
+        model = training.model
+        if model in self.prepared_models or any(entry['result'].model == model and entry['status'] == 'admitted'
+                                                for entry in self.admitted_models.values()):
+            return
+        target = model_route_owner(self.context, model)
+        revoke = optional_method(target, 'revoke_prepared_model')
+        if revoke is not None:
+            revoke(model)
+        activator = self._model_activator(target, model)
+        deactivate = optional_method(activator, 'deactivate') if activator is not None else None
+        if deactivate is not None and deactivate(deepcopy(training), idempotency_key=activation_key) is not None:
+            raise TypeError('deactivate must return None')
+
     def restore(self, state):
         if (not isinstance(state, dict) or set(state) != {'schema', 'current_version', 'pending', 'archives',
                 'adopted', 'active', 'learning', 'prepared_models', 'admitted_models', 'version_deliveries',
                 'pending_adoption_event'}
-                or type(state['schema']) is not int or state['schema'] != 6):
+                or type(state['schema']) is not int or state['schema'] != 7):
             raise ValueError('Invalid Controller host state')
         from rsicomposer.loops.contracts.controller_version import ControllerVersion
         from rsicomposer.loops.contracts.training import TrainingResult
@@ -924,14 +1001,15 @@ class ControllerHost:
                 or not isinstance(entry['roles'], tuple) or not entry['roles']
                 or any(role not in _ADMISSION_ROLES or role not in entry['result'].candidate.affected_roles
                        for role in entry['roles'])
-                or entry['status'] not in ('pending', 'activating', 'admitted')
+                or entry['status'] not in _MODEL_STATUSES
                 for key, entry in admitted.items())):
             raise ValueError('Invalid admitted model inventory')
         for model, entry in prepared.items():
             _check_controller_training(entry['result'], model)
         for model, entry in prepared.items():
             self._activate_model(entry['result'], entry['activation_key'])
-        # A queued admission is activated at the next boundary, not while restoring.
+        # A queued admission is activated at the next boundary, not while restoring. A model whose retirement
+        # is queued or in flight is never activated again: the boundary finishes its release.
         for (lab, model_id), entry in admitted.items():
             if entry['status'] == 'admitted':
                 self._activate_model(entry['result'], _admission_key(lab, model_id))
@@ -972,8 +1050,8 @@ class ControllerHost:
         self.active.validate_snapshot()
         if self._retired:
             raise RuntimeError('Controller cleanup must finish before a portable snapshot')
-        if self._activation_pending():
-            raise RuntimeError('Pending model activation forbids a portable snapshot')
+        if self._model_work_pending():
+            raise RuntimeError('A model activation or release in flight forbids a portable snapshot')
 
     def _close_retired(self):
         failed, errors = [], []

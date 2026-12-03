@@ -714,7 +714,7 @@ def _assemble_lab(context: AssemblyContext, factory):
 
 
 def _advertise_controller_host(context):
-    """Expose host.adopt_controller and host.admit_model only where a Controller Host can serve them.
+    """Expose host.adopt_controller, host.admit_model and host.retire_model only where a Controller Host can serve them.
 
     The first Controller is built before the Host exists, and it still has to
     see the capabilities in its own action space. Rebuilding with the same
@@ -730,7 +730,8 @@ def _advertise_controller_host(context):
             return getattr(host, method)(arguments)
         return request_controller_host
     context._host_capabilities = controller_capabilities(forward('host.adopt_controller', 'request'),
-                                                         forward('host.admit_model', 'request_admission'))
+                                                         forward('host.admit_model', 'request_admission'),
+                                                         forward('host.retire_model', 'request_retirement'))
 
 
 def build_default_decision(context: AssemblyContext, execution: LabExecution, *, policy=None) -> DecisionMakingLoop:

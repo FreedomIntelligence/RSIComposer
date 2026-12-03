@@ -49,9 +49,17 @@ class Engine:
         self.loaded.add(result.model.revision)
         return result.model
 
+    def deactivate(self, result, *, idempotency_key):
+        self.activations.append(('released', result.model, idempotency_key))
+        self.loaded.discard(result.model.revision)
+
 
 class EngineWithoutActivation(Engine):
     activate = None
+
+
+class EngineWithoutRelease(Engine):
+    deactivate = None
 
 
 class ServingLab(admission.TrainingLab):
@@ -173,6 +181,30 @@ class LabServedBackendTests(unittest.TestCase):
         engine.ready = True
         self.assertEqual(app.run().status, 'finished')
         self.assertEqual((engine.activations, policy.reply.text), ([(model, KEY)] * 2, 'adapter-1: hello'))
+
+    def test_retirement_lets_the_lab_engine_release_what_it_holds(self):
+        for engine, session, refusal in ((Engine, False, (ModelTransportError, "has not loaded revision 'adapter-1'")),
+                                         (Engine, True, (PermissionError, 'not registered in this host session')),
+                                         (EngineWithoutRelease, True, (PermissionError, 'not registered'))):
+            with self.subTest(engine=engine.__name__, session=session):
+                app, host = self.application({'work': lambda context: ServingLab(context, engine)}, session=session)
+                (policy,), lab = self.policies, self.labs['work']
+                model = self.train(app)
+                self.assertEqual(app.run().status, 'finished')
+                self.assertEqual(host.request_retirement({'lab': 'work', 'model': 'adapter-1'}).data['status'],
+                                 'pending')
+                self.assertEqual(host.advance().reason, 'Model retired: work:adapter-1')
+                released = engine is Engine
+                self.assertEqual(lab.engine.activations,
+                                 [(model, KEY)] + ([('released', model, KEY)] if released else []))
+                self.assertEqual('adapter-1' in lab.engine.loaded, not released)
+                with self.assertRaisesRegex(*refusal):
+                    policy.context.models.generate(GenerationRequest('actor', model, 'again'))
+                # The Lab still holds the trained model, so it can be admitted again.
+                self.assertEqual(host.request_admission(ADMIT).data['status'], 'pending')
+                self.assertEqual(host.advance().reason, 'Model admitted: work:adapter-1')
+                self.assertEqual(policy.context.models.generate(GenerationRequest('actor', model, 'again')).text,
+                                 'adapter-1: again')
 
     def test_host_input_limit_uses_the_token_counter_of_the_serving_transport(self):
         class CountingEngine(Engine):

@@ -94,6 +94,12 @@ class ModelActivator(Protocol):
     Return result.model only when ready. Raise ModelActivationPending for ongoing
     work or an uncertain response. Repeated keys must resume the same operation.
     Other exceptions indicate activation failure. Does not mutate role policies.
+
+    An activator that can release what it activated also implements
+    deactivate(result, *, idempotency_key) -> None under the activation's key:
+    it lets a call already in progress finish, raises ModelActivationPending
+    while the release is not complete, and treats an unknown or repeated key as
+    done. After it returns, the same key starts a new activation.
     """
 
     def activate(self, result: TrainingResult, *, idempotency_key: str) -> ModelRef: ...
