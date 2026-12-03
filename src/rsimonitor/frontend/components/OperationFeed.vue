@@ -1,7 +1,7 @@
 <template>
   <section class="card feed-card">
     <header>
-      <h2>{{ t('操作') }}</h2><span class="note">{{ t('最新在上 · {p0} 条', {p0: list.length}) }} · <kbd>j</kbd>/<kbd>k</kbd></span>
+      <h2>{{ t('操作') }}</h2><span class="note num">{{ list.length }}</span>
       <span class="space"></span>
       <div class="filters" role="group" :aria-label="t('筛选操作')">
         <button v-for="lane in laneChoices" :key="lane.id" type="button" class="chip" :aria-pressed="laneFilter === lane.id"
@@ -31,7 +31,7 @@
         </tbody>
         <tbody v-if="!list.length"><tr><td colspan="5" class="empty">{{ t('没有符合条件的操作') }}</td></tr></tbody>
         <tbody v-if="earlier.length">
-          <tr class="group"><th colspan="5">{{ t('更早的操作（来自事件日志，只有名称和状态）') }} <span class="faint">{{ earlier.length }}</span></th></tr>
+          <tr class="group"><th colspan="5">{{ t('更早的操作') }} <span class="faint">{{ earlier.length }}</span><Tip :text="t('快照只保留最近的操作；这些来自运行目录的事件日志，只有名称和状态。')" /></th></tr>
           <tr v-for="row in earlier" :key="row.id" class="earlier">
             <td></td><td class="opcell"><span class="op">{{ row.operation }}</span></td><td class="sum faint">{{ clock(row.timestamp) }}</td><td></td>
             <td class="r"><span :class="['dot', 'tone-' + statusTone(row.status)]"></span><span class="small">{{ statusName(row.status) }}</span></td>
@@ -51,6 +51,7 @@ import {computed, ref, watch} from 'vue';
 import {t} from '../app/i18n.js';
 import {clock, duration, metricText, splitName, statusName, statusTone} from '../app/format.js';
 import {store} from '../app/store.js';
+import Tip from './Tip.vue';
 const props = defineProps({view: {type: Object, required: true}, selected: {type: String, default: ''}});
 const emit = defineEmits(['select']);
 const laneFilter = ref('all'), onlyEval = ref(false), onlyFailed = ref(false), collapsed = ref(new Set());
@@ -67,7 +68,8 @@ const groups = computed(() => {
     const key = op.sealed ? 'sealed' : anyRound ? 'r' + (op.phaseRound ?? '-') : 'all';
     let group = out.at(-1);
     if (!group || group.kind !== key) {
-      const label = key === 'sealed' ? t('封存集终评（Host）') : key === 'all' ? '' : Number.isFinite(op.phaseRound) ? t('第 {p0} 轮', {p0: op.phaseRound}) : t('开始');
+      const label = key === 'sealed' ? t('封存集终评（Host）') : key === 'all' ? '' : !Number.isFinite(op.phaseRound) ? t('开始')
+        : op.phaseRound < 0 ? t('其他') : t('第 {p0} 轮', {p0: op.phaseRound});
       group = {kind: key, key: key + ':' + out.length, label, ops: [], best: null};
       out.push(group);
     }

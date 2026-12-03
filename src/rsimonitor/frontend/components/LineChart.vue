@@ -59,7 +59,8 @@ const props = defineProps({
   height: {type: Number, default: 220},
   label: {type: String, default: ''},
   xLabel: {type: String, default: ''},
-  yDomain: {type: Array, default: null},       // e.g. [0, 1]; otherwise from the data
+  yDomain: {type: Array, default: null},       // e.g. [0, 1]: the full range, or the bounds a fitted axis stays within
+  fitY: {type: Boolean, default: true},        // fit the axis to the data (with margin) instead of showing all of yDomain
   yFormat: {type: Function, default: tick},     // (value, exact) => text; exact is false for axis ticks
   xFormat: {type: Function, default: tick},
   xTitle: {type: Function, default: x => String(x)},
@@ -104,13 +105,21 @@ function nice(lo, hi, count = 4) {
   return {lo: Math.min(lo, ticks[0]), hi: Math.max(hi, ticks.at(-1)), ticks};
 }
 const yScale = computed(() => {
-  if (props.yDomain && !zoomed.value) return nice(props.yDomain[0], props.yDomain[1]);
+  if (props.yDomain && !props.fitY && !zoomed.value) return nice(props.yDomain[0], props.yDomain[1]);
   const ys = all.value.map(p => p.y);
-  if (!ys.length) return nice(0, 1);
-  const scale = nice(Math.min(...ys), Math.max(...ys));
-  // Counts, seconds and losses are never negative; do not draw a negative axis for them.
-  if (Math.min(...ys) >= 0 && scale.lo < 0) return nice(0, Math.max(...ys) || 1);
-  return scale;
+  if (!ys.length) return props.yDomain ? nice(props.yDomain[0], props.yDomain[1]) : nice(0, 1);
+  // Fit the data with a margin, so a small change near the top (0.91 -> 0.94) is visible rather than flat.
+  let lo = Math.min(...ys), hi = Math.max(...ys);
+  // 20% of the data range above and below; a flat series gets a small band around its value.
+  const pad = (hi - lo) * .2 || Math.abs(hi) * .02 || .05;
+  lo -= pad; hi += pad;
+  // Never leave the natural bounds: ratios stay in [0, 1]; counts, seconds and losses are never negative.
+  const floor = props.yDomain ? props.yDomain[0] : Math.min(...ys) >= 0 ? 0 : -Infinity;
+  const ceil = props.yDomain ? props.yDomain[1] : Infinity;
+  lo = Math.max(lo, floor); hi = Math.min(hi, ceil);
+  const scale = nice(lo, hi);
+  const bounded = {lo: Math.max(scale.lo, floor), hi: Math.min(scale.hi, ceil)};
+  return {...bounded, ticks: scale.ticks.filter(v => v >= bounded.lo - 1e-9 && v <= bounded.hi + 1e-9)};
 });
 const xRange = computed(() => {
   if (zoom.value) return zoom.value;

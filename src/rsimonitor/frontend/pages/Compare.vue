@@ -1,7 +1,6 @@
 <template>
   <div class="head">
-    <h1>{{ t('对比') }}</h1>
-    <p class="sub">{{ t('在左侧勾选 2–6 个实验。颜色跟随实验，不随排序变化。') }}</p>
+    <h1>{{ t('对比') }}<Tip :text="t('在左侧勾选 2–6 个实验。每个实验的颜色固定，不随排序变化。')" /></h1>
   </div>
   <p v-if="views.length < 2" class="empty card pad">{{ t('至少勾选两个实验才能对比') }}</p>
   <template v-else>
@@ -10,7 +9,7 @@
       <div class="table-wrap">
         <table>
           <thead><tr><th>{{ t('实验') }}</th><th>{{ t('状态') }}</th><th>{{ t('方法') }}</th><th class="r">{{ t('决策步') }}</th><th class="r">{{ t('操作 / 失败') }}</th>
-            <th class="r">{{ t('首次') }}</th><th class="r">{{ t('最好') }}</th><th class="r">{{ t('封存集终评') }}</th><th class="r">{{ t('运行时长') }}</th></tr></thead>
+            <th class="r">{{ t('首次') }}<Tip align="right" :text="t('首次 / 最好取各实验选择所用 split（有验证集时用验证集）上的主指标；主指标或 split 不同的实验不能直接比较。')" /></th><th class="r">{{ t('最好') }}</th><th class="r">{{ t('封存集终评') }}</th><th class="r">{{ t('运行时长') }}</th></tr></thead>
           <tbody>
             <tr v-for="item in views" :key="item.id">
               <td><i class="swatch" :style="{background: item.color}"></i><button type="button" class="link" @click="selectRun(item.id)">{{ item.view.snap.experiment_name || item.id }}</button>
@@ -27,7 +26,6 @@
           </tbody>
         </table>
       </div>
-      <p class="foot-note">{{ t('“首次 / 最好”取各实验选择所用的 split（有验证集时用验证集）上的主指标；主指标或 split 不同时不能直接比较。') }}</p>
     </section>
     <section class="card">
       <header><h2>{{ t('主指标走势') }}</h2><span class="note">{{ primaryNote }}</span></header>
@@ -55,6 +53,7 @@
 import {computed, ref, watch} from 'vue';
 import LineChart from '../components/LineChart.vue';
 import StatusPill from '../components/StatusPill.vue';
+import Tip from '../components/Tip.vue';
 import {t} from '../app/i18n.js';
 import {duration, metricFormat, metricText, splitName} from '../app/format.js';
 import {derive, metricGroups, resultSummary, selectionSplit} from '../app/model.js';
@@ -103,6 +102,5 @@ th { font-weight: 500; font-size: 12px; color: var(--ink-3); }
 .link { color: var(--ink); font-weight: 500; text-decoration: underline; text-decoration-color: var(--line-strong); text-underline-offset: 3px; }
 .tiny { font-size: 11px; padding: 0 5px; margin-left: 6px; }
 .strong { font-weight: 600; }
-.foot-note { margin: 0; padding: 8px 14px 12px; font-size: 12px; color: var(--ink-3); }
 select { padding: 5px 10px; border: 0; border-radius: 8px; background: var(--sunk); font: 12px var(--mono); max-width: 100%; }
 </style>

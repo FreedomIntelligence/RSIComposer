@@ -25,14 +25,14 @@
   </div>
   <dl class="kpis">
     <div class="kpi">
-      <dt>{{ t('决策步') }}<span v-if="view.budget.steps.derived" :title="t('快照没有上报预算，这是按决策记录数出的近似值')"> ≈</span></dt>
+      <dt>{{ t('决策步') }}<Tip v-if="view.budget.steps.derived" :text="t('快照没有上报预算，这是按决策记录数出的近似值。')" /></dt>
       <dd class="num">{{ view.budget.steps.used }}<small v-if="view.budget.steps.limit"> / {{ view.budget.steps.limit }}</small></dd>
       <div v-if="view.budget.steps.limit" class="meter"><i :style="{width: share(view.budget.steps.used, view.budget.steps.limit)}"></i></div>
     </div>
     <div class="kpi"><dt>{{ t('操作') }}</dt><dd class="num">{{ view.ops.length }}<small :class="{bad: view.failed}"> {{ view.failed ? t('失败 {p0}', {p0: view.failed}) : t('无失败') }}</small></dd></div>
     <div class="kpi"><dt>{{ t('评测回执') }}</dt><dd class="num">{{ view.evals.length }}<small v-if="sealedCount"> {{ t('封存 {p0}', {p0: sealedCount}) }}</small></dd></div>
     <div v-if="view.budget.calls && (view.budget.calls.attempted || view.budget.calls.limit)" class="kpi">
-      <dt>{{ t('模型调用') }}</dt>
+      <dt>{{ t('模型调用') }}<Tip :text="t('只统计经过 Host 的模型调用（计入预算的那部分）；Lab 在自己引擎里做的推理和训练不在其中。')" /></dt>
       <dd class="num">{{ view.budget.calls.attempted }}<small v-if="view.budget.calls.limit"> / {{ view.budget.calls.limit }}</small></dd>
       <div v-if="view.budget.calls.limit" class="meter"><i :style="{width: share(view.budget.calls.attempted, view.budget.calls.limit)}"></i></div>
     </div>
@@ -43,6 +43,7 @@
 import {computed} from 'vue';
 import Icon from './Icon.vue';
 import StatusPill from './StatusPill.vue';
+import Tip from './Tip.vue';
 import {t} from '../app/i18n.js';
 import {ago, dateTime, duration, metricText, splitName} from '../app/format.js';
 import {failures, latestReason, resultSummary, selectionSplit} from '../app/model.js';

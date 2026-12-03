@@ -1,7 +1,7 @@
 <template>
   <nav class="rail" :aria-label="t('实验列表')">
     <div class="rail-head">
-      <h2>{{ t('实验') }} <span class="faint num">{{ store.runs.length }}</span></h2>
+      <h2>{{ t('实验') }} <span class="faint num">{{ store.runs.length }}</span><Tip :text="t('运行中的排在前面。鼠标移到实验上会出现勾选框，勾选 2–6 个即可对比。')" /></h2>
       <input id="run-search" v-model="query" type="search" class="search" :placeholder="t('搜索实验')" :aria-label="t('搜索实验')">
     </div>
     <ul>
@@ -26,12 +26,12 @@
     <button v-if="store.compareIds.length" type="button" class="compare-button" :disabled="store.compareIds.length < 2" @click="setView('compare')">
       {{ store.compareIds.length < 2 ? t('再勾选一个实验即可对比') : t('对比 {p0} 个实验', {p0: store.compareIds.length}) }}
     </button>
-    <p v-else class="hint">{{ t('鼠标移到实验上，勾选两个以上即可对比') }}</p>
   </nav>
 </template>
 <script setup>
 import {computed, ref} from 'vue';
 import Sparkline from './Sparkline.vue';
+import Tip from './Tip.vue';
 import {t} from '../app/i18n.js';
 import {ago, duration, statusName, statusTone} from '../app/format.js';
 import {orderedRuns, selectRun, setView, store, toggleCompare} from '../app/store.js';
@@ -52,23 +52,21 @@ ul { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: col
 li { position: relative; display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; border-radius: 10px; }
 li:hover { background: var(--hover); }
 li.current { background: var(--panel); box-shadow: var(--shadow); }
-.run { display: grid; grid-template-columns: 14px minmax(0, 1fr) auto; align-items: center; gap: 2px 6px; text-align: left; padding: 8px 4px 8px 10px; min-width: 0; }
-.run .dot { margin: 0; width: 8px; height: 8px; }
+.run { display: grid; grid-template-columns: 14px minmax(0, 1fr) auto; align-items: start; gap: 2px 6px; text-align: left; padding: 8px 4px 8px 10px; min-width: 0; }
+.run .dot { margin: 5px 0 0; width: 8px; height: 8px; }
 .run .dot.live { animation: breathe 1.6s ease-in-out infinite; }
-.name { font-weight: 500; font-size: 13.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.name { font-weight: 500; font-size: 13.5px; line-height: 1.3; overflow: hidden; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow-wrap: anywhere; }
 .meta { grid-column: 2 / -1; display: flex; flex-wrap: wrap; gap: 2px 8px; font-size: 12px; color: var(--ink-3); }
 .live-text { color: var(--run); }
 .pick { padding: 0 10px 0 2px; cursor: pointer; opacity: 0; transition: opacity .15s; }
 li:hover .pick, li.picked .pick, .pick:focus-within { opacity: 1; }
 .compare-button { padding: 8px; border-radius: 10px; font-size: 13px; font-weight: 500; background: var(--accent); color: #fff; }
 .compare-button:disabled { background: var(--sunk); color: var(--ink-3); cursor: default; }
-.hint { font-size: 12px; color: var(--ink-3); padding: 0 8px; }
 li.empty { display: block; padding: 10px; font-size: 13px; color: var(--ink-3); }
 @media (hover: none) { .pick { opacity: 1; } }
 @media (max-width: 760px) {
   .rail { position: static; height: auto; border-right: 0; border-bottom: .5px solid var(--line); }
   ul { flex-direction: row; overflow-x: auto; }
   li { min-width: 220px; }
-  .hint { display: none; }
 }
 </style>

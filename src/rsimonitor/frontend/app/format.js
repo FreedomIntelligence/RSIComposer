@@ -1,6 +1,10 @@
 /** Number, time and label formatting shared by every view. */
 import {t, language} from './i18n.js';
 
+/** Axis tick for a ratio: as many decimals as the tick needs (97.5%, 95%), never a rounded label. */
+export function pctTick(value) {
+  return Number.isFinite(value) ? Number((value * 100).toFixed(2)) + '%' : '';
+}
 export function pct(value, digits = 1) {
   return Number.isFinite(value) ? (value * 100).toFixed(digits) + '%' : '—';
 }
@@ -27,7 +31,7 @@ export function metricText(name, value) {
 }
 /** Chart y-format for a named metric: exact values in tooltips, short ticks on the axis. */
 export function metricFormat(name) {
-  return (value, exact) => exact ? metricText(name, value) : RATIO_NAME.test(name || '') && value >= 0 && value <= 1 ? pct(value, 0) : tick(value);
+  return (value, exact) => exact ? metricText(name, value) : RATIO_NAME.test(name || '') && value >= 0 && value <= 1 ? pctTick(value) : tick(value);
 }
 export function duration(seconds) {
   if (!Number.isFinite(seconds) || seconds < 0) return '—';

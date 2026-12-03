@@ -162,3 +162,21 @@ export function latestReason(view) {
   const op = view.ops.findLast(item => typeof item.reason === 'string' && item.reason.trim());
   return op ? op.reason.trim() : '';
 }
+
+/** A metric name with its round-like segment folded: "train/round-2/loss" becomes family "train/round-STAR/loss" (STAR is a literal asterisk), member "round-2".
+ *  Rounds of one method then share a chart with one line each. */
+const ROUND_SEGMENT = /(^|\/)((?:round|iter|iteration|epoch|term|generation|gen)[-_]?)(\d+)(?=\/|$)/i;
+export function metricFamily(name) {
+  const match = ROUND_SEGMENT.exec(name);
+  if (!match) return {family: name, member: ''};
+  return {family: name.slice(0, match.index) + match[1] + match[2] + '*' + name.slice(match.index + match[0].length),
+    member: match[2] + match[3], order: Number(match[3])};
+}
+
+/** Short name of a Host-run sealed evaluation from its label: initial vs selected, else the label itself. */
+export function sealedName(ev, index, t) {
+  const label = String(ev.label || ev.op?.label || '');
+  if (/initial|baseline|seed/i.test(label)) return t('初始');
+  if (/selected|final|best|chosen/i.test(label)) return t('选中');
+  return label || String(index + 1);
+}

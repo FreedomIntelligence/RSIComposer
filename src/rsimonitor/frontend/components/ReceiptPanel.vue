@@ -1,5 +1,5 @@
 <template>
-  <aside v-if="op" class="card receipt" :aria-label="t('回执详情')">
+  <aside v-if="op" ref="panel" :class="['card', 'receipt', {flash}]" :aria-label="t('回执详情')" tabindex="-1">
     <header>
       <h2>{{ op.operation }}</h2><StatusPill :status="op.status" />
       <span class="space"></span>
@@ -11,12 +11,11 @@
         <li :class="op.actor === 'host' ? 'host' : 'ctrl'">
           <h3>{{ op.actor === 'host' ? t('发起方') : t('决策') }}</h3>
           <template v-if="op.sealed">
-            <span class="who host">Host</span>
-            <p>{{ t('Controller 结束后，Host 按 Lab 声明的终评计划运行封存集评测。结果只进入报告，不回到 Controller。') }}</p>
+            <span class="who host">Host</span>{{ t('封存集终评') }}<Tip :text="t('Controller 结束后，Host 按 Lab 声明的终评计划运行封存集评测。结果只进入报告，不回到 Controller。')" />
           </template>
           <template v-else>
             <span class="who ctrl">Controller</span><span v-if="decision?.kind" class="mono faint">{{ decision.kind }}</span>
-            <span v-if="decision?.controller_version" class="mono faint"> · {{ decision.controller_version }}</span>
+            <span v-if="decision?.controller_version" class="mono faint version" :title="decision.controller_version"> · {{ decision.controller_version }}</span>
             <p v-if="reason" class="prose">{{ reason }}</p>
             <p v-else class="gap">{{ t('这个 Controller 没有上报决策理由') }}</p>
             <div v-if="siblings.length" class="siblings">
@@ -26,7 +25,7 @@
           </template>
         </li>
         <li class="host">
-          <h3>{{ t('调用（经 Host 授权与路由）') }}</h3>
+          <h3>{{ t('调用') }}<Tip :text="t('Controller 的调用先经 Host 授权、记账和路由，再交给 Lab 执行。这里只显示公开参数。')" /></h3>
           <dl v-if="args.length" class="kv"><template v-for="[key, value] in args" :key="key"><dt>{{ key }}</dt><dd>{{ value }}</dd></template></dl>
           <p v-else class="faint small">{{ t('没有公开参数') }}</p>
         </li>
@@ -42,6 +41,15 @@
         <h3>{{ t('进度') }}</h3>
         <div class="meter"><i :style="{width: Math.min(100, (op.step || 0) / op.total_steps * 100) + '%'}"></i></div>
         <span class="num small">{{ op.step || 0 }} / {{ op.total_steps }}</span>
+      </section>
+      <section v-if="curves.length" class="curves">
+        <h3>{{ op.live ? t('进度') : t('过程曲线') }}</h3>
+        <div v-for="curve in curves" :key="curve.name" class="curve">
+          <div class="curve-head"><span class="mono">{{ curve.short }}</span><b class="num">{{ metricText(curve.name, curve.last) }}</b>
+            <span v-if="Number.isFinite(curve.step)" class="faint small">{{ t('第 {p0} 步', {p0: curve.step}) }}</span></div>
+          <LineChart :series="curve.series" :height="96" :direct-labels="false" :zoomable="false" :y-format="metricFormat(curve.name)"
+            :x-title="x => curve.stepped ? t('第 {p0} 步', {p0: x}) : t('第 {p0} 个观测', {p0: x})" :label="curve.name" integer-x />
+        </div>
       </section>
       <section v-if="metrics.length">
         <h3>{{ t('指标') }}</h3>
@@ -80,15 +88,29 @@
   </aside>
 </template>
 <script setup>
-import {computed} from 'vue';
+import {computed, ref} from 'vue';
 import StatusPill from './StatusPill.vue';
+import LineChart from './LineChart.vue';
+import Tip from './Tip.vue';
 import {t} from '../app/i18n.js';
-import {clock, duration, metricText} from '../app/format.js';
+import {clock, duration, metricFormat, metricText} from '../app/format.js';
 import {logText} from '../app/model.js';
 import {store} from '../app/store.js';
 const props = defineProps({view: {type: Object, required: true}, selected: {type: String, default: ''}});
 const emit = defineEmits(['select']);
 const SHOWN = 12;
+const panel = ref(null), flash = ref(false);
+let flashTimer;
+function reveal() {
+  const el = panel.value;
+  if (!el) return;
+  const rect = el.getBoundingClientRect(), top = 52 + 8;
+  if (rect.top < top || rect.top > innerHeight - 120) el.scrollIntoView({behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth', block: 'start'});
+  el.focus({preventScroll: true});
+  flash.value = false;
+  requestAnimationFrame(() => { flash.value = true; clearTimeout(flashTimer); flashTimer = setTimeout(() => { flash.value = false; }, 1200); });
+}
+defineExpose({reveal});
 const pinned = computed(() => Boolean(props.selected && props.view.byId.has(props.selected)));
 const op = computed(() => props.view.byId.get(props.selected) || props.view.ops.at(-1) || null);
 const ev = computed(() => props.view.evals.find(item => item.id === op.value?.id));
@@ -96,6 +118,25 @@ const decision = computed(() => props.view.decisions.list.find(item => item.deci
 const reason = computed(() => [decision.value?.reason, op.value?.reason].find(text => typeof text === 'string' && text.trim())?.trim() || '');
 const siblings = computed(() => props.view.ops.filter(other => other.decision_id === op.value?.decision_id && other.id !== op.value?.id));
 const args = computed(() => ['split', 'model', 'round', 'label'].filter(key => op.value?.[key] !== undefined && op.value?.[key] !== null).map(key => [key, op.value[key]]));
+/** Metrics this operation logged over time (e.g. training loss by step): its live progress. Loss first, at most four. */
+const curves = computed(() => {
+  const id = op.value?.call_id;
+  if (!id) return [];
+  const byName = new Map();
+  for (const point of props.view.snap.metric_points || []) {
+    if (point.call_id !== id || !Number.isFinite(point.value) || typeof point.metric !== 'string') continue;
+    if (!byName.has(point.metric)) byName.set(point.metric, []);
+    byName.get(point.metric).push(point);
+  }
+  const rank = name => /loss/i.test(name) ? 0 : /reward|accuracy|score/i.test(name) ? 1 : /per_second|throughput/i.test(name) ? 2 : 3;
+  return [...byName].filter(([, points]) => points.length > 2)
+    .sort((a, b) => rank(a[0]) - rank(b[0]) || a[0].localeCompare(b[0])).slice(0, 4)
+    .map(([name, points]) => {
+      const stepped = points.every(p => Number.isFinite(p.step));
+      return {name, short: name.slice(name.lastIndexOf('/') + 1), stepped, last: points.at(-1).value, step: stepped ? points.at(-1).step : null,
+        series: [{key: name, label: '', color: 'var(--s1)', points: points.map((p, i) => ({x: stepped ? p.step : i + 1, y: p.value}))}]};
+    });
+});
 const metrics = computed(() => Object.entries(op.value?.metrics || {}).filter(([, value]) => Number.isFinite(value)));
 const forCall = list => (Array.isArray(list) ? list : []).filter(row => row.call_id ? row.call_id === op.value?.call_id : row.decision_id === op.value?.decision_id);
 const samples = computed(() => forCall(props.view.snap.samples));
@@ -109,6 +150,9 @@ const fieldsOf = event => Object.entries(event.fields || {}).filter(([, value]) 
 const elapsed = computed(() => op.value?.start ? duration(((op.value.end ?? (op.value.live ? store.now : null)) - op.value.start) / 1000) : '—');
 </script>
 <style scoped>
+.receipt { scroll-margin-top: calc(var(--topbar) + 16px); outline: none; }
+.receipt.flash { animation: flash 1.2s ease-out; }
+@keyframes flash { 0%, 35% { box-shadow: 0 0 0 3px var(--accent), var(--shadow); } 100% { box-shadow: var(--shadow); } }
 .receipt { position: sticky; top: calc(var(--topbar) + 16px); max-height: calc(100vh - var(--topbar) - 32px); overflow: auto; }
 .receipt h2 { font: 600 13px var(--mono); overflow-wrap: anywhere; }
 .receipt > header { align-items: center; }
@@ -120,6 +164,7 @@ h3 { font-size: 12px; font-weight: 500; color: var(--ink-3); margin: 0 0 4px; }
 .flow li::after { content: ""; position: absolute; left: 7px; top: 19px; bottom: 2px; width: 2px; border-radius: 1px; background: var(--line); }
 .flow li:last-child::after { display: none; }
 .flow li.ctrl::before { color: var(--ctrl); } .flow li.host::before { color: var(--host); } .flow li.lab::before { color: var(--lab); }
+.version { display: inline-block; max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; }
 .prose { margin: 4px 0 0; overflow-wrap: anywhere; white-space: pre-line; }
 .gap { margin: 4px 0 0; color: var(--warn); font-size: 12px; }
 .siblings { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; margin-top: 6px; }
@@ -136,6 +181,10 @@ h3 { font-size: 12px; font-weight: 500; color: var(--ink-3); margin: 0 0 4px; }
 .events .field { margin-left: 10px; }
 .ids summary { cursor: pointer; color: var(--ink-3); font-size: 12px; }
 .ids .kv { margin-top: 6px; }
+.curve + .curve { margin-top: 8px; }
+.curve-head { display: flex; align-items: baseline; gap: 8px; font-size: 12px; }
+.curve-head .mono { color: var(--ink-2); }
+.curve-head b { font-weight: 600; }
 .progress { display: grid; grid-template-columns: 1fr auto; align-items: center; gap: 4px 10px; }
 .progress h3 { grid-column: 1 / -1; }
 .small { font-size: 12px; }

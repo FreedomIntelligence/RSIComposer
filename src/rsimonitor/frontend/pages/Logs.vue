@@ -1,7 +1,7 @@
 <template>
   <section class="card">
     <header>
-      <h2>{{ t('运行日志') }}</h2><span class="note">{{ t('{p0} 行 · 快照保留最近 {p1} 行', {p0: lines.length, p1: 400}) }}</span>
+      <h2>{{ t('运行日志') }}</h2><span class="note num">{{ lines.length }}</span><Tip :text="t('快照保留最近 {p0} 行；完整日志在运行目录。', {p0: 400})" />
       <span class="space"></span>
       <input id="log-search" v-model="query" type="search" class="search" :placeholder="t('搜索日志')" :aria-label="t('搜索日志')">
       <div class="seg" role="group" :aria-label="t('级别')">
@@ -25,6 +25,7 @@
 </template>
 <script setup>
 import {computed, ref} from 'vue';
+import Tip from '../components/Tip.vue';
 import {t} from '../app/i18n.js';
 import {clock} from '../app/format.js';
 import {logText} from '../app/model.js';

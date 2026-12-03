@@ -20,10 +20,12 @@
       <text :x="LW" :y="height - 4" class="axis">{{ mode === 'seq' ? '#1' : '0 s' }}</text>
       <text :x="width - 8" :y="height - 4" text-anchor="end" class="axis">{{ mode === 'seq' ? '#' + view.ops.length : duration(span / 1000) }}</text>
     </svg>
-    <div v-if="tip" class="tip" :style="{left: tip.left + 'px', top: tip.top + 'px'}">
-      <div class="tip-head">{{ tip.head }}</div>
-      <div class="tip-body">{{ tip.body }}</div>
-    </div>
+    <Teleport to="body">
+      <div v-if="tip" class="lane-tip" :style="tip.style" role="tooltip">
+        <div class="tip-head">{{ tip.head }}</div>
+        <div class="tip-body">{{ tip.body }}</div>
+      </div>
+    </Teleport>
   </div>
 </template>
 <script setup>
@@ -32,6 +34,7 @@ import {computed, onBeforeUnmount, onMounted, ref} from 'vue';
 import {t} from '../app/i18n.js';
 import {duration, statusName} from '../app/format.js';
 import {store} from '../app/store.js';
+import {floatAt} from '../app/float.js';
 const props = defineProps({view: {type: Object, required: true}, mode: {type: String, default: 'seq'}, selected: {type: String, default: ''}});
 const emit = defineEmits(['select']);
 const ROW = 32, LW = 150, MIN_SLOT = 3;
@@ -80,14 +83,14 @@ const ticks = computed(() => {
       body: [reason || t('未上报理由'), decision.error].filter(Boolean).join(' · ')};
   });
 });
+// The tooltip lives on <body>, above everything, so the scrolling lane area can never clip it.
 function show(item, event) {
-  const rect = box.value.getBoundingClientRect(), x = event.clientX - rect.left + box.value.scrollLeft;
-  tip.value = {head: item.head, body: item.body, left: Math.min(x + 12, box.value.scrollLeft + rect.width - 290), top: event.clientY - rect.top + 14};
+  tip.value = {head: item.head, body: item.body, style: floatAt(event.clientX, event.clientY, {width: 300, height: 90})};
 }
 function leave() { tip.value = null; store.hoverId = ''; }
 </script>
 <style scoped>
-.lanes { position: relative; overflow-x: auto; min-width: 0; }
+.lanes { position: relative; overflow-x: auto; overflow-y: hidden; min-width: 0; }
 svg { display: block; }
 .band { fill: var(--sunk); opacity: .7; }
 .lane-role { font-size: 12px; font-weight: 600; }
@@ -104,8 +107,9 @@ svg { display: block; }
 .bar.live { fill: var(--run); }
 .bar.selected { stroke: var(--ink); stroke-width: 2; }
 .now { stroke: var(--run); stroke-width: 1; stroke-dasharray: 2 3; }
-.tip { position: absolute; z-index: 5; pointer-events: none; max-width: 280px; padding: 8px 10px; border-radius: 10px;
-  background: var(--tip-bg); color: var(--tip-ink); font-size: 12px; line-height: 1.5; box-shadow: 0 8px 24px rgba(0, 0, 0, .18); }
+.lane-tip { position: fixed; z-index: 60; pointer-events: none; max-width: 300px; padding: 8px 10px; border-radius: 10px;
+  background: var(--tip-bg); color: var(--tip-ink); font-size: 12px; line-height: 1.5; box-shadow: 0 8px 24px rgba(0, 0, 0, .18);
+  -webkit-backdrop-filter: blur(12px); backdrop-filter: blur(12px); }
 .tip-head { font-weight: 600; font-family: var(--mono); font-size: 11.5px; }
 .tip-body { color: var(--tip-muted); overflow-wrap: anywhere; }
 @media (prefers-reduced-motion: no-preference) { .bar.live { animation: pulse 1.4s ease-in-out infinite; } }
