@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 import sys
 
-from rsicomposer.api import ArtifactRef, GenerationRequest
+from rsicomposer.api import ArtifactRef, GenerationRequest, reject_unknown_options
 
 from ..shared.experiment import author_checkout
 
@@ -16,7 +16,30 @@ AUTHOR_REVISION = '218cf0ef1df84b05ce379dd4a8e47f17766733a0'
 DATA_SHA256 = 'b796127e635a67f93fb35c04f4cb03cf06f38c8072ee7cee8833d7bee06979ef'
 # Each (task, attempt) phase has its own seed, so the two conditions match on
 # every call they share even though only one of them reflects.
-PHASES = {'tests': 0, 'implement': 1, 'reflect': 2, 'execute': 3, 'hidden': 4}
+PHASES = {'tests': 0, 'implement': 1, 'reflect': 2}
+# The task prompts are inputs without labels; the hidden tests are held out.
+PROMPTS, HIDDEN = 'prompts', 'hidden'
+
+
+def positive(value, name):
+    if type(value) is not int or value < 1:
+        raise ValueError(f'Reflexion {name} must be a positive integer')
+
+
+def positive_section(config, key, fields, owner):
+    reject_unknown_options(config.get(key), fields, f'{owner} {key}')
+    for field in fields:
+        positive(config[key].get(field), f'{key}.{field}')
+
+
+def validate_common(config, allowed, owner):
+    """Reject unknown options and check those both components read: checkout, seed and output cap."""
+    reject_unknown_options(config, {'source_dir', 'seed', 'model', *allowed}, owner)
+    if not isinstance(config.get('source_dir'), str) or not config['source_dir'].strip():
+        raise ValueError(f'{owner} requires source_dir')
+    if type(config.get('seed')) is not int or config['seed'] < 0:
+        raise ValueError('Reflexion seed must be a nonnegative integer')
+    positive_section(config, 'model', ('max_output_tokens',), owner)
 
 
 def author_source(source_dir):

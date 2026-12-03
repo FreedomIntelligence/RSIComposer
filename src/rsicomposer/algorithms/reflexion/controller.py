@@ -3,7 +3,9 @@
 Reflecting on a failed attempt is research, so the Controller writes it with the
 `decision_maker` model, using the pinned author's reflection prompt and decode.
 It stores the reflection as an artifact and passes the reference to the Lab's
-next `implement`; the actor's generation and the tests stay in the Lab.
+next `implement`; the actor's generation and the tests stay in the Lab. Once the
+internal tests pass or the attempts run out, it selects the task's last program
+for the Host's final evaluation; it never sees a hidden-test verdict.
 """
 from contextlib import contextmanager
 from copy import deepcopy
@@ -12,10 +14,21 @@ from dataclasses import asdict
 from rsicomposer.api import Decision, ExecutionStatus, OperationCall, emit_observation, observation_id
 
 from ..shared.experiment import MethodEvents, ModelCalls
-from .protocol import AuthorModel, author_generator, author_source, phase_seed, read_value, write_value
+from .protocol import (
+    PROMPTS, AuthorModel, author_generator, author_source, phase_seed, positive, read_value, validate_common,
+    write_value,
+)
 
 
 CONDITIONS = ('reflexion', 'without_reflection')
+
+
+def validate_config(config):
+    validate_common(config, {'condition', 'count', 'max_iters'}, 'the reflexion Controller config')
+    if config.get('condition') not in CONDITIONS:
+        raise ValueError('Reflexion condition must be one of: ' + ', '.join(CONDITIONS))
+    for name in ('count', 'max_iters'):
+        positive(config.get(name), name)
 
 
 class Reflector:
@@ -39,11 +52,6 @@ class Reflector:
 
 class ReflexionController:
     def __init__(self, context, options):
-        if options.get('condition') not in CONDITIONS:
-            raise ValueError('Reflexion condition must be one of: ' + ', '.join(CONDITIONS))
-        for name in ('count', 'max_iters'):
-            if type(options.get(name)) is not int or options[name] < 1:
-                raise ValueError(f'Reflexion {name} must be a positive integer')
         self.options = options
         self.emit = MethodEvents(context, 'reflexion')
         reflects = options['condition'] == 'reflexion' and options['max_iters'] > 1
@@ -73,7 +81,7 @@ class ReflexionController:
             self.reflector.calls.count = state['model_calls']
 
     def required_operations(self):
-        return tuple('reflexion.' + name for name in ('tests', 'implement', 'execute', 'hidden'))
+        return tuple('reflexion.' + name for name in ('tests', 'implement', 'execute', 'select'))
 
     def report(self):
         return self.emit.report()
@@ -85,12 +93,12 @@ class ReflexionController:
     def decide(self, window):
         last = self.pending
         if last is None:
-            operation, args = 'tests', {}
+            operation, args = 'tests', {'split': PROMPTS}
         else:
             operation, args = self.consume(window)
         dependencies = (last.decision_id,) if last else ()
         if operation is None:
-            decision = Decision('finish', reason='Reflexion HumanEval evaluation completed',
+            decision = Decision('finish', reason='Reflexion selected a program for every HumanEval task',
                                 depends_on_decision_ids=dependencies)
             request = None
         else:
@@ -102,12 +110,10 @@ class ReflexionController:
             'operation': decision.operations[0].name if request is not None else None, 'request': request,
             'reason': decision.reason, 'depends_on_decision_ids': list(dependencies)})
         if operation is None:
-            passed = sum(row['passed'] for row in self.results)
             self.emit('finish', {'method': 'reflexion', 'condition': self.options['condition'],
-                'tasks': len(self.results), 'success_rate': passed / len(self.results),
-                'task_results': self.results, 'training_submissions': 0})
-            emit_observation('reflexion.summary', observation_id('reflexion.summary', 'run'),
-                             fields={'correct': passed, 'total': len(self.results)})
+                'tasks': len(self.results), 'internal_passed': sum(row['internal_passed'] for row in self.results),
+                'task_results': self.results, 'model_calls': self.reflector.calls.count if self.reflector else 0,
+                'training_submissions': 0})
         else:
             self.pending = decision
         return decision
@@ -133,20 +139,17 @@ class ReflexionController:
         scope = f'task-{call.arguments["task"]}'
         attempt = call.arguments['attempt']
         subject = observation_id('reflexion', scope, attempt)
-        if name in ('implement', 'tests'):
+        if name in ('implement', 'tests', 'select'):
             links = {'depends_on': list(decision.depends_on_decision_ids)} if decision.depends_on_decision_ids else {}
             if name == 'implement' and attempt > 1:
                 links['derived_from'] = [observation_id('reflexion', scope, attempt - 1)]
-            if name == 'implement':
-                links['content'] = [data['program']['digest']]
+            if name != 'tests':
+                links['content'] = [(call.arguments if name == 'select' else data)['program']['digest']]
             emit_observation('reflexion.action', feedback.call_id, scope=scope, subject=subject,
                              links=links, fields={'attempt': attempt, 'operation': name})
-        if name in ('execute', 'hidden') and type(data.get('passed')) is bool:
-            emit_observation('reflexion.test', feedback.call_id, scope=scope, subject=subject,
-                             links={'evaluates': [subject]}, fields={'attempt': attempt, 'suite': name, 'passed': data['passed']})
         if name == 'tests':
             self.tests = data['tests']
-            return 'implement', {}
+            return 'implement', {'split': PROMPTS}
         if name == 'implement':
             self.program = data['program']
             self.emit('candidate', {'candidate_id': 'code-' + self.program['digest'][:20],
@@ -155,21 +158,20 @@ class ReflexionController:
         if name == 'execute':
             if type(data['passed']) is not bool:
                 raise RuntimeError('Invalid Reflexion internal-test result')
+            emit_observation('reflexion.test', feedback.call_id, scope=scope, subject=subject,
+                             links={'evaluates': [subject]}, fields={'attempt': attempt, 'passed': data['passed']})
             if data['passed'] or self.attempt >= self.options['max_iters']:
-                return 'hidden', {'program': self.program}
+                self.results.append({'task': self.task, 'attempts': self.attempt, 'internal_passed': data['passed']})
+                return 'select', {'program': self.program}
             self.feedback = data['feedback']
             return self.retry(self.reflect(decision) if self.reflector else None)
 
-        if name != 'hidden' or type(data['passed']) is not bool:
-            raise RuntimeError('Invalid Reflexion final-test result')
-        self.results.append({'task_id': data['task_id'], 'attempts': self.attempt, 'passed': data['passed']})
-        self.emit('evaluation', {'candidate_id': 'code-' + self.program['digest'][:20],
-            'task': self.task, 'phase': 'hidden', 'round': self.attempt, 'count': 1,
-            'score': int(data['passed']), 'protocol': 'reflexion-official-humaneval', 'receipt_id': receipt})
+        self.emit('selection', {'candidate_id': 'code-' + self.program['digest'][:20],
+            'task': self.task, 'round': self.attempt, 'receipt_id': receipt})
         self.task += 1
         self.attempt = 1
         self.program = self.tests = self.feedback = None
-        return ('tests', {}) if self.task < self.options['count'] else (None, {})
+        return ('tests', {'split': PROMPTS}) if self.task < self.options['count'] else (None, {})
 
     def reflect(self, decision):
         text, reflection = self.reflector.reflect(self.task, self.attempt, self.program, self.feedback)
@@ -184,4 +186,5 @@ class ReflexionController:
 
     def retry(self, reflection):
         self.attempt += 1
-        return 'implement', {'program': self.program, 'feedback': self.feedback, 'reflection': reflection}
+        return 'implement', {'split': PROMPTS, 'program': self.program, 'feedback': self.feedback,
+                             'reflection': reflection}
