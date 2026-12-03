@@ -7,10 +7,11 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
-from rsicomposer.api import AnswerCheck, AnswerVerifier, DomainAgentSpec, GenerationRequest
+from rsicomposer.api import AnswerCheck, AnswerVerifier, DomainAgentSpec, GenerationRequest, MathLab
 
 from ..shared.experiment import ModelCalls
 from ..shared.math_search import MathSearchLab
+from ..shared.options import checked_options, nonempty_text, nonnegative_number, positive_integers
 from .controller import candidate_id
 from .protocol import ARTIFACT_COMMIT, DSPY_COMMIT, aime_protocol
 
@@ -67,18 +68,31 @@ class AIMECotRuntime:
             return [future.result() for future in futures]
 
 
+def validate_config(config):
+    owner = 'the gepa Lab config'
+    checked_options(config, ('artifact_dir', 'dspy_dir', 'manifest', 'max_model_calls', 'workers',
+                             'sealed_trials', 'model'), (), owner)
+    model = checked_options(config['model'], ('max_output_tokens', 'temperature', 'top_p'), (), f'{owner} `model`')
+    nonempty_text(config, ('artifact_dir', 'dspy_dir'), 'GEPA')
+    positive_integers(config, ('max_model_calls', 'workers', 'sealed_trials'), 'GEPA')
+    positive_integers(model, ('max_output_tokens',), 'GEPA')
+    nonnegative_number(model['temperature'], 'GEPA temperature')
+    if type(model['top_p']) not in (int, float) or not 0 < model['top_p'] <= 1:
+        raise ValueError('GEPA top_p must be in (0, 1]')
+    MathLab.validate_config(GEPAMathLab.math_config(config))
+
+
 class GEPAMathLab(MathSearchLab):
     receipt_kind = 'gepa'
     source_budgets = False
     verifiers = {**MathSearchLab.verifiers, 'gepa_aime_integer': AIMEInteger}
 
     def __init__(self, context, config):
+        validate_config(config)
         self.official, self.component, self.predictor, self.adapter, _ = aime_protocol(
             config['artifact_dir'], config['dspy_dir'])
         self.calls = ModelCalls(context, config['max_model_calls'])
         self.sealed_trials = config['sealed_trials']
-        if any(type(config[key]) is not int or config[key] < 1 for key in ('workers', 'sealed_trials')):
-            raise ValueError('GEPA workers and sealed_trials must be positive integers')
         super().__init__(context, config)
         path = Path(config['manifest'])
         search = json.loads(path.read_bytes())['splits']['search']

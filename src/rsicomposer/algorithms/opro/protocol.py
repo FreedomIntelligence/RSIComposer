@@ -9,6 +9,9 @@ from ..shared.experiment import author_checkout
 
 
 REVISION = 'a76bdce2cbf6d4a0d1e570a6fcfe17be9c2abdd7'
+# The author's gen_prompt accepts these instruction positions.
+INSTRUCTION_POSITIONS = ('before_Q', 'Q_begin', 'Q_end', 'A_begin')
+ADAPTER = 'qwen-instructions-v1'
 OPTIMIZER_SYSTEM_V1 = (
     'You design reusable instructions for solving math word problems. '
     'The user message is an optimization task; its example problems are context for '
@@ -37,6 +40,14 @@ def upstream(source_dir):
     if not Path(opt_utils.__file__).resolve().is_relative_to(root / 'opro'):
         raise RuntimeError('OPRO helpers were imported from a different checkout')
     return opt_utils
+
+
+def check_parameters(parameters):
+    """The prompt options both the Controller and the Lab read."""
+    if parameters['instruction_pos'] not in INSTRUCTION_POSITIONS:
+        raise ValueError('OPRO instruction_pos must be one of ' + ', '.join(INSTRUCTION_POSITIONS))
+    if parameters.get('local_adapter', ADAPTER) != ADAPTER:
+        raise ValueError(f'OPRO local_adapter must be {ADAPTER} when set')
 
 
 def candidate_id(instruction):

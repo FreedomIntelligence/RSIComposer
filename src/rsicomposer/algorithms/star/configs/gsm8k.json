@@ -14,8 +14,6 @@
           "star": {
             "base_model": "external/Qwen3.5-9B",
             "manifest": "data/star/manifest.json",
-            "rounds": 4,
-            "plain_rounds": 2,
             "warmup_steps": 10,
             "seed": 17
           }

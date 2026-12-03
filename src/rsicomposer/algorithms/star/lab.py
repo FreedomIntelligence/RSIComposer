@@ -17,6 +17,7 @@ from rsicomposer.api import (
     CheckpointRuntime, Invariant, MathLab, OperationResult, MetricSpec, ModelRef, OperationCall, OperationSpec, atomic_write, file_hash, json_bytes, report_training_log, ResourceRequest, WorkerSpec, execution_capabilities, worker_environment,
 )
 
+from ..shared.options import checked_options, nonempty_text, positive_integers, seed
 from .protocol import MAX_LENGTH, MAX_NEW_TOKENS, keep_reasoning, render_prompt, write_records
 from .records import GLOBAL_BATCH, training_example
 
@@ -51,19 +52,33 @@ def filter_overlength(source, destination, base_model):
     return dropped
 
 
+SPLIT_ROLES = {'train': 'train', 'dev': 'dev', 'test': 'sealed'}
+
+
+def validate_config(config):
+    if 'max_seconds' in config:
+        raise ValueError('Configure host budget.seconds instead of STaR max_seconds')
+    checked_options(config, ('manifest', 'base_model', 'seed'), ('engine', 'train_steps', 'warmup_steps'),
+                    'the star Lab config')
+    nonempty_text(config, ('base_model',), 'STaR')
+    seed(config['seed'], 'STaR')
+    if config.get('engine', 'fixture') != 'fixture':
+        raise ValueError('STaR engine must be fixture when set; omit it to run GPU workers')
+    positive_integers(config, ('train_steps', 'warmup_steps'), 'STaR')
+    MathLab.validate_config({'manifest': config['manifest'], 'split_roles': SPLIT_ROLES})
+
+
 class StarLab(MathLab):
     source_budgets = False  # Generation is set by this Lab, not by a benchmark.
 
     def __init__(self, context, config, *, engine=None):
-        if 'max_seconds' in config:
-            raise ValueError('Configure host budget.seconds instead of STaR max_seconds')
+        validate_config(config)
         self.resources, self.executor = execution_capabilities(context)
         self.root = Path(context.data_dir)
         from .engine import FixtureStarEngine
         self.engine = engine if engine is not None else (FixtureStarEngine() if config.get('engine') == 'fixture' else None)
         self.simulated = self.engine is not None and self.engine.simulated
-        MathLab.__init__(self, context, {
-            'manifest': config['manifest'], 'split_roles': {'train': 'train', 'dev': 'dev', 'test': 'sealed'}})
+        MathLab.__init__(self, context, {'manifest': config['manifest'], 'split_roles': SPLIT_ROLES})
         self.resources.declare(self.resource_roles())
         self.config = dict(config)
         self.selected = None

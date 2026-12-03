@@ -64,7 +64,8 @@ class FixedModelHarnessLab(MathSearchLab):
         self._harnesses = {}
         super().__init__(context, config)
 
-    def math_config(self, config):
+    @classmethod
+    def math_config(cls, config):
         return {**super().math_config(config), 'max_output_tokens': config.get('max_tokens', 2048),
                 'grading_workers': config.get('grading_workers', 1)}
 

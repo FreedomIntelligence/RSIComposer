@@ -4,8 +4,9 @@ from rsicomposer.api import MethodDefinition, ObservationProbe
 
 
 def register(registry):
-    from .controller import GEPAController
+    from .controller import GEPAController, validate_config
     from .lab import GEPAMathLab
+    from .lab import validate_config as validate_lab
 
     registry.register_method('gepa', MethodDefinition.from_factories(
         controller=GEPAController, labs={'gepa': GEPAMathLab}, version='6',
@@ -20,4 +21,5 @@ def register(registry):
                 ('validation_correct', 'number'), ('validation_size', 'number'),
             ), 'table'),
         ),
+        validate_controller=validate_config, validate_labs={'gepa': validate_lab},
     ))

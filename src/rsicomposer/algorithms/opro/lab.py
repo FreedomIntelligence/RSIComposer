@@ -9,12 +9,32 @@ exemplars operation shows the optimizer search-split problems.
 from dataclasses import replace
 from functools import partial
 
-from rsicomposer.api import MATH_VERIFIERS
+from rsicomposer.api import MATH_VERIFIERS, MathLab
 
 from ..shared.math_search import PromptSearchLab
+from ..shared.options import checked_options, nonempty_text, nonnegative_number, positive_integers, seed
 from ..shared.search_registry import operation
-from .protocol import SCORER_SYSTEM_V1, candidate_id, upstream
+from .protocol import ADAPTER, SCORER_SYSTEM_V1, candidate_id, check_parameters, upstream
 from .verifier import OPROVerifier
+
+
+def validate_config(config):
+    owner = 'the opro Lab config'
+    checked_options(config, ('source_dir', 'manifest', 'max_model_calls', 'parameters', 'model'), ('seed',), owner)
+    parameters = checked_options(config['parameters'], ('instruction_pos',), ('local_adapter',),
+                                 f'{owner} `parameters`')
+    model = checked_options(config['model'], ('max_output_tokens', 'scorer_temperature'), (), f'{owner} `model`')
+    nonempty_text(config, ('source_dir',), 'OPRO')
+    positive_integers(config, ('max_model_calls',), 'OPRO')
+    positive_integers(model, ('max_output_tokens',), 'OPRO')
+    nonnegative_number(model['scorer_temperature'], 'OPRO scorer_temperature')
+    check_parameters(parameters)
+    # The Qwen adapter pins the scorer seed; the upstream scorer sends none.
+    if 'local_adapter' in parameters and 'seed' not in config:
+        raise ValueError(f'The OPRO local_adapter {ADAPTER} requires seed')
+    if 'seed' in config:
+        seed(config['seed'], 'OPRO')
+    MathLab.validate_config(OPROGSM8KLab.math_config(config))
 
 
 class OPROGSM8KLab(PromptSearchLab):
@@ -48,7 +68,7 @@ class OPROGSM8KLab(PromptSearchLab):
         return f"Accuracy: {float(record['correct'])}"
 
     def adapted(self, config):
-        return config['parameters'].get('local_adapter') == 'qwen-instructions-v1'
+        return config['parameters'].get('local_adapter') == ADAPTER
 
     def system_text(self, config):
         return SCORER_SYSTEM_V1 if self.adapted(config) else ''

@@ -17,6 +17,7 @@ from rsicomposer.api import (Decision, ExecutionStatus, JobOutcome, JobRef, JobS
                              report_version, report_version_evaluation, report_version_selection)
 
 from ..shared.experiment import MethodEvents
+from .options import validate_controller
 from .packing import BASES
 from .sampler import FunSearchSampler
 from .upstream import Population, REVISION
@@ -24,6 +25,7 @@ from .upstream import Population, REVISION
 
 class FunSearchController:
     def __init__(self, context, config, *, sampler=None):
+        validate_controller(config)
         self.metric = context.lab_catalog.primary_metric('funsearch')
         self.config = config
         self.emit = MethodEvents(context, 'funsearch')
@@ -46,9 +48,6 @@ class FunSearchController:
         self.sampling = {}  # request_id -> {'request', 'decision_id'} for in-flight sampling requests.
         self.samplers = config.get('samplers', 2)
         self.evaluators = config.get('evaluators', 2)
-        for value in (self.samplers, self.evaluators, config['samples_per_prompt'], config['reset_every']):
-            if type(value) is not int or value < 1:
-                raise ValueError('FunSearch sampler/evaluator and batch/reset counts must be positive integers')
         self.sampler = sampler or FunSearchSampler(context, config, workers=self.samplers)
         self._research_job = JobRef(str(uuid4()), 'funsearch-sampler')
         self._stopping = False

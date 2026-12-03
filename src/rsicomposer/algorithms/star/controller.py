@@ -1,11 +1,26 @@
 """Schedule STaR from matched Lab receipts and select a trained checkpoint."""
 
 from copy import deepcopy
+import re
 
 from rsicomposer.api import Decision, ExecutionStatus, OperationCall
 
 from .protocol import curriculum
+from ..shared.options import checked_options, nonempty_text, nonnegative_number, positive_integers
 from ..shared.weight_observation import observe_weight_receipt
+
+
+def validate_config(config):
+    checked_options(config, ('rounds', 'plain_rounds'), ('lab', 'initial_model', 'train_data', 'eval_data',
+                    'samples_per_prompt', 'temperature'), 'the star Controller config')
+    positive_integers(config, ('rounds', 'samples_per_prompt'), 'STaR')
+    if type(config['plain_rounds']) is not int or not 0 <= config['plain_rounds'] <= config['rounds']:
+        raise ValueError('STaR plain_rounds must be an integer from 0 through rounds')
+    lab = config.get('lab', 'star')
+    if not isinstance(lab, str) or not re.fullmatch(r'[A-Za-z][A-Za-z0-9_-]*', lab):
+        raise ValueError('STaR lab must be a Lab alias')
+    nonempty_text(config, ('initial_model', 'train_data', 'eval_data'), 'STaR')
+    nonnegative_number(config.get('temperature', 0.), 'STaR temperature')
 
 
 class StarController:

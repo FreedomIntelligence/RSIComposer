@@ -12,7 +12,7 @@ import json
 from rsicomposer.api import ArtifactRef, GenerationRequest
 
 from ..shared.experiment import ModelCalls
-from .protocol import OPTIMIZER_SYSTEM_V1, upstream
+from .protocol import ADAPTER, OPTIMIZER_SYSTEM_V1, upstream
 
 
 @dataclass(frozen=True)
@@ -32,7 +32,7 @@ class OPROProposer:
         self.calls = ModelCalls(context, self.parameters['rounds'] * self.parameters['candidates_per_round'])
 
     def complete(self, prompt, *, seed):
-        adapted = self.parameters.get('local_adapter') == 'qwen-instructions-v1'
+        adapted = self.parameters.get('local_adapter') == ADAPTER
         model = self.config['model']
         return self.calls.text(GenerationRequest('decision_maker', self.model, prompt,
             system=OPTIMIZER_SYSTEM_V1 if adapted else '', temperature=model['optimizer_temperature'], top_p=1,

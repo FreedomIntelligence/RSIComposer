@@ -11,6 +11,7 @@ import json
 from rsicomposer.api import (Decision, ExecutionStatus, OperationCall, ReplayMismatchError,
     emit_observation, observation_id, report_version, report_version_evaluation, report_version_selection)
 
+from ..shared.options import checked_options, nonempty_text, nonnegative_number, positive_integers, seed
 from .proposer import GEPAReflector
 from .paper_bridge import PaperGEPA
 from .protocol import ARTIFACT_COMMIT, aime_protocol
@@ -33,32 +34,44 @@ class _RequestLab(BaseException):
         self.operation, self.arguments, self.parents = operation, arguments, parents
 
 
+def validate_config(config):
+    owner = 'the gepa Controller config'
+    checked_options(config, ('artifact_dir', 'dspy_dir', 'seed', 'data', 'parameters', 'model'), (), owner)
+    nonempty_text(config, ('artifact_dir', 'dspy_dir'), 'GEPA')
+    seed(config['seed'], 'GEPA')
+    data = checked_options(config['data'], ('search_count', 'validation_count'), (), f'{owner} `data`')
+    budgets = ('minibatch_size', 'max_metric_calls', 'max_lab_calls', 'max_reflection_calls',
+               'reflection_max_output_tokens')
+    p = checked_options(config['parameters'], budgets, ('use_merge', 'max_merge_invocations'),
+                        f'{owner} `parameters`')
+    model = checked_options(config['model'], ('optimizer_temperature', 'optimizer_top_p'), (), f'{owner} `model`')
+    positive_integers(data, ('search_count', 'validation_count'), 'GEPA')
+    positive_integers(p, (*budgets, 'max_merge_invocations'), 'GEPA')
+    if data['validation_count'] < 5:
+        raise ValueError('GEPA requires at least five validation examples')
+    if p['minibatch_size'] > data['search_count']:
+        raise ValueError('GEPA minibatch_size cannot exceed search_count')
+    if p['max_lab_calls'] < p['max_metric_calls']:
+        raise ValueError('GEPA max_lab_calls must cover the optimizer budget max_metric_calls')
+    if type(p.get('use_merge', False)) is not bool:
+        raise ValueError('GEPA use_merge must be a boolean')
+    nonnegative_number(model['optimizer_temperature'], 'GEPA optimizer_temperature')
+    if type(model['optimizer_top_p']) not in (int, float) or not 0 < model['optimizer_top_p'] <= 1:
+        raise ValueError('GEPA optimizer_top_p must be in (0, 1]')
+
+
 class GEPAController:
     def __init__(self, context, config, *, reflector=None):
+        validate_config(config)
         p, data = config['parameters'], config['data']
-        use_merge = p.get('use_merge', False)
-        if type(use_merge) is not bool:
-            raise ValueError('GEPA use_merge must be a boolean')
-        if 'max_merge_invocations' in p:
-            limit = p['max_merge_invocations']
-            if type(limit) is not int or limit < 1:
-                raise ValueError('GEPA max_merge_invocations must be a positive integer')
         protocol = aime_protocol(config['artifact_dir'], config['dspy_dir'])
         self.paper = PaperGEPA(config, protocol)
         self.component = self.paper.component
         self.initial = self.paper.candidate(self.paper.benchmark.program_cot)
         self.train = [('search', i) for i in range(data['search_count'])]
         self.validation = [('validation', i) for i in range(data['validation_count'])]
-        if (not self.train or len(self.validation) < 5
-                or any(type(p[key]) is not int or p[key] < 1 for key in
-                       ('minibatch_size', 'max_metric_calls'))
-                or type(p.get('max_reflection_calls')) is not int or p['max_reflection_calls'] < 1
-                or p['minibatch_size'] > len(self.train)):
-            raise ValueError('GEPA requires valid positive budgets, a train batch and at least five validation examples')
-        self.use_merge = use_merge
+        self.use_merge = p.get('use_merge', False)
         self.max_lab_calls = p['max_lab_calls']
-        if type(self.max_lab_calls) is not int or self.max_lab_calls < p['max_metric_calls']:
-            raise ValueError('GEPA max_lab_calls must cover the optimizer budget')
         metric = context.lab_catalog.primary_metric('gepa')
         if metric.direction != 'maximize':
             raise ValueError('GEPA requires a metric to maximize')
@@ -66,7 +79,7 @@ class GEPAController:
         self.pending = self.previous = None
         self.registered, self.journal = set(), []
         self._reported_screening = set()
-        self.summary = {'method': 'gepa', 'use_merge': use_merge, 'status': 'running'}
+        self.summary = {'method': 'gepa', 'use_merge': self.use_merge, 'status': 'running'}
 
     def required_operations(self):
         return ('gepa.register', 'gepa.evaluate', 'gepa.select')

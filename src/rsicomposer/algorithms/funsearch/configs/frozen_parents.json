@@ -40,7 +40,6 @@
           "funsearch": {
             "development_count": 40,
             "heldout_count": 200,
-            "seed": 17,
             "max_concurrent": 4
           }
         }

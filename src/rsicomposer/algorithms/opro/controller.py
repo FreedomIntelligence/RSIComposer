@@ -8,9 +8,36 @@ from rsicomposer.api import (Decision, ExecutionStatus, OperationCall,
     emit_observation, observation_id, report_version, report_version_evaluation, report_version_selection)
 
 from ..shared.experiment import MethodEvents
+from ..shared.options import checked_options, nonempty_text, nonnegative_number, positive_integers, seed
 
 from .proposer import OPROProposer
-from .protocol import candidate_id
+from .protocol import candidate_id, check_parameters
+
+
+def validate_config(config):
+    owner = 'the opro Controller config'
+    checked_options(config, ('source_dir', 'seed', 'parameters', 'data', 'model'), (), owner)
+    p = checked_options(config['parameters'], ('rounds', 'candidates_per_round', 'history_size', 'exemplars',
+                        'initial_instruction', 'instruction_pos', 'condition'),
+                        ('local_adapter', 'optimizer_max_output_tokens'), f'{owner} `parameters`')
+    counts = ('search_count', 'validation_count', 'test_count')
+    data = checked_options(config['data'], counts, (), f'{owner} `data`')
+    model = checked_options(config['model'], ('optimizer_temperature', 'max_output_tokens'), (), f'{owner} `model`')
+    nonempty_text(config, ('source_dir',), 'OPRO')
+    seed(config['seed'], 'OPRO')
+    positive_integers(p, ('rounds', 'candidates_per_round', 'history_size', 'exemplars',
+                          'optimizer_max_output_tokens'), 'OPRO')
+    positive_integers(data, counts, 'OPRO')
+    positive_integers(model, ('max_output_tokens',), 'OPRO')
+    nonnegative_number(model['optimizer_temperature'], 'OPRO optimizer_temperature')
+    check_parameters(p)
+    if p['exemplars'] > data['search_count']:
+        raise ValueError('OPRO exemplars cannot exceed search_count')
+    # The Lab registers only instructions of at most 500 characters.
+    if not isinstance(p['initial_instruction'], str) or not 0 < len(p['initial_instruction']) <= 500:
+        raise ValueError('OPRO initial_instruction must be nonempty text of at most 500 characters')
+    if p['condition'] not in ('opro', 'independent_candidates'):
+        raise ValueError('OPRO condition must be opro or independent_candidates')
 
 
 class OPROController:

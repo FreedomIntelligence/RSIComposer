@@ -30,10 +30,11 @@ class MathSearchLab(SearchRegistry, MathLab):
         self.config = config
         MathLab.__init__(self, context, self.math_config(config))
 
-    def math_config(self, config):
+    @classmethod
+    def math_config(cls, config):
         """The MathLab config this Lab's config describes; split roles follow the search splits."""
         return {'manifest': config['manifest'],
-                'split_roles': {**dict.fromkeys(self.search_splits, 'dev'), self.sealed_split: 'sealed'}}
+                'split_roles': {**dict.fromkeys(cls.search_splits, 'dev'), cls.sealed_split: 'sealed'}}
 
     def state(self):
         return {'binding': self.binding(), 'search': self._search_state()}
@@ -135,7 +136,8 @@ class PromptSearchLab(MathSearchLab):
         """The submitted domain agent as the runtime accepts it."""
         return {'instruction': arguments['candidate']['instruction']}
 
-    def math_config(self, config):
+    @classmethod
+    def math_config(cls, config):
         return {**super().math_config(config), 'max_output_tokens': config['model']['max_output_tokens']}
 
     def state(self):
