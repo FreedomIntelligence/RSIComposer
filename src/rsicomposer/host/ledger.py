@@ -12,6 +12,7 @@ from rsicomposer.loops.contracts.decision import Decision, OperationCall
 from rsicomposer.loops.contracts.model_service import ModelRef
 from rsicomposer.runtime.capabilities import optional_method
 from rsicomposer.runtime.evidence.records import ExperienceRecord
+from rsicomposer.runtime.observation import report_decision
 
 
 CORE_METADATA_FIELDS = frozenset(Decision.__dataclass_fields__) | frozenset({
@@ -268,6 +269,11 @@ class OperationLedger:
                     for kind, refs in (('depends_on', decision.depends_on_decision_ids), ('source', decision.source_decision_ids))
                     for ref in refs)
             self.host.state.decision_records[ident] = row
+            report_decision(ident, decision.kind, reason=decision.reason,
+                            call_ids=[call.call_id for call in decision.operations],
+                            controller_version=row['controller_version'],
+                            status='rejected' if row['validation_error'] else 'admitted',
+                            error=row['validation_error'])
         self.host.state.pending_decision = deepcopy(decision)
         if record_history or row['validation_error']:
             self.host.memory.append(HistoryEntry(ident, 'decision', None, decision.kind, decision.simulated,

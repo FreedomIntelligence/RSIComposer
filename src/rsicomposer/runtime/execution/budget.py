@@ -174,6 +174,11 @@ class HostBudget:
         if any(v <= 0 for v in remaining.values()):
             raise BudgetExhausted('Host budget exhausted: ' + ', '.join(k for k, v in remaining.items() if v <= 0))
 
+    def model_call_usage(self):
+        """Admitted model calls (settled nested usage included) and the configured cap, or None."""
+        with self._transaction() as state:
+            return state['model_calls'], self.limits.get('model_calls')
+
     def reserve_model_call(self):
         with self._transaction() as state:
             remaining = self._remaining(state)

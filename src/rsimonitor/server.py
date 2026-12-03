@@ -446,6 +446,59 @@ def board_fields(raw):
     return result
 
 
+def attribution_only(row):
+    """Who executed an operation: a contract actor and, when a Lab ran it, its public alias."""
+    if not isinstance(row, dict) or row.get("actor") not in CONTRACT["actors"]:
+        return {}
+    result = {"actor": row["actor"]}
+    if isinstance(row.get("lab"), str) and BOARD_ID.fullmatch(row["lab"]):
+        result["lab"] = row["lab"]
+    return result
+
+
+def controller_decisions_only(value):
+    """One reported row per Controller decision; the newest report of an identity wins."""
+    if not isinstance(value, list):
+        return []
+    result, seen = [], set()
+    for row in reversed(value[-MAX_ROWS:]):
+        if (not isinstance(row, dict) or not isinstance(row.get("decision_id"), str)
+                or not BOARD_ID.fullmatch(row["decision_id"]) or row["decision_id"] in seen
+                or row.get("kind") not in CONTRACT["decision_kinds"]
+                or row.get("status") not in ("admitted", "rejected") or not isinstance(row.get("call_ids"), list)):
+            continue
+        seen.add(row["decision_id"])
+        item = {"decision_id": row["decision_id"], "kind": row["kind"], "status": row["status"],
+                "call_ids": list(dict.fromkeys(ident for ident in row["call_ids"][:100]
+                                               if isinstance(ident, str) and BOARD_ID.fullmatch(ident)))}
+        item.update(reported_text(row, ("timestamp",), 100))
+        item.update(reported_text(row, ("controller_version",), 200))
+        for key, limit in (("reason", 4000), ("error", 1000)):
+            if isinstance(row.get(key), str) and row[key].strip() and (key != "error" or row["status"] == "rejected"):
+                item[key] = row[key][:limit]
+        result.append(item)
+    return list(reversed(result))
+
+
+def budget_only(value):
+    """Reported counters only; a sub-object that was never reported stays absent."""
+    if not isinstance(value, dict):
+        return {}
+
+    def count(number, minimum=0):
+        return type(number) is int and minimum <= number <= 2**53
+
+    result = {}
+    steps = value.get("decision_steps")
+    if isinstance(steps, dict) and count(steps.get("used")) and count(steps.get("limit"), 1):
+        result["decision_steps"] = {"used": steps["used"], "limit": steps["limit"]}
+    calls = value.get("model_calls")
+    if (isinstance(calls, dict) and count(calls.get("attempted"))
+            and (calls.get("limit") is None or count(calls.get("limit")))):
+        result["model_calls"] = {"attempted": calls["attempted"], "limit": calls.get("limit")}
+    return result
+
+
 def version_history_only(raw):
     # IDs are opaque public tokens; contents, arbitrary metadata and paths stay private.
     def ident(value):
@@ -526,6 +579,41 @@ def public_event(row, engine_id):
     return item
 
 
+TREND_POINTS = 24
+
+
+def run_summary(snapshot):
+    """What the run list shows beside a name: method, budget and the recent primary-metric trend.
+
+    The trend uses the split the run selects on (dev when present) and leaves out Host-run sealed
+    evaluations, which never inform selection.
+    """
+    summary = {}
+    method = (snapshot.get("config") or {}).get("method")
+    if isinstance(method, str):
+        summary["method"] = method
+    if isinstance(snapshot.get("budget"), dict):
+        summary["budget"] = snapshot["budget"]
+    sealed = {row.get("call_id") or row.get("decision_id") for row in snapshot.get("decisions", ())
+              if isinstance(row, dict) and row.get("phase") == "host_finish"}
+    facts = [event.get("fields") or {} for event in snapshot.get("observation_events", ())
+             if isinstance(event, dict) and event.get("kind") == "host.evaluated"]
+    declared = next((fields["primary_metric"] for fields in facts if isinstance(fields.get("primary_metric"), str)), None)
+    rows = [row for row in snapshot.get("evaluations", ())
+            if isinstance(row, dict) and (row.get("call_id") or row.get("evaluation_id")) not in sealed]
+    names = {key for row in rows for key in (row.get("metrics") or {})}
+    metric = declared if declared in names else "accuracy" if "accuracy" in names else None
+    if metric is None:
+        return summary
+    splits = [row.get("split") for row in rows if metric in (row.get("metrics") or {})]
+    split = "dev" if "dev" in splits else max(set(splits), key=splits.count) if splits else None
+    values = [row["metrics"][metric] for row in rows if row.get("split") == split
+              and type((row.get("metrics") or {}).get(metric)) in (int, float) and math.isfinite(row["metrics"][metric])]
+    if values:
+        summary.update(primary_metric=metric, split=split, trend=values[-TREND_POINTS:])
+    return summary
+
+
 def project_snapshot(raw, run_id):
     if not isinstance(raw, dict) or type(raw.get("schema_version")) is not int or raw["schema_version"] != 1:
         raise SnapshotError(422, "Unsupported monitor schema; expected schema_version=1.")
@@ -550,6 +638,11 @@ def project_snapshot(raw, run_id):
             result[key] = value
     if isinstance(raw.get("evaluations"), list):
         result["evaluations"] = evaluations_only(raw["evaluations"])
+    if isinstance(raw.get("controller_decisions"), list):
+        result["controller_decisions"] = controller_decisions_only(raw["controller_decisions"])
+    budget = budget_only(raw.get("budget"))
+    if budget:
+        result["budget"] = budget
     result.update(version_history_only(raw))
     if raw.get('observation_status') == 'degraded':
         result['observation_status'] = 'degraded'
@@ -580,6 +673,7 @@ def project_snapshot(raw, run_id):
     result["workflow"] = pick(raw.get("workflow"), WORKFLOW_FIELDS)
     result["current"] = pick(raw.get("current"), CURRENT_FIELDS)
     result["current"].update(feedback_state_only(raw.get("current")))
+    result["current"].update(attribution_only(raw.get("current")))
     if isinstance(raw.get("current"), dict) and "metrics" in raw["current"]:
         result["current"]["metrics"] = metrics_only(raw["current"]["metrics"])
     for key, fields in (("jobs", JOB_FIELDS),
@@ -615,6 +709,7 @@ def project_snapshot(raw, run_id):
                         item["changes"].append({"field": change["field"][:100], **values})
             if key == "decisions":
                 item.update(feedback_state_only(row))
+                item.update(attribution_only(row))
                 attempt_id, title = row.get("research_attempt_id"), row.get("research_attempt_title")
                 if (isinstance(attempt_id, str) and 0 < len(attempt_id) <= 200 and attempt_id.strip()
                         and isinstance(title, str) and title.strip()):
@@ -807,6 +902,7 @@ class RunStore:
                         if field in snapshot:
                             row[field] = snapshot[field]
                     row["counts"] = {key: len(snapshot[key]) for key in ("decisions", "jobs", "candidates", "events")}
+                    row["summary"] = run_summary(snapshot)
                 except SnapshotError as error:
                     if error.status == 404:
                         continue  # Ignore unrelated directories and runs without a snapshot.

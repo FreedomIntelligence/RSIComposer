@@ -5,6 +5,7 @@ from contextvars import ContextVar
 import os
 from copy import deepcopy
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import json
 import logging
 from typing import Protocol
@@ -265,7 +266,10 @@ class RunReporter(Protocol):
     def record(self, event): ...
     def report_samples(self, records, stage=None): ...
     def observe_devices(self, devices): ...
-    def observe_model_calls(self, attempted, limit): ...
+    def observe_model_calls(self, attempted, limit, *, source='method'): ...
+    def observe_decision_budget(self, used, limit): ...
+    def controller_decision(self, decision_id, kind, *, reason='', call_ids=(), controller_version=None,
+                            status='admitted', error=None, timestamp=None): ...
     def read_training_log(self, path, stage=None): ...
     def version(self, version_id, *, label, round_index=None, parent_ids=None, source_decision_ids=()): ...
     def version_evaluation(self, version_id, evaluation_id): ...
@@ -402,9 +406,40 @@ def report_training_log(path):
 
 
 def report_model_calls(attempted, limit):
+    """A method's own model-call counter. The host account, when reported, takes precedence on the board."""
     reporter = _reporter()
     if reporter is not None:
         reporter.observe_model_calls(attempted, limit)
+
+
+def report_host_model_calls(budget):
+    """Model calls admitted by the run's root HostBudget (settled nested usage included) and its cap."""
+    reporter = _reporter()
+    usage = getattr(budget, 'model_call_usage', None)
+    if reporter is None or not callable(usage):
+        return
+    try:
+        attempted, limit = usage()
+    except (OSError, ValueError):
+        return
+    reporter.observe_model_calls(attempted, limit, source='host')
+
+
+def report_decision_budget(used, limit):
+    """Controller decision steps used in this Runner invocation, against its limit."""
+    reporter = _reporter()
+    if reporter is not None:
+        reporter.observe_decision_budget(used, limit)
+
+
+def report_decision(decision_id, kind, *, reason='', call_ids=(), controller_version=None,
+                    status='admitted', error=None):
+    """The Host recorded one Controller decision: admitted, or rejected at admission with an error."""
+    reporter = _reporter()
+    if reporter is not None:
+        reporter.controller_decision(decision_id, kind, reason=reason, call_ids=list(call_ids),
+                                     controller_version=controller_version, status=status, error=error,
+                                     timestamp=datetime.now(timezone.utc).isoformat())
 
 
 def report_version(version_id, *, label, round_index=None, parent_ids=None, source_decision_ids=()):

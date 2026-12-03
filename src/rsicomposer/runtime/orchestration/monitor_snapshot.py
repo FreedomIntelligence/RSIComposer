@@ -25,10 +25,12 @@ METRIC_GROUPS = ('quality_metrics', 'training_metrics', 'execution_metrics', 'co
 CONTRACT = json.loads(Path(__file__).with_name('monitor_contract.json').read_text())
 LIMITS = {'decisions': CONTRACT['max_rows'], 'evaluations': CONTRACT['max_rows'], 'samples': CONTRACT['max_samples'],
           'artifacts': CONTRACT['max_artifacts'], 'metric_points': CONTRACT['max_metric_points'],
-          'logs': CONTRACT['max_logs'], 'observation_events': CONTRACT['max_observation_events']}
+          'logs': CONTRACT['max_logs'], 'observation_events': CONTRACT['max_observation_events'],
+          'controller_decisions': CONTRACT['max_rows']}
 VERSION_LIMITS = {'versions': CONTRACT['max_rows'], 'version_selections': CONTRACT['max_rows']}
 # Shed the bulkiest history first when a snapshot would exceed what the monitor accepts.
-SHED_ORDER = ('metric_points', 'samples', 'logs', 'events', 'versions', 'version_selections', 'observation_events')
+SHED_ORDER = ('metric_points', 'samples', 'logs', 'events', 'versions', 'version_selections', 'observation_events',
+              'controller_decisions')
 
 
 def now():
@@ -44,6 +46,23 @@ def numeric_fields(values):
         return {}
     return {key: value for key, value in values.items()
             if isinstance(key, str) and re.fullmatch(r'[\w./-]{1,100}', key) and numeric(value)}
+
+
+def attribute(row):
+    """Who executed an operation row: a Lab, or the Host (its capabilities and sealed final evaluations)."""
+    name = row.get('operation')
+    name = name if isinstance(name, str) else ''
+    alias = name.split('.', 1)[0] if '.' in name else None
+    if row.get('phase') == 'host_finish':
+        row['actor'] = 'host'
+    elif name.startswith('host.'):
+        row['actor'], alias = 'host', None
+    elif alias:
+        row['actor'] = 'lab'
+    else:
+        return
+    if alias and PUBLIC_ID.fullmatch(alias):
+        row['lab'] = alias
 
 
 def public_settings(framework, config):
@@ -103,6 +122,7 @@ class RunSnapshot:
         self.lab_metrics = metrics or {}
         self._publish_deferred = False
         self._needs_publish = False
+        self._host_model_calls = False
 
     def continue_history(self):
         path = self.root / 'monitor.json'
@@ -132,13 +152,15 @@ class RunSnapshot:
                 self.data[key] = previous[key]
         if type(previous.get('observation_dropped')) is int:
             self.data['observation_dropped'] = previous['observation_dropped']
-        for key in ('config', 'resources', 'metric_definitions', 'history_window'):
+        for key in ('config', 'resources', 'metric_definitions', 'history_window', 'budget'):
             if isinstance(previous.get(key), dict):
                 self.data[key] = {**self.data.get(key, {}), **previous[key]}
         if type(previous.get('simulated')) is bool:
             self.data['simulated'] = previous['simulated']
         self.stages = {row.get('call_id') or row['decision_id']: row for row in self.data.pop('decisions')
                        if isinstance(row.get('decision_id'), str) and isinstance(row.get('operation'), str)}
+        for row in self.stages.values():
+            attribute(row)
         current = previous.get('current')
         if isinstance(current, dict) and isinstance(current.get('decision_id'), str):
             ident = current.get('call_id') or current['decision_id']
@@ -336,8 +358,9 @@ class RunSnapshot:
                 row['round'] = int(match[1])
         if type(args.get('steps')) is int and args['steps'] > 0:
             row['total_steps'] = args['steps']
+        attribute(row)
         self.current_id = ident
-        self.log(operation + ' · 开始', **self.coordinates(row))
+        self.log(operation + ' · started', **self.coordinates(row))
         self.publish()
 
     def observe_training(self, row, stage_id, *, publish=True):
@@ -519,10 +542,11 @@ class RunSnapshot:
             if event.get('kind') == 'finished' and not (receipt or progress or directive or event.get('job')):
                 return
             self.start(decision_id or ident, (operation or {}).get('name') or directive.get('strategy')
-                       or event.get('kind') or '运行操作', (operation or {}).get('arguments'), call_id=call_id)
+                       or event.get('kind') or 'operation', (operation or {}).get('arguments'), call_id=call_id)
         row = self.stages[ident]
         if sealed:
             row['phase'] = 'host_finish'
+            attribute(row)
         coordinates = self.coordinates(row)
         self.current_id = ident
         if isinstance(receipt, dict):
@@ -623,8 +647,50 @@ class RunSnapshot:
             row.update(status='completed', finished_at=now())
         self.publish()
 
-    def observe_model_calls(self, attempted, limit):
-        self.data['resources'].update(model_calls_attempted=attempted, model_call_limit=limit)
+    def observe_model_calls(self, attempted, limit, *, source='method'):
+        if source == 'method':
+            # Kept for older boards; budget.model_calls is the current field.
+            self.data['resources'].update(model_calls_attempted=attempted, model_call_limit=limit)
+        valid = (type(attempted) is int and 0 <= attempted <= 2**53
+                 and (limit is None or type(limit) is int and 0 <= limit <= 2**53))
+        # The host account counts every admitted provider attempt; a method's counter only fills in without it.
+        if valid and (source == 'host' or not self._host_model_calls):
+            self._host_model_calls = self._host_model_calls or source == 'host'
+            self.data.setdefault('budget', {})['model_calls'] = {'attempted': attempted, 'limit': limit}
+
+    def observe_decision_budget(self, used, limit):
+        if type(used) is int and type(limit) is int and 0 <= used <= 2**53 and 0 < limit <= 2**53:
+            self.data.setdefault('budget', {})['decision_steps'] = {'used': used, 'limit': limit}
+
+    def controller_decision(self, decision_id, kind, *, reason='', call_ids=(), controller_version=None,
+                            status='admitted', error=None, timestamp=None):
+        if (not isinstance(decision_id, str) or not PUBLIC_ID.fullmatch(decision_id)
+                or kind not in CONTRACT['decision_kinds'] or status not in ('admitted', 'rejected')
+                or not isinstance(call_ids, (list, tuple))):
+            return
+        calls = list(dict.fromkeys(ident for ident in call_ids
+                                   if isinstance(ident, str) and PUBLIC_ID.fullmatch(ident)))[:100]
+        row = {'decision_id': decision_id, 'kind': kind, 'call_ids': calls,
+               'timestamp': timestamp if isinstance(timestamp, str) and 0 < len(timestamp) <= 100 else now(),
+               'status': status}
+        if isinstance(reason, str) and reason.strip():
+            row['reason'] = reason[:4000]
+        if isinstance(controller_version, str) and controller_version.strip() and len(controller_version) <= 200:
+            row['controller_version'] = controller_version
+        if status == 'rejected' and isinstance(error, str) and error.strip():
+            row['error'] = error[:1000]
+        rows = self.data['controller_decisions']
+        # Resume and replay report the same decision again; its identity keeps one row.
+        index = next((index for index, item in enumerate(rows) if item.get('decision_id') == decision_id), None)
+        if index is None:
+            rows.append(row)
+        else:
+            rows[index] = {**row, 'timestamp': rows[index].get('timestamp', row['timestamp'])}
+        del rows[:-LIMITS['controller_decisions']]
+        self._fact('host.decision', decision_id, subject=decision_id if token(decision_id) else None,
+                   links={'calls': calls} if calls else None,
+                   fields={'kind': kind, 'status': status, 'controller_version': row.get('controller_version')})
+        self.publish()
 
     def observe_devices(self, devices):
         self.data['resources']['allocated_gpu_count'] = len(devices)
@@ -635,7 +701,7 @@ class RunSnapshot:
         status = 'cancelled' if exception_name == 'KeyboardInterrupt' else 'failed'
         if row and row.get('status') == 'running':
             row.update(status=status, finished_at=now())
-        self.log('运行中断 · ' + exception_name, level='ERROR', **self.coordinates(row or {}))
+        self.log('interrupted · ' + exception_name, level='ERROR', **self.coordinates(row or {}))
         self.publish(status)
 
 

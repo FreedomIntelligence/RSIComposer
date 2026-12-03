@@ -10,7 +10,8 @@ from rsicomposer.loops.contracts.lifecycle import ExecutionStatus
 from rsicomposer.loops.contracts.coordination import DecisionEndpoint, LoopStepResult
 from rsicomposer.loops.contracts.jobs import JobRef
 from rsicomposer.runtime.state.recovery import durable_mutation
-from rsicomposer.runtime.observation import report_step, trigger_probe
+from rsicomposer.runtime.observation import (report_decision_budget, report_host_model_calls, report_step,
+                                             trigger_probe)
 from rsicomposer.runtime.orchestration.run_policy import (RunPolicy, ResearcherRunPolicy, TimeRunPolicy, GoalRunPolicy,
                          RunContext, RunDecision, ExperimentOutcome, MetricGoal, positive)
 
@@ -511,6 +512,7 @@ class Runner:
         def can_advance():
             return decision_steps < limit or (wait_for_jobs and (self._quiescing or self._has_admitted_work()))
 
+        report_decision_budget(decision_steps, limit)
         try:
             while can_advance():
                 self._decision_step_budget = {'scope': 'this_run_invocation', 'limit': limit,
@@ -522,11 +524,14 @@ class Runner:
                         self._wait_for_progress()
                     continue  # Idle polls do not inflate events or decision budgets.
                 events.append(result.event)
+                decision_steps += result.decision_steps
+                # Budgets first, so the step's publish carries them.
+                report_decision_budget(decision_steps, limit)
+                report_host_model_calls(self.host_budget)
                 report_step(result.event)
                 trigger_probe('step', result.event)
                 if result.event.get('operation_result') or result.event.get('feedback'):
                     trigger_probe('feedback', result.event)
-                decision_steps += result.decision_steps
                 if result.kind == 'finished' and 'feedback' in result.event:
                     completed += 1
                 if managed_wait:

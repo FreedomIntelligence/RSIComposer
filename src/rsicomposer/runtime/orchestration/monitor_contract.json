@@ -17,6 +17,8 @@
   "observation_views": ["timeline", "lineage", "table", "series", "diff"],
   "metric_units": ["number", "percent", "seconds", "tokens_per_second"],
   "metric_directions": ["higher", "lower", "neutral"],
+  "decision_kinds": ["invoke", "wait", "finish", "control"],
+  "actors": ["lab", "host"],
   "panel_types": ["line", "scalar", "table"],
   "panel_x": ["step", "elapsed_seconds", "evaluation"],
   "panel_group_by": ["task", "attempt", "none"],

@@ -20,6 +20,8 @@ CORE_PROBES = (
         ('series', 'id'), ('source', 'id')), 'series'),
     ObservationProbe('host.version_evaluated', 'quality', (), 'table'),
     ObservationProbe('host.version_selected', 'decision', (('step', 'number'), ('action', 'id'))),
+    ObservationProbe('host.decision', 'decision', (('kind', 'id'), ('status', 'id'),
+        ('controller_version', 'ref'))),
 )
 
 
