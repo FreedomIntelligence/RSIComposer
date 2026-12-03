@@ -76,7 +76,12 @@ reads without it, so a Lab must never read a sealed split from such an operation
 
 Select candidates on `dev`. To report a final score, install a grouped Lab that
 declares a `sealed` split and supplies a `final_evaluations()` plan naming its
-declared evaluation operations. The Host runs that plan on normal final
+declared evaluation operations. The Controller records what it submits with the
+Lab's `select` operation, and the plan measures that selection. A benchmark's
+held-out part is sealed even when the method's loop never reads the result:
+Reflexion's hidden tests and PromptPG's test cohort are scored this way. A
+method that declares only `dev` splits, such as SEAL or TTRL, reports
+development measurements and no sealed score. The Host runs that plan on normal final
 completion, not between research restarts. Even
 aggregate final scores are Host-only, so they cannot affect selection.
 
@@ -97,7 +102,13 @@ belongs to the Lab, together with the data and the scoring. A Lab never decides
 what to try next or which domain agent to adopt. It may derive a new immutable
 candidate by applying an operator the Controller chose, such as training with a
 given recipe or applying an authored change, and it pins every candidate by
-content hash. Any Controller that speaks its profile can therefore drive it.
+content hash. A setting that prefers some results over others, such as how many
+samples to keep per prompt or how many self-edits per document, is an argument
+the Controller sends with the operation, not a constant in the Lab. A Lab checks
+facts about a request (the candidate exists, it was measured, the data is the
+data it published) and refuses what is false; it does not refuse a choice
+because another one scored better. Any Controller that speaks its profile can
+therefore drive it.
 When the decision model is itself a model a Lab trains, the Controller asks the
 Host to admit it (`host.admit_model`) and calls it through the model service, so
 that decision work stays in the Controller.
