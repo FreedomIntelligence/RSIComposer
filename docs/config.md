@@ -162,60 +162,6 @@ Each one validates its options at startup and reports unknown keys. Relative
 data paths in a Lab's options are usually resolved from the current directory
 or from the Lab's `data_root`; see the Lab's guide.
 
-### Online GRPO with veRL
-
-`verl_math_grpo` scores a local baseline on the development split, trains on
-the training split with the Math Lab's verifier as the reward, exports a full
-checkpoint, and evaluates it on the same development split. Keep a separate
-test split for reporting final results.
-
-```toml
-objective = "Compare baseline and GRPO checkpoints on the Math Lab dev split"
-data_dir = "runs/math-grpo"
-
-[framework.method]
-name = "verl_math_grpo"
-
-[framework.method.config.labs.math]
-manifest = "/path/to/math/manifest.json"
-initial_model = "/path/to/local/model"
-inference_python = "/path/to/evaluation-env/bin/python"
-
-[framework.method.config.labs.math.backend]
-name = "verl_grpo"
-
-[framework.method.config.labs.math.backend.config]
-training_python = "/path/to/verl-env/bin/python"
-training_strategy = "fsdp2"
-verl_version = "0.9.1"
-rollout_engine = "vllm"
-rollout_version = "0.24.0"
-gpus = 1
-samples_per_prompt = 4
-steps = 2
-
-[resources.pools.gpu]
-nodes = 1
-gpus = [0]
-gpus_per_node = 1
-
-[resources.placement."math.rollout"]
-pool = "gpu"
-gpus = 1
-
-[resources.placement."math.trainer"]
-pool = "gpu"
-gpus = 1
-```
-
-veRL owns the rollout engine and weight synchronization inside the training
-job. Keep its Python environment separate from serving and evaluation.
-`rollout_engine` accepts `vllm` or `sglang`; `rollout_version` must match the
-package in `training_python`. The example's FSDP2 and vLLM stack was exercised
-on one B200. The veRL 0.9.1 SGLang extra and its pinned SGLang 0.5.12 declare
-conflicting Transformers versions, so that combination has not been verified.
-This adapter currently uses the local RSIComposer executor and a single GPU node.
-
 ## Path conventions
 
 Run commands from the repository root. There is one rule: a relative path in a run config or on the command line is resolved from the current working directory.

@@ -21,7 +21,6 @@ require; check the preset before running it.
 | `star`¹ | [`gsm8k`](../src/rsicomposer/algorithms/star/configs/gsm8k.json) | 4 GPUs, local base model, a math dataset manifest with `train`, `dev` and `test` splits | — |
 | `ttrl` | [`8gpu`](../src/rsicomposer/algorithms/ttrl/configs/8gpu.json) | 8 GPUs, local base model | — |
 | `ttrl_verl` | [`ttrl/configs/paper`](../src/rsicomposer/algorithms/ttrl/configs/paper.json) | 8 GPUs, [TTRL](https://github.com/PRIME-RL/TTRL) checkout and separate environment ([`requirements/seal-ttrl.txt`](../requirements/seal-ttrl.txt)) | — |
-| `verl_math_grpo` | [`math.toml`](../src/rsicomposer/algorithms/verl_math_grpo/configs/math.toml) ([guide](config.md#online-grpo-with-verl)) | Local weights, Math Lab train/dev manifest, GPU and pinned veRL environment | [Configuration](config.md#online-grpo-with-verl) |
 | `seal` | [`8gpu`](../src/rsicomposer/algorithms/seal/configs/8gpu.json), [`paper`](../src/rsicomposer/algorithms/seal/configs/paper.json) | 8 GPUs, local base model; `paper` also needs a separate environment ([`requirements/seal-ttrl.txt`](../requirements/seal-ttrl.txt)) | — |
 | `opro` | [`evolution`](../src/rsicomposer/algorithms/opro/configs/evolution.json), [`independent_candidates`](../src/rsicomposer/algorithms/opro/configs/independent_candidates.json) | Chat Completions model endpoint, GSM8K files, a math dataset manifest, pinned [OPRO](https://github.com/google-deepmind/opro) checkout | — |
 | `gepa` | [`aime.toml`](../src/rsicomposer/algorithms/gepa/configs/aime.toml) | Chat Completions endpoint, pinned [GEPA](https://github.com/gepa-ai/gepa-artifact) and [DSPy](https://github.com/gepa-ai/dspy) checkouts, author's AIME data | [README](../src/rsicomposer/algorithms/gepa/README.md) |
@@ -233,7 +232,6 @@ A method resolves components with
 | `backend` | `lora` | LoRA training engine |
 | `backend` | `trl_sft` | Single-device TRL SFT and PEFT LoRA; currently selectable by ReST^EM |
 | `backend` | `verl_sft` | Single-GPU veRL FSDP2 SFT with PEFT LoRA export; selectable by ReST^EM |
-| `backend` | `verl_grpo` | Single-node online GRPO with a Lab-supplied reward and a separate rollout engine; used by `verl_math_grpo` |
 | `harness` | `python_step` | Runs a domain agent program, `step(problem, history)`, in an isolated Python process. Used by harness-search Labs. This is the domain agent's harness, not the Controller's `ControllerHarness`. |
 | `memory` | `agent_memory` | Default Controller Memory: notes written and retrieved by the decision model |
 
@@ -249,9 +247,7 @@ Other implementations are importable from `rsicomposer.api` without registration
 Choose a [model serving binding](config.md#backendsid) in the run config
 to send inference requests to a local server or to an endpoint that speaks
 OpenAI Chat Completions or Anthropic Messages. For training, the method selects
-a registered backend: see [ReST^EM's SFT options](../src/rsicomposer/algorithms/rest_em/README.md#select-a-trainer)
-or [MathLab GRPO](config.md#online-grpo-with-verl), where the training strategy
-and in-job rollout engine are configured separately.
+a registered backend: see [ReST^EM's SFT options](../src/rsicomposer/algorithms/rest_em/README.md#select-a-trainer).
 
 ### State in a component graph
 

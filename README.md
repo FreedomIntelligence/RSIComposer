@@ -30,7 +30,7 @@ A **Controller** decides what to try and what to adopt. Its Policy makes decisio
 
 **Choose what to improve.** A method can change an agent's prompts, programs, harness, or model weights. It can also change the RSI policy that decides how to improve. The Self-Reflection Lab can test a candidate Controller in a nested run, and the current Controller decides whether to adopt it based on the evidence.
 
-**Swap and reuse components, including training and inference.** Controllers, Labs, policies, harnesses, and memory compose through public interfaces. A Lab can reuse its benchmarks with different Controllers, while compatible methods can select training backends such as TRL or veRL and bind inference to vLLM, SGLang, or an OpenAI Chat Completions or Anthropic Messages endpoint. Online RL configures its rollout engine separately from the trainer. [See the available components and backends](docs/components.md#reusable-components).
+**Swap and reuse components, including training and inference.** Controllers, Labs, policies, harnesses, and memory compose through public interfaces. A Lab can reuse its benchmarks with different Controllers, while compatible methods can select training backends such as TRL or veRL and bind inference to vLLM, SGLang, or an OpenAI Chat Completions or Anthropic Messages endpoint. [See the available components and backends](docs/components.md#reusable-components).
 
 ## Getting started
 
@@ -94,7 +94,7 @@ These are integration checks. Full benchmark runs with models and RSI methods ar
 
 | Family | Methods | Controller (research) | Lab (exploration) | What improves |
 | :-- | :-- | :-- | :-- | :-- |
-| Self-training | [ReST^EM](https://arxiv.org/abs/2312.06585) · [STaR](https://arxiv.org/abs/2203.14465) · [TTRL](https://arxiv.org/abs/2504.16084) · [TTRL-verl](https://github.com/PRIME-RL/TTRL) · [veRL-Math-GRPO](docs/config.md#online-grpo-with-verl) | Schedules generate, filter and train rounds | The model samples answers, is scored and fine-tuned | Model weights |
+| Self-training | [ReST^EM](https://arxiv.org/abs/2312.06585) · [STaR](https://arxiv.org/abs/2203.14465) · [TTRL](https://arxiv.org/abs/2504.16084) · [TTRL-verl](https://github.com/PRIME-RL/TTRL) | Schedules generate, filter and train rounds | The model samples answers, is scored and fine-tuned | Model weights |
 | Self-editing | [SEAL](https://arxiv.org/abs/2506.10943) | Schedules self-edit rounds | The model writes its own training data and is updated | Model weights (unified) |
 | Prompt search | [OPRO](https://arxiv.org/abs/2309.03409) · [GEPA](https://arxiv.org/abs/2507.19457) · [PromptPG](https://arxiv.org/abs/2209.14610) | Searches over candidate prompts | A task model is evaluated with each prompt | Prompts |
 | Program search | [FunSearch](https://github.com/google-deepmind/funsearch) | Evolves a population of programs | Programs are executed and scored | Programs |
