@@ -142,7 +142,7 @@ class ReflectionPairCLITest(unittest.TestCase):
             self.assertEqual(report['selection']['origin'], expected)
             arm = report['arms'][expected]
             self.assertEqual(report['selection']['run_id'], arm['terminal']['child_run_id'])
-            self.assertEqual(report['selection']['evaluation_call_id'], arm['development']['evaluation_call_id'])
+            self.assertEqual(report['selection']['evaluation_call_id'], arm['development']['call_id'])
             self.assertEqual(report['selection']['score'], max(new_correct, 18)/60)
             self.assertEqual(report['current_rule'], arm['config']['rule'])
             self.assertEqual(report['current_solver'], arm['development']['instruction'])

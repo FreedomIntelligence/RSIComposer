@@ -12,7 +12,7 @@ from unittest.mock import Mock, patch
 
 from rsicomposer.algorithms.drsi import reflection_trial as trial
 from rsicomposer.algorithms.drsi.proposer import SEED_RULE
-from rsicomposer.algorithms.drsi.search_lab import PromptSearchMathLab
+from rsicomposer.algorithms.drsi.lab import DRSIMathLab
 from rsicomposer.api import BackendBinding, DecisionInput, ModelRef, OperationCall, build_serving_backend
 from rsicomposer.runtime.orchestration.lab_group import LabGroup
 from rsicomposer.runtime.storage.artifacts import InMemoryArtifactStore
@@ -62,18 +62,27 @@ class ReflectionTrialTest(unittest.TestCase):
             artifacts=InMemoryArtifactStore(), record=Mock(), parent_run_id='cpu-test-parent')
         options = {'manifest': str(manifest), 'split_roles': {'dev': 'dev'},
                    'primary_metric': {'aggregate': 'pooled-accuracy'}}
-        math = PromptSearchMathLab(self.context, options)
+        math = DRSIMathLab(self.context, options)
         self.group = LabGroup(artifacts=self.context.artifacts, receipts=root / 'receipts')
         self.group.add('math', math)
         self.addCleanup(self.group.close)
         self.context.lab_catalog = SimpleNamespace(primary_metric=lambda alias: math.primary_metric())
-        seed = self.group.execute(OperationCall('math.evaluate', {'split': 'dev', 'instruction': self.seed}))
+        self.seed_id = self.register(self.seed)
+        seed = self.group.execute(OperationCall('math.evaluate', self.request(self.seed_id)))
         self.config = {'baseline': {'instruction': self.seed, 'call_id': seed.call_id,
                        'score': math.primary_metric().value(seed.data), 'count': seed.data['count'],
                        'simulated': seed.simulated}, 'rule': SEED_RULE,
                        'task_description': 'Answer the arithmetic question.', 'max_output_tokens': 32768}
         self.requests.clear()
         self.manifest_hash = sha256(manifest.read_bytes()).hexdigest()
+
+    def register(self, instruction):
+        receipt = self.group.execute(OperationCall('math.register', {'candidate': {'instruction': instruction}}))
+        return receipt.data['candidate_id']
+
+    @staticmethod
+    def request(candidate_id):
+        return {'candidate_id': candidate_id, 'split': 'dev', 'indices': None}
 
     def use_fixture_cohort(self):
         # Scope the protocol to the checked-in tiny fixture in this process only.
@@ -85,16 +94,21 @@ class ReflectionTrialTest(unittest.TestCase):
         self.use_fixture_cohort()
         child = trial.build_trial(self.context, self.config)
         window = DecisionInput('fixture objective')
-        call, = child.decide(window).operations
-        self.assertEqual(call.name, 'math.evaluate')
-        self.assertEqual(call.arguments, {'split': 'dev', 'instruction': self.seed})
-        self.assertNotEqual(call.call_id, self.config['baseline']['call_id'])
+        register, = child.decide(window).operations
+        self.assertEqual((register.name, register.arguments), ('math.register', {'candidate': {'instruction': self.seed}}))
         restored = trial.build_trial(self.context, self.config)
         restored.restore(child.state())
-        self.assertEqual(restored.decide(DecisionInput(window.objective, pending=(call.call_id,))).kind, 'wait')
+        self.assertEqual(restored.decide(DecisionInput(window.objective, pending=(register.call_id,))).kind, 'wait')
+        registered = self.group.execute(register)
+        call, = restored.decide(DecisionInput(window.objective, feedbacks=(registered,))).operations
+        self.assertEqual((call.name, call.arguments), ('math.evaluate', self.request(self.seed_id)))
+        self.assertNotEqual(call.call_id, self.config['baseline']['call_id'])
+        evaluating = restored.state()
+        restored = trial.build_trial(self.context, self.config)
+        restored.restore(evaluating)
         receipt = self.group.execute(call)
         select, = restored.decide(DecisionInput(window.objective, feedbacks=(receipt,))).operations
-        self.assertEqual((select.name, select.arguments), ('math.select', {'evaluation_call_id': call.call_id}))
+        self.assertEqual((select.name, select.arguments), ('math.select', {'candidate_id': self.seed_id}))
         again = trial.build_trial(self.context, self.config)
         again.restore(restored.state())
         ack = self.group.execute(select)
@@ -103,7 +117,9 @@ class ReflectionTrialTest(unittest.TestCase):
         report = again.report()
         self.context.record.assert_called_once_with('reflection_trial', report)
         self.assertEqual(report['status'], 'evaluated')
-        self.assertEqual(report['selection'], {'call_id': ack.call_id, 'evaluation_call_id': receipt.call_id})
+        self.assertEqual(report['selection'], {'call_id': ack.call_id, 'candidate_id': self.seed_id})
+        self.assertEqual((report['candidate_id'], report['evaluation_call_id']), (self.seed_id, receipt.call_id))
+        self.assertEqual(report['development']['candidate_id'], self.seed_id)
         self.assertEqual(report['development']['score'], receipt.data['quality_metrics']['accuracy'])
         self.assertEqual(report['development']['count'], receipt.data['count'])
         self.assertEqual(report['development']['trace'], receipt.data['evidence_refs'][0])
@@ -125,20 +141,26 @@ class ReflectionTrialTest(unittest.TestCase):
 
     def test_trace_binding_and_cohort_survive_projection_checks(self):
         self.use_fixture_cohort()
-        call = OperationCall('math.evaluate', {'split': 'dev', 'instruction': self.seed})
+        call = OperationCall('math.evaluate', self.request(self.seed_id))
         measured = self.group.execute(call)
         output = measured.payload()
         trace = json.loads(self.context.artifacts.read(measured.artifacts[0]))
-        prove = lambda arguments, document: trial.validate_development(arguments, output, document, metric=trial.METRIC)
-        self.assertEqual(prove(call.arguments, trace)['call_id'], call.call_id)
-        for changed_args, changed_trace in (
-            ({**call.arguments, 'task_ids': [trace['records'][0]['id']]}, trace),
-            (call.arguments, {**trace, 'evaluation_call_id': self.config['baseline']['call_id']}),
-            (call.arguments, {**trace, 'binding': {**trace['binding'], 'manifest_sha256': None}}),
-            (call.arguments, {**trace, 'records': [trace['records'][0]] * len(trace['records'])}),
+        prove = lambda instruction, arguments, document: trial.validate_development(
+            instruction, arguments, output, document, metric=trial.METRIC)
+        point = prove(self.seed, call.arguments, trace)
+        self.assertEqual((point['call_id'], point['candidate_id']), (call.call_id, self.seed_id))
+        other = self.register('Another instruction.')
+        for instruction, changed_args, changed_trace in (
+            (self.seed, {**call.arguments, 'indices': [0]}, trace),
+            (self.seed, {**call.arguments, 'candidate_id': other}, trace),
+            (self.seed, {**call.arguments, 'baseline': True}, trace),
+            ('Another instruction.', call.arguments, trace),
+            (self.seed, call.arguments, {**trace, 'candidate': {'instruction': 'Another instruction.'}}),
+            (self.seed, call.arguments, {**trace, 'binding': {**trace['binding'], 'manifest_sha256': None}}),
+            (self.seed, call.arguments, {**trace, 'records': [trace['records'][0]] * len(trace['records'])}),
         ):
-            with self.assertRaises(ValueError):
-                prove(changed_args, changed_trace)
+            with self.subTest(instruction=instruction, arguments=changed_args), self.assertRaises(ValueError):
+                prove(instruction, changed_args, changed_trace)
 
     def test_invalid_or_simulated_reply_finishes_without_substituting_a_candidate(self):
         self.use_fixture_cohort()

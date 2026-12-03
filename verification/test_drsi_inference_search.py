@@ -1,6 +1,5 @@
 """Exercise joint search with the real math grader and the existing three-question dev fixture."""
 from collections import Counter
-from copy import deepcopy
 from dataclasses import replace
 import json
 from pathlib import Path
@@ -13,7 +12,7 @@ from rsicomposer.algorithms.drsi.inference_lab import InferenceSearchMathLab
 from rsicomposer.algorithms.drsi.inference_settings import baseline_settings
 from rsicomposer.algorithms.drsi.proposer import SEED_RULE
 from rsicomposer.algorithms.drsi.search import InferenceSearchController, PromptSearchController
-from rsicomposer.algorithms.drsi.search_lab import PromptSearchMathLab
+from rsicomposer.algorithms.drsi.lab import DRSIMathLab
 from rsicomposer.api import DecisionInput, ExecutionStatus, GenerationResponse, ModelRef
 from rsicomposer.runtime.storage.artifacts import InMemoryArtifactStore
 from verification.test_drsi import PROBLEMS, write_manifest
@@ -51,19 +50,22 @@ class InferenceSearchTest(unittest.TestCase):
             text = r'\boxed{7}' if request.enable_thinking else r'\boxed{0}'
         return GenerationResponse(text, request.model, simulated=True)
 
-    def assert_receipt_must_match(self, controller, receipt):
+    def assert_receipt_must_match(self, controller, call, receipt):
         data = receipt.data
-        corruptions = [{k: v for k, v in data.items() if k != missing}
-                       for missing in ('instruction', 'inference_settings', 'evaluation_call_id')]
-        settings = data['inference_settings']
-        corruptions.extend(({**data, 'instruction': data['instruction'] + '!'},
-                            {**data, 'evaluation_call_id': data['evaluation_call_id'] + '!'},
-                            {**data, 'inference_settings': {**settings, 'enable_thinking': not settings['enable_thinking']}},
-                            # bool and 0/1 compare equal in Python. Validate the observed settings before comparing.
-                            {**data, 'inference_settings': {**settings, 'enable_thinking': int(settings['enable_thinking'])}}))
+        operation = call.name.removeprefix('math.')
+        drop = lambda *keys: {k: v for k, v in data.items() if k not in keys}
+        if operation == 'evaluate':
+            corruptions = [drop('scores'), drop('valid'), {**data, 'valid': False}, {**data, 'scored': False},
+                           {**data, 'scores': []}, {**data, 'quality_metrics': {}},
+                           # A later measurement must cover as many items as the baseline.
+                           *([{**data, 'scores': data['scores'][:-1]}] if controller.evaluations else [])]
+        elif operation == 'register':
+            corruptions = [drop('candidate_id'), {**data, 'candidate_id': ' '}]
+        else:
+            corruptions = [drop('candidate_id'), {**data, 'candidate_id': data['candidate_id'] + '!'}]
         before = controller.state()
         for bad in corruptions:
-            with self.subTest(phase=controller.phase, fields=tuple(bad)), self.assertRaises(ValueError):
+            with self.subTest(phase=controller.phase, operation=operation, fields=tuple(bad)), self.assertRaises(ValueError):
                 controller.decide(DecisionInput('', feedbacks=(replace(receipt, data=bad),)))
             self.assertEqual(controller.state(), before)
 
@@ -72,7 +74,7 @@ class InferenceSearchTest(unittest.TestCase):
         config = {**self.options, 'rounds': rounds}
         controller = InferenceSearchController(self.context, config)
         window = DecisionInput('')
-        for _ in range(2 * rounds + 3):  # baseline, up to two measurements per round, selection, finish
+        for _ in range(4 * rounds + 4):  # baseline, up to two registrations and measurements per round, selection, finish
             action = controller.decide(window)
             if action.kind == 'finish':
                 break
@@ -83,16 +85,18 @@ class InferenceSearchTest(unittest.TestCase):
             controller = InferenceSearchController(self.context, config)
             controller.restore(state)
             self.assertEqual(controller.decide(DecisionInput('', pending=(call.call_id,))).kind, 'wait')
-            if call.name == 'math.evaluate':
-                self.assertEqual(set(call.arguments), {'split', 'instruction', 'inference_settings'})
-                self.assertEqual(call.arguments['split'], 'dev')
+            if call.name == 'math.register':
+                self.assertEqual(set(call.arguments['candidate']), {'instruction', 'inference_settings'})
+            elif call.name == 'math.evaluate':
+                self.assertEqual({k: v for k, v in call.arguments.items() if k not in ('candidate_id', 'baseline')},
+                                 {'split': 'dev', 'indices': None})
             else:
                 self.assertEqual(call.name, 'math.select')
-                self.assertEqual(set(call.arguments), {'evaluation_call_id'})
+                self.assertEqual(set(call.arguments), {'candidate_id'})
             receipt = self.lab.execute(replace(call, name=call.name.removeprefix('math.')))
             self.assertEqual(receipt.status, ExecutionStatus.COMPLETED)
             if check_binding:
-                self.assert_receipt_must_match(controller, receipt)
+                self.assert_receipt_must_match(controller, call, receipt)
             window = DecisionInput('', feedbacks=(receipt,))
         else:
             self.fail('Search exceeded the two-arm operation budget')
@@ -123,6 +127,7 @@ class InferenceSearchTest(unittest.TestCase):
         self.assertEqual(report['baseline']['inference_settings'], candidate()['inference_settings'])
         self.assertEqual(report['development']['inference_settings'], winner['inference_settings'])
         self.assertEqual(report['selection'], {'call_id': report['selection']['call_id'],
+                         'candidate_id': first['challenger']['candidate_id'],
                          'evaluation_call_id': first['challenger']['call_id'], **winner})
         self.assertEqual(second['incumbent_before']['call_id'], first['challenger']['call_id'])
         self.assertEqual(second['challenger']['score'], first['challenger']['score'])
@@ -203,36 +208,31 @@ class InferenceSearchTest(unittest.TestCase):
                                'enable_thinking', 'boolean'):
                 self.assertIn(constraint, request.system)
 
-    def test_initial_rule_matches_prompt_search_and_v1_v2_remain_text_only(self):
+    def test_initial_rule_matches_prompt_search_and_prompt_state_is_text_only(self):
         options = {**self.options, 'mode': 'prompt_search', 'unlock': 'fixed', 'rounds': 1}
         policy = PromptSearchController(self.context, options)
         joint = InferenceSearchController(self.context, self.options)
         self.assertEqual(policy.mutation_rule, joint.mutation_rule)
         self.assertEqual(policy.mutation_rule, SEED_RULE)
-        lab = PromptSearchMathLab(self.context, self.lab_config)
-        baseline, = policy.decide(DecisionInput('')).operations
-        self.assertEqual(baseline.arguments, {'split': 'dev', 'instruction': INSTRUCTION})
+        lab = DRSIMathLab(self.context, self.lab_config)
+        register, = policy.decide(DecisionInput('')).operations
+        self.assertEqual(register.arguments, {'candidate': {'instruction': INSTRUCTION}})
+        receipt = lab.execute(replace(register, name='register'))
+        baseline, = policy.decide(DecisionInput('', feedbacks=(receipt,))).operations
+        self.assertEqual(baseline.arguments, {'candidate_id': receipt.data['candidate_id'], 'split': 'dev',
+                                              'indices': None, 'baseline': True})
         receipt = lab.execute(replace(baseline, name='evaluate'))
         self.replies = iter([{'instruction': INSTRUCTION}] * 2)
         policy.decide(DecisionInput('', feedbacks=(receipt,)))
         state = policy.state()
-        self.assertEqual((state['version'], state['incumbent']), (2, INSTRUCTION))
+        self.assertEqual((state['version'], state['incumbent']), (3, INSTRUCTION))
         self.assertNotIn('inference_settings', json.dumps(state))
-        old = deepcopy(state)
-        old['version'] = 1
-        del old['metric']
-        for key in ('lab', 'task_description', 'initial_instruction'):
-            del old['config'][key]
-        trial, = old['rounds']
-        for row in [*old['evaluations'], trial['incumbent_before'], trial['control'], trial['challenger']]:
-            del row['score']
-        for saved in (old, state):
-            resumed = PromptSearchController(self.context, options)
-            resumed.restore(saved)
-            self.assertEqual(resumed.state(), state)
-            self.assertEqual(resumed.report(), policy.report())
-            with self.assertRaises(ValueError):
-                joint.restore(saved)
+        resumed = PromptSearchController(self.context, options)
+        resumed.restore(json.loads(json.dumps(state, sort_keys=True)))
+        self.assertEqual(resumed.state(), state)
+        self.assertEqual(resumed.report(), policy.report())
+        with self.assertRaises(ValueError):
+            joint.restore(state)
 
 
 if __name__ == '__main__':

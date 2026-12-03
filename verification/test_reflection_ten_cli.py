@@ -279,7 +279,7 @@ class ReflectionTenCLITest(unittest.TestCase):
                                       selected['controller_version'], selected['evaluation_call_id'],
                                       selected['selection_call_id']),
                                      (number, planned.winner, arm['terminal']['child_run_id'], arm['version_id'],
-                                      arm['development']['evaluation_call_id'], arm['selection']['call_id']))
+                                      arm['development']['call_id'], arm['selection']['call_id']))
                 else:
                     self.assertEqual(selected, previous_selection)
                 if planned.winner == 'new':

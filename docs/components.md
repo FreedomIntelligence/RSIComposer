@@ -82,8 +82,8 @@ use it to schedule a pipeline that the Lab implements. Its options are
 MetaRSI registers the `meta_rsi` (rule-based) and `meta_rsi_model` (model-driven)
 Controllers for explicit pairing. Its method binds the `meta_rsi` Lab as `math`
 and `self_reflection` as `reflect`. The `drsi_prompt_search` Controller can pair with
-a task Lab that declares a primary metric and implements development evaluation and
-selection. See [the DRSI configuration example](../src/rsicomposer/algorithms/drsi/README.md#use-the-prompt-search-on-another-task).
+any Lab that publishes the `artifact-search/v1` profile and takes `{"instruction": ...}`
+candidates, such as the OPRO and DRSI Labs or a task Lab built on the shared search registry. See [the DRSI configuration example](../src/rsicomposer/algorithms/drsi/README.md#use-the-prompt-search-on-another-task).
 Loading the method template as a plugin adds `template_prompt_search`.
 
 ## Labs

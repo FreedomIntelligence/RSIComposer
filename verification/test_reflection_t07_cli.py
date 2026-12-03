@@ -46,10 +46,10 @@ class ReflectionTemperatureCLITest(unittest.TestCase):
         harness.check_trace(self, trace, rows, 6, 8, output['data']['execution_metrics'])
         parameters = {'metric': METRIC, 'evaluation_concurrency': 8}
         args = seed_event['request']['arguments']
-        proof = validate_development(args, output, trace, actor_temperature=temperature, **parameters)
+        proof = validate_development(seed['instruction'], args, output, trace, actor_temperature=temperature, **parameters)
         self.assertEqual(proof['score'], 6 / 60)
         with self.assertRaisesRegex(ValueError, 'binding'):
-            validate_development(args, output, trace, actor_temperature=0.7 if temperature == 0 else 0.0, **parameters)
+            validate_development(seed['instruction'], args, output, trace, actor_temperature=0.7 if temperature == 0 else 0.0, **parameters)
 
         physical_scopes = {seed['instruction']: ('lab:math', seed['call_id'])}
         for row in report['rounds']:
@@ -65,9 +65,9 @@ class ReflectionTemperatureCLITest(unittest.TestCase):
                 child = run / 'nested_runs' / arm['terminal']['child_run_id']
                 measurement, = (e for e in ten.load(child / 'worker_result.json')['evidence']
                                 if (e.get('request') or {}).get('name') == 'math.evaluate')
-                self.assertEqual(measurement['request']['call_id'], arm['development']['evaluation_call_id'])
+                self.assertEqual(measurement['request']['call_id'], arm['development']['call_id'])
                 self.assertEqual(envelope['content']['binding'], binding)
-                self.assertEqual(envelope['content']['instruction'], solver)
+                self.assertEqual(envelope['content']['candidate']['instruction'], solver)
                 harness.check_trace(self, envelope['content'], rows, fixture.cutoffs[solver], 8,
                                     measurement['output']['data']['execution_metrics'])
                 start = arm['calls']['start']

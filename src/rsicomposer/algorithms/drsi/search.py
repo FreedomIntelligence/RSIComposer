@@ -1,4 +1,8 @@
-"""Compare two solver rewrites on the full dev split before changing either prompt."""
+"""Compare two solver rewrites on a full development split before changing either prompt.
+
+The Controller drives any artifact-search/v1 Lab: it registers each new candidate,
+evaluates it on the whole split, and selects the winner by its candidate ID.
+"""
 from rsicomposer.api import reject_unknown_options
 from copy import deepcopy
 from dataclasses import asdict
@@ -12,13 +16,13 @@ from .proposer import SEED_RULE, InferenceProposer, PromptProposer
 
 
 _DEFAULTS = {'rounds': 3, 'unlock': 'adaptive', 'patience': 1, 'unlock_round': 2,
-             'max_output_tokens': 32768, 'lab': 'math',
+             'max_output_tokens': 32768, 'lab': 'math', 'split': 'dev',
              'task_description': 'Follow the task requirements for each input.',
              'initial_instruction': 'Complete the task as instructed.'}
 _ARMS = ('control', 'challenger')  # Control wins a tie between improving arms.
 _HISTORY_LIMIT = 8
 _MAX_ROUNDS = 20
-_STATE_FIELDS = ('phase', 'pending_call_id', 'incumbent', 'mutation_rule', 'stalled_rounds',
+_STATE_FIELDS = ('phase', 'pending_call_id', 'registered_id', 'incumbent', 'mutation_rule', 'stalled_rounds',
                  'evaluations', 'rounds', 'selection')
 
 
@@ -27,27 +31,28 @@ def _text(proposal):
 
 
 def _arm(rule, fields):
-    return {'rule': rule, **fields, 'status': 'proposed' if fields['instruction'] else 'invalid', 'call_id': None}
+    return {'rule': rule, **fields, 'status': 'proposed' if fields['instruction'] else 'invalid',
+            'candidate_id': None, 'call_id': None}
 
 
 def _development(record, include=()):
     if record is None:
         return None
-    keys = ('score', 'accuracy', 'count', 'call_id', 'simulated', *include)
+    keys = ('score', 'accuracy', 'count', 'call_id', 'candidate_id', 'simulated', *include)
     return {key: record[key] for key in keys if key in record}
 
 
 class PromptSearchController:
     mode = 'prompt_search'
-    _version = 2
+    _version = 3
     _proposer = PromptProposer
     _candidate_keys = ('instruction',)
-    _development_keys = ()  # v1/v2 report only the measurement here, not its instruction.
+    _development_keys = ()  # Prompt search reports only the measurement here, not its instruction.
 
     def __init__(self, context, config):
         self.validate_config(config)
         self.config = {**_DEFAULTS, **config}
-        self.lab = self.config['lab']
+        self.lab, self.split = self.config['lab'], self.config['split']
         self.task_description = self.config['task_description']
         self.initial_instruction = self.config['initial_instruction']
         self.metric = context.lab_catalog.primary_metric(self.lab)
@@ -55,6 +60,7 @@ class PromptSearchController:
                                        max_output_tokens=self.config['max_output_tokens'])
         self.phase = 'baseline'
         self.pending_call_id = None
+        self.registered_id = None  # Candidate ID of the registered, not yet evaluated, candidate.
         self.initial_candidate = self._seed()
         self.incumbent = self._identity(self.initial_candidate)
         self.mutation_rule = SEED_RULE
@@ -79,6 +85,9 @@ class PromptSearchController:
         lab = config.get('lab', _DEFAULTS['lab'])
         if not isinstance(lab, str) or not re.fullmatch(r'[A-Za-z][A-Za-z0-9_-]*', lab):
             raise ValueError('Invalid DRSI Lab alias')
+        split = config.get('split', _DEFAULTS['split'])
+        if not isinstance(split, str) or not split.strip():
+            raise ValueError('split must name a development split of the Lab')
         for key in ('task_description', 'initial_instruction'):
             text = config.get(key, _DEFAULTS[key])
             if not isinstance(text, str) or not text.strip() or len(text) > 2048:
@@ -89,7 +98,10 @@ class PromptSearchController:
             raise ValueError('max_output_tokens must be a positive integer')
 
     def required_operations(self):
-        return (f'{self.lab}.evaluate', f'{self.lab}.select')
+        return tuple(f'{self.lab}.{name}' for name in ('register', 'evaluate', 'select'))
+
+    def required_profiles(self):
+        return {self.lab: 'artifact-search/v1'}
 
     def _seed(self):
         return {'instruction': self.initial_instruction}
@@ -102,9 +114,6 @@ class PromptSearchController:
 
     def _proposal_fields(self, proposal):
         return {'instruction': _text(proposal)}
-
-    def _receipt_binding(self, receipt, expected):
-        return {}  # The prompt-only Lab confirms the evaluation ID alone.
 
     def _measurement(self, identity):
         return next((row for row in self.evaluations if self._identity(row) == identity), None)
@@ -172,15 +181,16 @@ class PromptSearchController:
 
     def _score(self, receipt):
         data = receipt.data
-        count = data.get('count')
-        if (data.get('split') != 'dev' or data.get('scored') is not True
-                or data.get('evaluation_call_id') != receipt.call_id
-                or type(count) is not int or count < 1 or type(receipt.simulated) is not bool):
-            raise ValueError(f'Expected a complete scored dev receipt for {receipt.call_id}')
+        scores = data.get('scores')
+        if (data.get('valid') is not True or data.get('scored') is not True or not isinstance(scores, list)
+                or not scores or type(receipt.simulated) is not bool):
+            raise ValueError(f'Expected a valid scored development receipt for {receipt.call_id}')
+        count = len(scores)
         if self.evaluations and count != self.evaluations[0]['count']:
             raise ValueError('DRSI development sample count changed during search')
         score = self.metric.value(data)
-        result = {'score': score, 'count': count, 'call_id': receipt.call_id, 'simulated': receipt.simulated}
+        result = {'score': score, 'count': count, 'call_id': receipt.call_id, 'candidate_id': self.registered_id,
+                  'simulated': receipt.simulated}
         if self.metric.name == 'accuracy':
             result['accuracy'] = score
         return result
@@ -192,17 +202,23 @@ class PromptSearchController:
             raise RuntimeError(f'DRSI {self.phase} call {call_id} did not complete')
         if self.phase == 'select':
             winning = self._measurement(self.incumbent)
-            winner_id = winning['call_id']
-            if receipt.data.get('evaluation_call_id') != winner_id:
-                raise ValueError('DRSI selection receipt did not confirm the winning dev evaluation')
-            self.selection = {'call_id': call_id, 'evaluation_call_id': winner_id,
-                              **self._receipt_binding(receipt, winning)}
+            if receipt.data.get('candidate_id') != winning['candidate_id']:
+                raise ValueError('DRSI selection receipt did not confirm the winning candidate')
+            self.selection = {'call_id': call_id, 'candidate_id': winning['candidate_id'],
+                              'evaluation_call_id': winning['call_id'], **self._selected_fields(winning)}
             self.phase = 'finished'
+        elif self.registered_id is None:
+            key = receipt.data.get('candidate_id')
+            if not isinstance(key, str) or not key.strip():
+                raise ValueError(f'DRSI registration {call_id} returned no candidate ID')
+            self.registered_id = key
+            if self.phase in _ARMS:
+                self.rounds[-1][self.phase]['candidate_id'] = key
         else:
             expected = self.initial_candidate if self.phase == 'baseline' else self.rounds[-1][self.phase]
             score = self._score(receipt)
-            binding = self._receipt_binding(receipt, expected)
-            self.evaluations.append({**self._fields(expected), **binding, **score})
+            self.evaluations.append({**self._fields(expected), **score})
+            self.registered_id = None
             if self.phase == 'baseline':
                 self.phase = 'round'
             else:
@@ -210,12 +226,22 @@ class PromptSearchController:
                 self._advance_arm()
         self.pending_call_id = None
 
+    def _selected_fields(self, record):
+        return {}  # Prompt search reports the selected instruction as solver_instruction.
+
     def _invoke(self, name, arguments, reason):
         call = OperationCall(f'{self.lab}.{name}', deepcopy(arguments))
         self.pending_call_id = call.call_id
         if self.phase in _ARMS:
             self.rounds[-1][self.phase].update(status='pending', call_id=call.call_id)
         return Decision.invoke(call, reason=reason)
+
+    def _measure(self, candidate, reason, **options):
+        """Register a new candidate, then evaluate it on the whole development split."""
+        if self.registered_id is None:
+            return self._invoke('register', {'candidate': candidate}, f'Register {reason}')
+        return self._invoke('evaluate', {'candidate_id': self.registered_id, 'split': self.split, 'indices': None,
+                                         **options}, f'Measure {reason} on the full development split')
 
     def decide(self, window):
         if self.pending_call_id is not None:
@@ -227,8 +253,7 @@ class PromptSearchController:
         # there is a new measurement, a selection to confirm, or a confirmed finish.
         while True:
             if self.phase == 'baseline':
-                return self._invoke('evaluate', {'split': 'dev', **self.initial_candidate},
-                                    'Measure the starting DRSI solver on the full dev split')
+                return self._measure(self.initial_candidate, 'the starting DRSI solver', baseline=True)
             if self.phase == 'round':
                 if len(self.rounds) < self.config['rounds']:
                     self._start_round()
@@ -239,13 +264,12 @@ class PromptSearchController:
                 if arm['instruction'] is not None:
                     cached = self._measurement(self._identity(arm))
                     if cached is None:
-                        return self._invoke('evaluate', {'split': 'dev', **self._fields(arm)},
-                                            f'Measure round {len(self.rounds)} {self.phase} on full dev')
+                        return self._measure(self._fields(arm), f'round {len(self.rounds)} {self.phase}')
                     arm.update(_development(cached), status='reused')
                 self._advance_arm()
             elif self.phase == 'select':
-                return self._invoke('select', {'evaluation_call_id': self._measurement(self.incumbent)['call_id']},
-                                    'Select the winning full development evaluation')
+                return self._invoke('select', {'candidate_id': self._measurement(self.incumbent)['candidate_id']},
+                                    'Select the winning measured candidate')
             elif self.phase == 'finished':
                 return Decision('finish', reason='The Lab confirmed the selected DRSI solver')
             else:
@@ -256,40 +280,15 @@ class PromptSearchController:
                          **{key: getattr(self, key) for key in _STATE_FIELDS}})
 
     def restore(self, state):
-        fields = {'version', 'config', *_STATE_FIELDS}
-        if not isinstance(state, dict) or type(state.get('version')) is not int:
-            raise ValueError('Incompatible DRSI prompt search checkpoint')
-        state = deepcopy(state)
-        if self._version == 2 and state['version'] == 1 and state.keys() == fields:
-            self._restore_v1_scores(state)
-        elif (state['version'] != self._version or state.keys() != fields | {'metric'}
+        if (not isinstance(state, dict) or state.get('version') != self._version
+                or state.keys() != {'version', 'config', 'metric', *_STATE_FIELDS}
                 or state['config'] != self.config or state['metric'] != asdict(self.metric)):
             raise ValueError('Incompatible DRSI prompt search checkpoint')
-        self._restore_state(state)
+        self._restore_state(deepcopy(state))
 
     def _restore_state(self, state):
         for key in _STATE_FIELDS:
             setattr(self, key, state[key])
-
-    def _restore_v1_scores(self, state):
-        from . import AIME_TASK_DESCRIPTION, INSTRUCTION
-
-        # v1 hard-coded the math Lab and starting solver, and stored only accuracy.
-        defaults = {'lab': 'math', 'task_description': AIME_TASK_DESCRIPTION, 'initial_instruction': INSTRUCTION}
-        metric = {'name': 'accuracy', 'direction': 'maximize', 'scorer': 'math-answer-exact-match/v1'}
-        config = state['config']
-        if (not isinstance(config, dict) or config.keys() & defaults.keys()
-                or {**config, **defaults} != self.config or asdict(self.metric) != metric):
-            raise ValueError('DRSI v1 checkpoint requires its original AIME configuration and accuracy scorer')
-        records = list(state['evaluations'])
-        seed = records[0]['instruction'] if records else state['incumbent']
-        if seed != INSTRUCTION:
-            raise ValueError('Invalid starting instruction in DRSI v1 checkpoint')
-        for trial in state['rounds']:
-            records.extend(trial[name] for name in ('incumbent_before', *_ARMS))
-        for record in records:
-            if 'accuracy' in record:
-                record['score'] = record['accuracy']
 
     def _reported_solver(self):
         return {'solver_instruction': self.incumbent}
@@ -309,7 +308,7 @@ class InferenceSearchController(PromptSearchController):
     """Compare full solver candidates using the same two-arm search and selection."""
 
     mode = 'inference_search'
-    _version = 3
+    _version = 4
     _proposer = InferenceProposer
     _candidate_keys = ('instruction', 'inference_settings')
     _development_keys = _candidate_keys
@@ -337,17 +336,15 @@ class InferenceSearchController(PromptSearchController):
         settings = validate_settings(row.get('inference_settings'), max_output_tokens=self.config['max_output_tokens'])
         return {'instruction': instruction, 'inference_settings': settings}
 
-    def _receipt_binding(self, receipt, expected):
-        observed = self._checked_fields(receipt.data)
-        if observed != self._identity(expected):
-            raise ValueError(f'DRSI receipt {receipt.call_id} did not confirm the evaluated solver candidate')
-        return observed
+    def _selected_fields(self, record):
+        return self._fields(record)
 
     def _restore_state(self, state):
         # A receipt ID in a trial or selection must keep the same settings as its cached measurement.
         try:
             evaluations = state['evaluations']
             by_id = {r['call_id']: self._checked_fields(r) for r in evaluations}
+            candidate_ids = {r['call_id']: r['candidate_id'] for r in evaluations}
             incumbent = self._checked_fields(state['incumbent'])
             if state['incumbent'] != incumbent:
                 raise ValueError('Invalid incumbent candidate')
@@ -368,7 +365,8 @@ class InferenceSearchController(PromptSearchController):
                             raise ValueError('Invalid arm contains a candidate')
                         continue
                     candidate = self._checked_fields(arm)
-                    if arm['status'] in ('evaluated', 'reused') and candidate != by_id[arm['call_id']]:
+                    if arm['status'] in ('evaluated', 'reused') and (
+                            candidate != by_id[arm['call_id']] or arm['candidate_id'] != candidate_ids[arm['call_id']]):
                         raise ValueError('Unbound arm in round')
             phase, pending = state['phase'], state['pending_call_id']
             if pending is not None and phase in _ARMS:
@@ -378,8 +376,9 @@ class InferenceSearchController(PromptSearchController):
             selection = state['selection']
             if (phase == 'finished') != (selection is not None) or (selection is not None and pending is not None):
                 raise ValueError('Expected a confirmed final selection')
-            if selection is not None and (self._checked_fields(selection) != incumbent or
-                                          by_id[selection['evaluation_call_id']] != incumbent):
+            if selection is not None and (
+                    self._checked_fields(selection) != incumbent or by_id[selection['evaluation_call_id']] != incumbent
+                    or candidate_ids[selection['evaluation_call_id']] != selection['candidate_id']):
                 raise ValueError('Unbound selection')
         except (IndexError, KeyError, TypeError, ValueError) as exc:
             raise ValueError('Invalid DRSI inference search checkpoint candidate') from exc

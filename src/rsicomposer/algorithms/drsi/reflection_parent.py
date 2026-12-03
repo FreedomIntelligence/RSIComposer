@@ -14,7 +14,7 @@ from rsicomposer.api import (
 from . import AIME_TASK_DESCRIPTION, INSTRUCTION
 from .proposer import SEED_RULE
 from .reflection_trial import METRIC, real_proposer, validate_development
-from .search_lab import PromptSearchMathLab
+from .lab import DRSIMathLab
 
 
 TRIAL = 'drsi_reflection_trial'
@@ -35,7 +35,7 @@ def validate_parent_config(config):
     if type(rounds) is not int or rounds < 1:
         raise ValueError('rounds must be a positive integer')
     lab = config['trial_lab']
-    PromptSearchMathLab.validate_config(lab)
+    DRSIMathLab.validate_config(lab)
     if lab['split_roles'] != {'dev': 'dev'} or lab.get('primary_metric') != {'aggregate': 'pooled-accuracy'}:
         raise ValueError('Reflection trials use pooled accuracy on the entire dev split')
     limits = config['trial_budget']
@@ -106,7 +106,7 @@ def _terminal(arm, receipt, requested):
 
 
 def _trial_proof(store, arm, baseline, history, metric):
-    """Recompute the child score from the imported Lab trace and bind its native select."""
+    """Recompute the child score from the imported Lab trace and bind its native register and select."""
     terminal = arm['terminal']
     calls = terminal['budget_used']['model_calls']
     if type(calls) is not int:
@@ -132,19 +132,23 @@ def _trial_proof(store, arm, baseline, history, metric):
              'solver_history': history, 'model_calls': calls}
     if report['status'] == 'invalid':
         if (labs or calls != 1 or any(report[k] is not None for k in
-                ('instruction', 'evaluation_call_id', 'development', 'selection'))):
+                ('instruction', 'candidate_id', 'evaluation_call_id', 'development', 'selection'))):
             raise ValueError('Invalid solver must have one billed proposal and zero Lab measurements')
         return {**proof, 'reason': report['reason'], 'development': None, 'selection': None}
     if report['status'] != 'evaluated':
         raise ValueError(f"Child did not complete a valid trial: {report.get('reason')}")
-    if [e['request']['name'] for e in labs] != ['math.evaluate', 'math.select'] or calls != 1 + baseline['count']:
-        raise ValueError('A measured trial needs one proposer, 60 actor calls and its native math.select')
-    request, output = _native_receipt(labs[0], 'math.evaluate', version.version_id)
-    select, selected = _native_receipt(labs[1], 'math.select', version.version_id)
-    selection = {'call_id': select['call_id'], 'evaluation_call_id': request['call_id']}
-    if (select['arguments'] != {'evaluation_call_id': request['call_id']}
-            or selected['data'].get('evaluation_call_id') != request['call_id']):
-        raise ValueError('Child selection does not name the evaluated instruction')
+    if ([e['request']['name'] for e in labs] != ['math.register', 'math.evaluate', 'math.select']
+            or calls != 1 + baseline['count']):
+        raise ValueError('A measured trial needs one proposer, 60 actor calls and its native register and select')
+    register, registered = _native_receipt(labs[0], 'math.register', version.version_id)
+    request, output = _native_receipt(labs[1], 'math.evaluate', version.version_id)
+    select, selected = _native_receipt(labs[2], 'math.select', version.version_id)
+    candidate_id = registered['data'].get('candidate_id')
+    selection = {'call_id': select['call_id'], 'candidate_id': candidate_id}
+    if (register['arguments'] != {'candidate': {'instruction': report['instruction']}}
+            or select['arguments'] != {'candidate_id': candidate_id}
+            or selected['data'].get('candidate_id') != candidate_id):
+        raise ValueError('Child registration or selection does not name the evaluated instruction')
     ref = _one(output['artifacts'], 'imported evaluation artifact')
     envelope = _document(store, ref, 'nested-run-evidence-artifact')
     if (envelope['child_run_id'] != document['child_run_id'] or envelope['source']['kind'] != 'math-evaluation'
@@ -153,14 +157,16 @@ def _trial_proof(store, arm, baseline, history, metric):
     trace = envelope['content']
     if trace['binding'] != baseline['binding']:
         raise ValueError('Trial dataset, verifier, metric, runtime or actor differs from the common seed')
-    point = validate_development(request['arguments'], output, trace, metric=metric,
+    point = validate_development(report['instruction'], request['arguments'], output, trace, metric=metric,
                                  evaluation_concurrency=config.get('evaluation_concurrency', 1),
                                  actor_temperature=config.get('actor_temperature', 0.0))
-    if (report['instruction'] != point['instruction'] or report['evaluation_call_id'] != point['call_id']
+    if (point['candidate_id'] != candidate_id or report['candidate_id'] != candidate_id
+            or report['evaluation_call_id'] != point['call_id']
             or report['selection'] != selection or report['development'] != point):
         raise ValueError('Child report conflicts with the measured solver, input history or selected score')
-    return {**proof, 'development': point, 'selection': selection, 'evaluation_event_id': labs[0]['event_id'],
-            'selection_event_id': labs[1]['event_id'], 'source_trace': envelope['source']}
+    return {**proof, 'development': point, 'selection': selection, 'registration_event_id': labs[0]['event_id'],
+            'evaluation_event_id': labs[1]['event_id'], 'selection_event_id': labs[2]['event_id'],
+            'source_trace': envelope['source']}
 
 
 def _winner(seed, old, new):
@@ -193,7 +199,8 @@ def _selection(state, origin):
         run_id, version = arm['terminal']['child_run_id'], arm['version_id']
         select, number = arm['selection']['call_id'], state['round']
     return {**_history_row(point), 'origin': origin, 'round': number, 'run_id': run_id, 'controller_version': version,
-            'evaluation_call_id': point['call_id'], 'selection_call_id': select, 'trace': deepcopy(point['trace'])}
+            'candidate_id': point['candidate_id'], 'evaluation_call_id': point['call_id'], 'selection_call_id': select,
+            'trace': deepcopy(point['trace'])}
 
 
 def _comparison(s):
@@ -244,20 +251,23 @@ class ReflectionParentPolicy:
         self.completed = []  # Report cache. Checkpoints/handoffs reference the native round journal by event ID.
         self.s = {'phase': 'seed', 'pending': None, 'round': 1, 'last_round_event_id': None,
                   'parent_run_id': None, 'parent_version': None, 'current_version': None, 'seed_version': None,
-                  'seed_receipt': None, 'baseline': None, 'inspect': None, 'rule_proposal': None, 'arms': {},
-                  'history': [], 'incumbent': None, 'comparison': None, 'selection': None,
-                  'current_rule': SEED_RULE, 'reason': None, 'adoption': {'status': 'not_requested'}}
+                  'seed_candidate_id': None, 'seed_receipt': None, 'baseline': None, 'inspect': None,
+                  'rule_proposal': None, 'arms': {}, 'history': [], 'incumbent': None, 'comparison': None,
+                  'selection': None, 'current_rule': SEED_RULE, 'reason': None, 'adoption': {'status': 'not_requested'}}
 
     def required_operations(self):
         # The Host checks this list against the Labs. Adoption is a separate Host capability.
-        return ('math.evaluate', 'math.select', 'reflect.inspect', 'reflect.build_candidate',
+        return ('math.register', 'math.evaluate', 'math.select', 'reflect.inspect', 'reflect.build_candidate',
                 'reflect.start', 'reflect.poll', 'reflect.result')
 
+    def required_profiles(self):
+        return {'math': 'artifact-search/v1'}
+
     def state(self):
-        return {'schema': 2, 'config': deepcopy(self.config), 'state': deepcopy(self.s)}
+        return {'schema': 3, 'config': deepcopy(self.config), 'state': deepcopy(self.s)}
 
     def restore(self, state):
-        if state['schema'] != 2 or state['config'] != self.config or set(state['state']) != set(self.s):
+        if state['schema'] != 3 or state['config'] != self.config or set(state['state']) != set(self.s):
             raise ValueError('Incompatible reflection parent checkpoint')
         s = deepcopy(state['state'])
         completed = []
@@ -330,7 +340,7 @@ class ReflectionParentPolicy:
         event = _one((e for e in events if (e.get('request') or {}).get('call_id') == seed['call_id']),
                      'inspected common seed receipt')
         request, output = _native_receipt(event, 'math.evaluate')
-        if request['arguments'] != {'split': 'dev', 'instruction': self.config['initial_instruction']}:
+        if request['arguments'] != {'candidate_id': s['seed_candidate_id'], 'split': 'dev', 'indices': None}:
             raise ValueError(f'Common seed request has unexpected arguments: {sorted(request["arguments"])}')
         if output['artifacts'] != seed['artifacts']:
             raise ValueError('Inspected seed and delivered evaluation have different trace references')
@@ -342,8 +352,8 @@ class ReflectionParentPolicy:
         if trace['binding']['actor'] != asdict(self.context.roles['actor']):
             raise ValueError('Common seed was evaluated by a different model')
         lab = self.config['trial_lab']
-        point = validate_development(request['arguments'], output, trace, metric=self.metric,
-                                     evaluation_concurrency=lab.get('evaluation_concurrency', 1),
+        point = validate_development(self.config['initial_instruction'], request['arguments'], output, trace,
+                                     metric=self.metric, evaluation_concurrency=lab.get('evaluation_concurrency', 1),
                                      actor_temperature=lab.get('actor_temperature', 0.0))
         record = _one((r for r in self.context.evidence_view(EvidenceScope(**SEED_SCOPE)).records()
                        if r.record_id == event['event_id']), 'parent seed run record')
@@ -394,7 +404,7 @@ class ReflectionParentPolicy:
             return decision
         s['selection'] = _selection(s, comparison['winner'])
         if s['selection']['origin'] == 'parent_seed' and s['selection']['selection_call_id'] is None:
-            return self._send('select_seed', 'math.select', {'evaluation_call_id': s['baseline']['call_id']})
+            return self._send('select_seed', 'math.select', {'candidate_id': s['baseline']['candidate_id']})
         return self._commit()
 
     def _commit(self):
@@ -427,7 +437,7 @@ class ReflectionParentPolicy:
     def decide(self, window):
         s, phase = self.s, self.s['phase']
         if phase == 'seed':
-            return self._send('baseline', 'math.evaluate', {'split': 'dev', 'instruction': self.config['initial_instruction']})
+            return self._send('register', 'math.register', {'candidate': {'instruction': self.config['initial_instruction']}})
         if phase in ('finished', 'failed'):
             return Decision('finish', reason=s['reason'])
         if phase == 'commit':  # First decision of the confirmed successor.
@@ -447,6 +457,10 @@ class ReflectionParentPolicy:
                 if action is not None:
                     return action
                 return self._build('new') if key == 'old' else self._compare()
+            if phase == 'register':
+                s['seed_candidate_id'] = receipt.data['candidate_id']
+                return self._send('baseline', 'math.evaluate',
+                                  {'candidate_id': s['seed_candidate_id'], 'split': 'dev', 'indices': None})
             if phase == 'baseline':
                 s['seed_receipt'] = {'call_id': receipt.call_id, 'data': deepcopy(receipt.data),
                                      'artifacts': [asdict(ref) for ref in receipt.artifacts]}
@@ -454,7 +468,7 @@ class ReflectionParentPolicy:
             if phase == 'inspect':
                 return self._inspect(receipt)
             if phase == 'select_seed':
-                if receipt.data.get('evaluation_call_id') != s['baseline']['call_id']:
+                if receipt.data.get('candidate_id') != s['baseline']['candidate_id']:
                     raise ValueError('Parent selection mismatched its measured seed')
                 s['selection']['selection_call_id'] = receipt.call_id
                 return self._commit()
@@ -479,6 +493,7 @@ class ReflectionParentPolicy:
 class AdoptedReflectionPolicy:
     """Top-level continuation of the *same* artifact just evaluated by the nested worker."""
     required_operations = ReflectionParentPolicy.required_operations
+    required_profiles = ReflectionParentPolicy.required_profiles
 
     def __init__(self, context, config):
         self.context = context
@@ -493,7 +508,7 @@ class AdoptedReflectionPolicy:
                         and e.output['adoption'].get('version_id') == version.version_id), 'matching parent handoff')
         saved = deepcopy(handoff.output)
         parent = ReflectionParentPolicy(self.context, saved.pop('config'))
-        parent.restore({'schema': 2, 'config': parent.config, 'state': saved})
+        parent.restore({'schema': 3, 'config': parent.config, 'state': saved})
         s, store = parent.s, self.context.artifacts
         old, new = (s['arms'][key] for key in ('old', 'new'))
         proposal, adoption = s['rule_proposal'], s['adoption']

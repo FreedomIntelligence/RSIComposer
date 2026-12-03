@@ -4,13 +4,15 @@ from hashlib import sha256
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Barrier, Lock
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 from rsicomposer.algorithms.drsi.inference_lab import InferenceSearchMathLab
-from rsicomposer.algorithms.drsi.search_lab import PromptSearchMathLab
-from rsicomposer.api import BackendBinding, DomainAgent, ExecutionStatus, GenerationRequest, LabToolError, ModelRef, OperationCall
+from rsicomposer.algorithms.drsi.lab import DRSIMathLab
+from rsicomposer.api import (BackendBinding, DomainAgent, ExecutionStatus, GenerationRequest, GenerationResponse,
+                             LabToolError, ModelRef, OperationCall)
 from rsicomposer.backends.serving.chat_completions import MockModelBackend, RemoteModelBackend
 from rsicomposer.method_state import LabGroupState
 from rsicomposer.runtime.orchestration.lab_group import LabGroup
@@ -39,44 +41,49 @@ class InferenceLabTest(unittest.TestCase):
         return group
 
     @staticmethod
-    def evaluate(group, candidate, split='dev', **kwargs):
-        return group.execute(OperationCall('math.evaluate', {'split': split, **candidate, **kwargs}))
+    def register(group, candidate):
+        return group.execute(OperationCall('math.register', {'candidate': candidate}))
+
+    def evaluate(self, group, candidate, split='dev', indices=None, **kwargs):
+        key = self.register(group, candidate).data['candidate_id']
+        return group.execute(OperationCall('math.evaluate', {'candidate_id': key, 'split': split, 'indices': indices,
+                                                             **kwargs}))
 
     @staticmethod
-    def select(group, call_id, **kwargs):
-        return group.execute(OperationCall('math.select', {'evaluation_call_id': call_id, **kwargs}))
+    def select(group, candidate_id):
+        return group.execute(OperationCall('math.select', {'candidate_id': candidate_id}))
 
     def test_protocol_and_one_typed_request_per_problem(self):
         group = self.mount()
         lab = group.labs['math']
-        self.assertEqual(group.candidate_identity_fields(), {'math.evaluate': ('instruction', 'inference_settings')})
+        self.assertEqual(group.candidate_identity_fields(), {'math.evaluate': ('candidate_id',),
+                                                             'math.select': ('candidate_id',)})
         protocol = lab.binding()['runtime']
         self.assertEqual(protocol, lab.benchmarks['math'].protocol['runtime'])
         self.assertEqual((protocol['name'], protocol['version'], protocol['model_access']),
                          ('drsi-instruction-inference', '1', 'lab-mediated'))
         self.assertEqual(protocol['accepts']['kind'], 'config')
         self.assertEqual(set(protocol['accepts']['fields']), {'instruction', 'inference_settings'})
-        schema = lab.evaluate_schema()['properties']['inference_settings']
-        self.assertEqual(protocol['settings']['inference_settings'], schema)
+        schema = protocol['settings']['inference_settings']
         self.assertEqual(schema['properties']['max_output_tokens']['maximum'], 128)
         self.assertIn('SHA256', protocol['settings']['seed_policy'])
-        legacy = PromptSearchMathLab(self.context, self.config)
-        self.assertNotIn('inference_settings', legacy.evaluate_schema()['properties'])
-        self.assertNotEqual(legacy.binding()['benchmarks'], lab.binding()['benchmarks'])
+        prompt_only = DRSIMathLab(self.context, self.config)
+        self.assertEqual(prompt_only.binding()['runtime']['accepts']['kind'], 'instruction')
+        self.assertNotEqual(prompt_only.binding()['benchmarks'], lab.binding()['benchmarks'])
         rows = lab.datasets['dev']
         candidates = (solver(temperature=0.7, top_p=0.8, enable_thinking=True),
                       solver('Work backwards.', temperature=2.0, top_p=0.4, max_output_tokens=32),
                       solver(top_p=0.9, max_output_tokens=1))
         for index, candidate in enumerate(candidates):
-            order = list(reversed(rows)) if index == 1 else rows
+            order = list(reversed(range(len(rows)))) if index == 1 else None
             with patch.object(self.context.models, 'generate', wraps=self.context.models.generate) as actor:
-                receipt = self.evaluate(group, candidate, task_ids=[p.id for p in order])
+                receipt = self.evaluate(group, candidate, indices=order)
             self.assertEqual(receipt.status, ExecutionStatus.COMPLETED)
             self.assertTrue(receipt.simulated)
-            self.assertEqual(receipt.data['count'], len(order))
-            self.assertEqual(actor.call_count, len(order))
+            self.assertEqual(receipt.data['count'], len(rows))
+            self.assertEqual(actor.call_count, len(rows))
             settings = candidate['inference_settings']
-            for invocation, row in zip(actor.call_args_list, order, strict=True):
+            for invocation, row in zip(actor.call_args_list, [rows[i] for i in order or range(len(rows))], strict=True):
                 request, = invocation.args
                 self.assertIsInstance(request, GenerationRequest)
                 self.assertEqual((request.role, request.model), ('actor', self.context.roles['actor']))
@@ -91,12 +98,42 @@ class InferenceLabTest(unittest.TestCase):
                     self.assertNotIn('seed', request.sampling_options())
             trace = json.loads(self.context.artifacts.read(receipt.artifacts[0]))
             digest = DomainAgent.from_data('config', candidate).sha256
-            for data in (receipt.data, trace):
-                self.assertEqual(data['evaluation_call_id'], receipt.call_id)
-                self.assertEqual(data['domain_agent_sha256'], digest)
-                self.assertEqual({key: data[key] for key in candidate}, candidate)
+            self.assertEqual(receipt.data['request']['candidate_id'], digest)
+            self.assertEqual((trace['candidate'], trace['request']), (candidate, receipt.data['request']))
             self.assertEqual(trace['binding'], lab.binding())
             self.assertEqual(receipt.data['benchmarks'], lab.binding()['benchmarks'])
+
+    def test_configured_concurrency_overlaps_actor_calls_and_keeps_problem_order(self):
+        rows = PROBLEMS['dev']
+        barrier, lock, active, peak, seen = Barrier(len(rows), timeout=10), Lock(), [0], [0], []
+
+        def generate(request):
+            with lock:
+                active[0] += 1
+                peak[0] = max(peak[0], active[0])
+            barrier.wait()  # Every problem's call is in flight before any answer returns.
+            with lock:
+                active[0] -= 1
+                seen.append(request)
+            answer = dict(rows)[request.prompt]
+            return GenerationResponse(rf'\boxed{{{answer}}}', request.model, simulated=True)
+
+        self.context.models = SimpleNamespace(generate=generate, max_concurrent=1)
+        self.config['evaluation_concurrency'] = len(rows)
+        group = self.mount()
+        lab = group.labs['math']
+        self.assertEqual(lab.binding()['runtime']['settings']['evaluation_concurrency'], len(rows))
+        self.assertNotIn('evaluation_concurrency', InferenceSearchMathLab(
+            self.context, {**self.config, 'evaluation_concurrency': 1}).binding()['runtime']['settings'])
+        receipt = self.evaluate(group, solver(temperature=0.7))
+        self.assertEqual(receipt.status, ExecutionStatus.COMPLETED, receipt.error)
+        self.assertEqual((peak[0], len(seen), receipt.data['scores']), (len(rows), len(rows), [1] * len(rows)))
+        trace = json.loads(self.context.artifacts.read(receipt.artifacts[0]))
+        self.assertEqual([row['question'] for row in trace['records']], [prompt for prompt, _ in rows])
+        for request in seen:
+            problem = next(row for row in lab.datasets['dev'] if row.prompt == request.prompt)
+            encoded = f'["math","{problem.id}"]'.encode('utf-8')
+            self.assertEqual(request.seed, int(sha256(encoded).hexdigest()[:8], 16) % 2**31)
 
     def test_only_final_visible_content_reaches_the_verifier(self):
         actor = RemoteModelBackend(BackendBinding('mock', 'chat_completions', 'http://127.0.0.1:1/v1', json_mode=False))
@@ -105,7 +142,7 @@ class InferenceLabTest(unittest.TestCase):
         message = {'content': r'\boxed{4}', 'reasoning_content': r'\boxed{7}'}
         reply = {'model': 'fixture', 'choices': [{'message': message, 'finish_reason': 'stop'}]}
         with patch.object(actor, '_post', return_value=reply):
-            receipt = self.evaluate(group, solver(enable_thinking=True), task_ids=['dev-0'])
+            receipt = self.evaluate(group, solver(enable_thinking=True), indices=[0])
         self.assertEqual(receipt.data['quality_metrics']['correct'], 0)
         trace = json.loads(self.context.artifacts.read(receipt.artifacts[0]))
         record, = trace['records']
@@ -113,26 +150,23 @@ class InferenceLabTest(unittest.TestCase):
 
     def test_same_instruction_selects_exact_settings_through_sealed_restore(self):
         group = self.mount()
-        with self.assertRaisesRegex(ValueError, 'selected'):
+        with self.assertRaisesRegex(ValueError, 'measured selection'):
             group.finish_step()
         first, second = solver(temperature=0.8, enable_thinking=True), solver()
-        left = self.evaluate(group, first)
+        left = self.evaluate(group, first, baseline=True)
         right = self.evaluate(group, second)
-        self.assertNotEqual(left.data['domain_agent_sha256'], right.data['domain_agent_sha256'])
-        selected = self.select(group, left.call_id)
-        self.assertEqual(selected.data, {'evaluation_call_id': left.call_id, **first,
-                                        'domain_agent_sha256': left.data['domain_agent_sha256']})
-        early = self.evaluate(group, first, split='test')
+        self.assertNotEqual(left.data['request']['candidate_id'], right.data['request']['candidate_id'])
+        selected = self.select(group, left.data['request']['candidate_id'])
+        self.assertEqual(selected.data['candidate_id'], left.data['request']['candidate_id'])
+        early = group.execute(OperationCall('math.evaluate', {**left.data['request'], 'split': 'test'}))
         self.assertEqual(early.status, ExecutionStatus.FAILED)
         self.assertIn('only to the host', early.error)
         restored = self.mount()
         LabGroupState(restored).restore(LabGroupState(group).capture())
         with patch.object(self.context.models, 'generate', wraps=self.context.models.generate) as actor:
-            with self.assertRaisesRegex(LabToolError, 'selected solver'):
-                restored.labs['math'].evaluate('direct', {'split': 'test', **second})
-            actor.assert_not_called()
             final = restored.finish_step()
-        self.assertEqual(final['operation']['arguments'], {'split': 'test', **first})
+        arguments = final['operation']['arguments']
+        self.assertEqual((arguments['candidate_id'], arguments['split']), (left.data['request']['candidate_id'], 'test'))
         self.assertEqual(final['receipt']['status'], ExecutionStatus.COMPLETED)
         self.assertEqual(final['receipt']['data']['count'], len(PROBLEMS['test']))
         self.assertEqual(actor.call_count, len(PROBLEMS['test']))
@@ -143,45 +177,37 @@ class InferenceLabTest(unittest.TestCase):
         self.assertNotIn('records', final['receipt']['data'])
         self.assertEqual(final['receipt']['artifacts'][0]['kind'], 'sealed-evaluation')
 
-    def test_partial_failed_and_injected_selections_cannot_replace_measured_pair(self):
+    def test_equivalent_settings_register_one_canonical_candidate(self):
         group = self.mount()
-        candidate = solver()
-        measured = self.evaluate(group, candidate)
-        self.assertEqual(self.select(group, measured.call_id).status, ExecutionStatus.COMPLETED)
-        partial = self.evaluate(group, solver(enable_thinking=True), task_ids=['dev-1'])
-        self.assertNotIn('evaluation_call_id', partial.data)
-        failed = self.evaluate(group, solver(enable_thinking=True), task_ids=['missing'])
-        self.assertEqual(failed.status, ExecutionStatus.FAILED)
-        for call_id, injected in ((partial.call_id, {}), (failed.call_id, {}), ('unknown', {}),
-                                  (measured.call_id, candidate), (measured.call_id, {'inference_settings': {}})):
-            self.assertEqual(self.select(group, call_id, **injected).status, ExecutionStatus.FAILED)
-        lab = group.labs['math']
-        with self.assertRaisesRegex(ValueError, 'owns this call_id'):
-            lab.evaluate(measured.call_id, {'split': 'dev', **solver(enable_thinking=True)})
-        final, = lab.final_evaluations()
-        self.assertEqual(final.arguments, {'split': 'test', **candidate})
+        canonical = solver(temperature=0.0, top_p=1.0)
+        loose = {'instruction': canonical['instruction'],
+                 'inference_settings': {**canonical['inference_settings'], 'temperature': 0, 'top_p': 1}}
+        keys = {self.register(group, candidate).data['candidate_id'] for candidate in (canonical, loose)}
+        self.assertEqual(keys, {DomainAgent.from_data('config', canonical).sha256})
+        stored = group.labs['math'].state()['search']['candidates'][keys.pop()]
+        self.assertEqual(json.dumps(stored), json.dumps(canonical))
 
-    def test_restore_validates_trace_call_and_both_candidate_fields_atomically(self):
-        lab = self.mount().labs['math']
+    def test_restore_rejects_a_candidate_that_differs_from_its_identity(self):
+        group = self.mount()
+        lab = group.labs['math']
         left, right = solver(), solver(enable_thinking=True)
-        lab.evaluate('left', {'split': 'dev', **left})
-        lab.evaluate('right', {'split': 'dev', **right})
-        lab.execute(OperationCall('select', {'evaluation_call_id': 'left'}))
+        keys = [self.register(group, candidate).data['candidate_id'] for candidate in (left, right)]
+        self.evaluate(group, left, baseline=True)
+        self.select(group, keys[0])
         saved = lab.state()
         for change in ({'instruction': 'Other solver.'}, {'inference_settings': right['inference_settings']},
-                       {'inference_settings': {**left['inference_settings'], 'enable_thinking': 0}},
-                       {'trace': saved['evaluations']['right']['trace']}):
+                       {'inference_settings': {**left['inference_settings'], 'enable_thinking': 0}}):
             invalid = deepcopy(saved)
-            invalid['evaluations']['left'].update(change)
+            invalid['search']['candidates'][keys[0]].update(change)
             with self.assertRaises(ValueError):
                 lab.restore(invalid)
             self.assertEqual(lab.state(), saved)
         with self.assertRaisesRegex(ValueError, 'binding'):
-            PromptSearchMathLab(self.context, self.config).restore(saved)
-        saved['evaluations']['left']['inference_settings']['enable_thinking'] = True
-        self.assertEqual(lab.final_evaluations()[0].arguments, {'split': 'test', **left})
+            DRSIMathLab(self.context, self.config).restore(saved)
+        saved['search']['candidates'][keys[0]]['inference_settings']['enable_thinking'] = True
+        self.assertEqual(lab.final_evaluations()[0].arguments['candidate_id'], keys[0])
 
-    def test_settings_and_proof_fields_rejected_before_actor(self):
+    def test_invalid_settings_rejected_before_actor(self):
         lab = self.mount().labs['math']
         candidate = solver()
         base = candidate['inference_settings']
@@ -193,12 +219,12 @@ class InferenceLabTest(unittest.TestCase):
         with patch.object(self.context.models, 'generate') as actor:
             for settings in invalid:
                 with self.subTest(settings=settings), self.assertRaises(LabToolError):
-                    lab.execute(OperationCall('evaluate', {'split': 'dev', **candidate, 'inference_settings': settings}))
-            for extra in ({'seed': 1}, {'domain_agent_sha256': 'claim'}, {'evaluation_call_id': 'claim'}):
+                    lab.execute(OperationCall('register', {'candidate': {**candidate, 'inference_settings': settings}}))
+            for extra in ({'seed': 1}, {'domain_agent_sha256': 'claim'}):
                 with self.subTest(extra=extra), self.assertRaises(LabToolError):
-                    lab.evaluate('direct', {'split': 'dev', **candidate, **extra})
+                    lab.execute(OperationCall('register', {'candidate': {**candidate, **extra}}))
             actor.assert_not_called()
-        self.assertEqual(lab.state()['evaluations'], {})
+        self.assertEqual(lab.state()['search']['candidates'], {})
 
     def test_mixed_problem_budgets_checked_before_any_actor_call(self):
         document = json.loads(self.manifest.read_text())

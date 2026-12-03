@@ -31,10 +31,10 @@ class ReflectionParentTest(unittest.TestCase):
             with self.subTest(order=(seed, old, new)):
                 self.assertEqual(_winner(seed, old, new), expected)
 
-    def test_checkpoint_preserves_one_full_seed_request(self):
+    def test_checkpoint_preserves_the_seed_registration(self):
         parent = ReflectionParentPolicy(self.context, self.config)
         call, = parent.decide(self.window).operations
-        self.assertEqual((call.name, call.arguments), ('math.evaluate', {'split': 'dev', 'instruction': INSTRUCTION}))
+        self.assertEqual((call.name, call.arguments), ('math.register', {'candidate': {'instruction': INSTRUCTION}}))
         resumed = ReflectionParentPolicy(self.context, self.config)
         resumed.restore(parent.state())
         waiting = resumed.decide(DecisionInput('waiting', pending=(call.call_id,)))

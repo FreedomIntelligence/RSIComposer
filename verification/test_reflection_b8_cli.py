@@ -257,8 +257,8 @@ class ReflectionB8CLITest(unittest.TestCase):
                 child = run / 'nested_runs' / arm['terminal']['child_run_id']
                 child_receipt, = (e for e in ten.load(child / 'worker_result.json')['evidence']
                                   if (e.get('request') or {}).get('name') == 'math.evaluate')
-                self.assertEqual(child_receipt['request']['call_id'], arm['development']['evaluation_call_id'])
-                self.assertEqual(envelope['content']['instruction'], solver)
+                self.assertEqual(child_receipt['request']['call_id'], arm['development']['call_id'])
+                self.assertEqual(envelope['content']['candidate']['instruction'], solver)
                 start = arm['calls']['start']
                 physical_scopes[solver] = ('nested:' + start, start)
                 self.check_actor_accounts(child / 'child', {solver: ('lab:math', child_receipt['request']['call_id'])}, rows)

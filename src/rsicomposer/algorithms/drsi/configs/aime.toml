@@ -1,7 +1,7 @@
 objective = "Measure the frozen DRSI solver on AIME 2024 and AIME 2025"
 data_dir = "runs/drsi-aime"
 rounds = 1
-max_decision_steps = 4
+max_decision_steps = 6
 
 [budget]
 seconds = 7200

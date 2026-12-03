@@ -105,12 +105,12 @@ class InferenceSearchCLITest(unittest.TestCase):
                 if settings == changed:
                     self.assertIs(type(wire['seed']), int)
             final, = [e for e in result['events'] if e.get('phase') == 'host_finish']
-            self.assertEqual(final['operation']['arguments']['inference_settings'], changed)
+            self.assertEqual(final['operation']['arguments']['candidate_id'], report['selection']['candidate_id'])
             self.assertEqual(final['receipt']['data']['quality_metrics']['accuracy'], 1.0)
             events = [*paused['events'], *result['events']]
             dev = next(e['operation_result'] for e in events if
                        (e.get('operation_result') or {}).get('call_id') == trial['challenger']['call_id'])
             artifact, = dev['artifacts']
             trace = json.loads((temp/'run'/'artifacts'/artifact['artifact_id']/'data').read_bytes())
-            self.assertEqual(trace['inference_settings'], changed)
+            self.assertEqual(trace['candidate'], {'instruction': instruction, 'inference_settings': changed})
             self.assertTrue(all('Internal fixture text' not in row['completion'] for row in trace['records']))

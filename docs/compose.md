@@ -55,6 +55,11 @@ rsicomposer run --plugin src/rsicomposer/labs/_template --plugin src/rsicomposer
   --config src/rsicomposer/labs/_template/configs/run.json --data-dir runs/compose
 ```
 
+A Controller that declares `required_profiles()` pairs with any Lab that publishes
+those profiles under the expected alias; the host checks the pairing at startup.
+For example, `drsi_prompt_search` searches prompts on any `artifact-search/v1` Lab
+whose candidates are instructions, including OPRO's Lab ([example](../src/rsicomposer/algorithms/drsi/README.md#use-the-prompt-search-on-another-task)).
+
 ## Swap the Controller
 
 Replace the Controller and keep the Lab. `single_loop` calls one operation a

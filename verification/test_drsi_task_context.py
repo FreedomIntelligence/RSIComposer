@@ -4,6 +4,7 @@
 """
 from contextlib import redirect_stdout
 from dataclasses import asdict
+from hashlib import sha256
 from io import StringIO
 import json
 from pathlib import Path
@@ -13,7 +14,8 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from rsicomposer.api import DEV, GenerationRequest, GenerationResponse, MetricSpec, OperationResult, OperationSpec
+from rsicomposer.algorithms.shared.search_registry import SearchRegistry
+from rsicomposer.api import GenerationRequest, GenerationResponse, LabToolError, MetricSpec, OperationResult
 from rsicomposer.backends.serving.chat_completions import MockModelBackend
 from rsicomposer.cli import main
 
@@ -35,44 +37,44 @@ ACCESS_RULE = 'Prioritize keywords that identify costly access issues.'
 TIE_RULE = 'Try a different keyword for the costly queue.'
 
 
-class TicketLab:
-    """Test-only Lab. Each receipt measures the actor on every labeled ticket."""
+class TicketLab(SearchRegistry):
+    """Test-only artifact-search/v1 Lab built on the shared registry. Each evaluation scores every labeled ticket."""
+    search_splits = ('dev',)
+    sealed_split = None
 
     def __init__(self, context, config):
+        self._search_init()
         self.models = context.models
         self.actor = context.roles['actor']
-        self.measured = {}
 
     def describe(self):
-        return (OperationSpec('evaluate', 'Score all development tickets', {'type': 'object'}),
-                OperationSpec('select', 'Select a measured instruction by call ID', {'type': 'object'}))
-
-    def split_roles(self):
-        return {'dev': DEV}
+        return self._search_specs()
 
     def primary_metric(self):
         return METRIC
 
-    def evaluation_operations(self):
-        return ('evaluate',)
+    def _candidate_id(self, candidate):
+        if not isinstance(candidate, dict) or set(candidate) != {'instruction'} or not candidate['instruction'].strip():
+            raise LabToolError('Expected one routing instruction')
+        return sha256(candidate['instruction'].encode()).hexdigest()
 
     def execute(self, call):
-        if call.name == 'select':
-            selected = call.arguments['evaluation_call_id']
-            return OperationResult('Selected measured instruction', (), False,
-                                   data={'evaluation_call_id': selected, 'instruction': self.measured[selected]})
-        if call.name != 'evaluate' or call.arguments['split'] != 'dev':
-            raise ValueError('Expected evaluation on the ticket development split')
-        instruction = call.arguments['instruction']
+        request = call.arguments
+        if call.name in ('register', 'select'):
+            values = self._register(request) if call.name == 'register' else self._select(request)
+            return OperationResult(f'Ticket {call.name}', (), False, data=values)
+        if call.name != 'evaluate' or request['split'] != 'dev':
+            raise LabToolError('Expected evaluation on the ticket development split')
+        instruction = self._candidate(request)['instruction']
+        tickets = [DEV_TICKETS[i] for i in self._indices(request, len(DEV_TICKETS))]
         responses = [self.models.generate(GenerationRequest('actor', self.actor, text, system=instruction))
-                     for text, _, _ in DEV_TICKETS]
-        minutes = sum(cost for (_, queue, cost), response in zip(DEV_TICKETS, responses, strict=True)
-                      if response.text.strip() != queue)
-        self.measured[call.call_id] = instruction
+                     for text, _, _ in tickets]
+        lost = [0 if response.text.strip() == queue else cost
+                for (_, queue, cost), response in zip(tickets, responses, strict=True)]
+        self._record_baseline(request)
         return OperationResult('Scored ticket routing', (), any(r.simulated for r in responses), data={
-            'split': 'dev', 'scored': True, 'count': len(responses), 'evaluation_call_id': call.call_id,
-            'quality_metrics': {METRIC.name: minutes / len(responses)},
-        })
+            'valid': True, 'scored': True, 'scores': lost, 'trace_refs': [], 'feedback': [f'{m} minutes lost' for m in lost],
+            'quality_metrics': {METRIC.name: sum(lost) / len(lost)}})
 
 
 def register(registry):
@@ -129,9 +131,13 @@ class PromptSearchTaskContextTest(unittest.TestCase):
         self.assertEqual((report['solver_instruction'], report['mutation_rule']), (WINNER, ACCESS_RULE))
         self.assertEqual((report['development']['score'], report['selection']['evaluation_call_id']),
                          (1.5, first['challenger']['call_id']))
+        winner_id = sha256(WINNER.encode()).hexdigest()
+        self.assertEqual((first['challenger']['candidate_id'], report['selection']['candidate_id']), (winner_id, winner_id))
         receipt, = [row['operation_result'] for row in result['events'] if row.get('operation_result')
                     and row['operation_result']['call_id'] == report['selection']['call_id']]
-        self.assertEqual(receipt['data'], {'evaluation_call_id': first['challenger']['call_id'], 'instruction': WINNER})
+        self.assertEqual(receipt['data'], {'candidate_id': winner_id})
+        assembly = json.loads((root / 'run' / 'module_assembly.json').read_text())
+        self.assertEqual(assembly['lab_profiles']['text']['profiles'], ['artifact-search/v1'])
 
         requests = [args[0] for args, _ in transport.call_args_list]
         self.assertCountEqual([(r.system, r.prompt) for r in requests if r.role == 'actor'],

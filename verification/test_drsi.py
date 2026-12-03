@@ -79,7 +79,8 @@ class DRSITest(unittest.TestCase):
             worker = Thread(target=server.serve_forever)
             worker.start()
             try:
-                paused = cli('run', '--config', 'config.json', '--durable', '--max-decision-steps', '1')
+                # Register, then evaluate on dev.
+                paused = cli('run', '--config', 'config.json', '--durable', '--max-decision-steps', '2')
                 self.assertEqual(paused['status'], 'step_limit')
                 self.assertEqual(len(requests), len(PROBLEMS['dev']))
                 memory_path = root / 'run' / 'decision_memory.json'
@@ -99,9 +100,10 @@ class DRSITest(unittest.TestCase):
         self.assertEqual(selection['framework']['method']['name'], 'drsi')
         self.assertEqual(selection['plugins'], [])
 
-        dev, = [e['operation_result'] for e in paused['events'] if e.get('operation_result')]
+        register, dev = [e['operation_result'] for e in paused['events'] if e.get('operation_result')]
         final, = [e for e in result['events'] if e.get('phase') == 'host_finish']
         self.assertEqual(dev['data']['split'], 'dev')
+        self.assertEqual(dev['data']['request']['candidate_id'], register['data']['candidate_id'])
         self.assertEqual(final['operation']['name'], 'math.evaluate')
         self.assertEqual(final['operation']['arguments']['split'], 'test')
         for receipt, count, accuracy in [(dev, 3, 1 / 3), (final['receipt'], 2, 1 / 2)]:
@@ -114,7 +116,7 @@ class DRSITest(unittest.TestCase):
         instruction = report['solver_instruction']
         self.assertTrue(instruction.strip())
         self.assertEqual(report['development']['call_id'], dev['call_id'])
-        self.assertEqual(final['operation']['arguments']['instruction'], instruction)
+        self.assertEqual(final['operation']['arguments']['candidate_id'], register['data']['candidate_id'])
         for request in requests:
             self.assertEqual(request['temperature'], 0)
             self.assertEqual(request['max_tokens'], 32_768)
@@ -171,8 +173,9 @@ class PromptSearchTest(unittest.TestCase):
                     self.assertTrue(report['development']['simulated'])
                     self.assertEqual(report['development'], report['baseline'])
                     self.assertEqual(report['selection']['evaluation_call_id'], report['baseline']['call_id'])
+                    self.assertEqual(report['selection']['candidate_id'], report['baseline']['candidate_id'])
                     final, = [event for event in result['events'] if event.get('phase') == 'host_finish']
-                    self.assertEqual(final['operation']['arguments']['instruction'], report['solver_instruction'])
+                    self.assertEqual(final['operation']['arguments']['candidate_id'], report['selection']['candidate_id'])
 
     def test_adaptive_rule_trial_survives_resume_and_seals_only_the_winner(self):
         # Local model doubles serve proposals and arithmetic answers; the real Lab grades every call.
@@ -277,7 +280,8 @@ class PromptSearchTest(unittest.TestCase):
         self.assertEqual([(instruction, q) for instruction, q in actor_requests if q in dict(PROBLEMS['test'])],
                          [(winner, q) for q, _ in PROBLEMS['test']])
         final, = [event for event in result['events'] if event.get('phase') == 'host_finish']
-        self.assertEqual(final['operation']['arguments']['instruction'], winner)
+        self.assertEqual(final['operation']['arguments']['candidate_id'], report['selection']['candidate_id'])
+        self.assertEqual(report['selection']['evaluation_call_id'], report['rounds'][1]['challenger']['call_id'])
         self.assertEqual(final['receipt']['data']['quality_metrics']['accuracy'], 1.0)
 
 
