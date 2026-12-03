@@ -54,6 +54,36 @@ def _settings(**values):
     return values
 
 
+def concurrent_map(answer, problems, width):
+    """[answer(problem) for problem in problems] with up to width calls in flight, in problem order.
+
+    Each submitted row runs in a copy of the caller's context (its Host operation scope).
+    Only the caller writes results. On an error the pool drains the admitted calls before
+    the error, annotated with the problem ID, reaches the Lab.
+    """
+    if width == 1:
+        return [answer(problem) for problem in problems]
+    rows = tuple(problems)
+    attempts = [None] * len(rows)
+    next_index = 0
+    pending = {}
+    with ThreadPoolExecutor(max_workers=width) as pool:
+        while pending or next_index < len(rows):
+            while next_index < len(rows) and len(pending) < width:
+                future = pool.submit(copy_context().run, answer, rows[next_index])
+                pending[future] = next_index
+                next_index += 1
+            completed, _ = wait(pending, return_when=FIRST_COMPLETED)
+            for future in completed:
+                index = pending.pop(future)
+                try:
+                    attempts[index] = future.result()
+                except Exception as error:
+                    error.add_note(f'Actor generation failed for math problem {rows[index].id!r}')
+                    raise
+    return attempts
+
+
 @dataclass(frozen=True)
 class InstructionRuntime:
     """One actor call per problem. temperature and max_output_tokens belong to the protocol."""
@@ -87,30 +117,7 @@ class InstructionRuntime:
             return run.ask(problem, instruction, seed=None, temperature=self.temperature,
                            max_output_tokens=self.max_output_tokens)
 
-        if self.evaluation_concurrency == 1:
-            return [answer(problem) for problem in problems]
-
-        rows = tuple(problems)
-        attempts = [None] * len(rows)
-        next_index = 0
-        pending = {}
-        # Only the caller writes attempts. Each submitted row gets its own Host operation
-        # context. Leaving the pool on error drains all admitted calls before the Lab fails.
-        with ThreadPoolExecutor(max_workers=self.evaluation_concurrency) as pool:
-            while pending or next_index < len(rows):
-                while next_index < len(rows) and len(pending) < self.evaluation_concurrency:
-                    future = pool.submit(copy_context().run, answer, rows[next_index])
-                    pending[future] = next_index
-                    next_index += 1
-                completed, _ = wait(pending, return_when=FIRST_COMPLETED)
-                for future in completed:
-                    index = pending.pop(future)
-                    try:
-                        attempts[index] = future.result()
-                    except Exception as error:
-                        error.add_note(f'Actor generation failed for math problem {rows[index].id!r}')
-                        raise
-        return attempts
+        return concurrent_map(answer, problems, self.evaluation_concurrency)
 
 
 @dataclass(frozen=True)
@@ -247,5 +254,5 @@ def _only(options, allowed, name):
     return options
 
 
-__all__ = ['RUNTIMES', 'Run', 'InstructionRuntime', 'PromptTemplateRuntime', 'StepProgramRuntime',
+__all__ = ['RUNTIMES', 'Run', 'concurrent_map', 'InstructionRuntime', 'PromptTemplateRuntime', 'StepProgramRuntime',
            'CheckpointRuntime', 'DomainAgentRejected']

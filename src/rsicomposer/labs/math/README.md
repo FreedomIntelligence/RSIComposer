@@ -39,8 +39,9 @@ shows the entry for the `framework.labs.math` alias of a run config.
 }
 ```
 
-`evaluation_concurrency` (default 1) bounds the number of questions the instruction
-runtime can send to the actor at once. A value of 8 keeps up to eight independent
+`evaluation_concurrency` (default 1) bounds the number of questions a Lab-mediated
+runtime that supports it (the instruction runtime, or a method's own runtime with an
+`evaluation_concurrency` field) can send to the actor at once. A value of 8 keeps up to eight independent
 requests in flight. The Lab records results in split order and includes the active
 concurrency in the benchmark protocol.
 
@@ -231,7 +232,12 @@ OPRO adds its author grader to the catalog as `opro_official`. The harness Lab
 used by RRSI and Meta-Agent ([`harness_lab.py`](../../algorithms/shared/harness_lab.py))
 is another `MathSearchLab`: its candidate is a program, `solve()` runs each
 problem for several trials against a fixed model pool, and the manifest has
-`search` and sealed `heldout` splits.
+`search` and sealed `heldout` splits. DRSI's Lab
+([`algorithms/drsi/lab.py`](../../algorithms/drsi/lab.py)) is a `MathSearchLab` with
+the default candidate: the domain agent its runtime accepts, identified by content
+hash. It searches on `dev`, has no sealed split or a sealed `test` split that the Host
+measures on the selected candidate only, and lets the Host accept only a selection
+measured on the whole development split.
 
 Weight-training methods split a manifest into `train` and `dev` splits
 (`split_roles` accepts `train`, `dev` and `sealed`). ReST^EM's Lab

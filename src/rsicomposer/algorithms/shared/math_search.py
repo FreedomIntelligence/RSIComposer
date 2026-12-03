@@ -7,15 +7,18 @@ registry (register, evaluate, select), evaluation by integer offsets into a
 split, and the per-example fields artifact-search Controllers read: scores,
 feedback, trace_refs and receipt_id (the digest of the stored evaluation trace).
 
-A method Lab implements _candidate_id() for its candidate shape and solve() for
-how a candidate answers, and maps its own config to MathLab's in math_config().
-PromptSearchLab is the case where the candidate is prompt text for the actor
-(GEPA, OPRO); the harness Lab runs candidate programs against a model pool.
+By default a candidate is the domain agent the Lab's runtime accepts (an
+instruction, or an instruction with its decoding settings): its candidate_id is
+that domain agent's content hash and the runtime answers with it. A method Lab
+with another candidate shape overrides _candidate_id() and solve(), and maps its
+own config to MathLab's in math_config(). PromptSearchLab is the case where the
+candidate is prompt text for the actor under a pinned upstream template (GEPA,
+OPRO); the harness Lab runs candidate programs against a model pool.
 """
 from dataclasses import asdict
 import json
 
-from rsicomposer.api import MathLab, MetricSpec, OperationResult, PromptTemplateRuntime
+from rsicomposer.api import DomainAgent, LabToolError, MathLab, MetricSpec, OperationResult, PromptTemplateRuntime
 
 from .experiment import ModelCalls
 from .search_registry import SearchRegistry
@@ -33,8 +36,8 @@ class MathSearchLab(SearchRegistry, MathLab):
     @classmethod
     def math_config(cls, config):
         """The MathLab config this Lab's config describes; split roles follow the search splits."""
-        return {'manifest': config['manifest'],
-                'split_roles': {**dict.fromkeys(cls.search_splits, 'dev'), cls.sealed_split: 'sealed'}}
+        return {'manifest': config['manifest'], 'split_roles': {
+            **dict.fromkeys(cls.search_splits, 'dev'), **({cls.sealed_split: 'sealed'} if cls.sealed_split else {})}}
 
     def state(self):
         return {'binding': self.binding(), 'search': self._search_state()}
@@ -55,7 +58,7 @@ class MathSearchLab(SearchRegistry, MathLab):
         request = call.arguments
         if call.name == 'evaluate':
             if request.get('split') not in self.datasets:
-                raise ValueError('Unknown evaluation split')
+                raise LabToolError('Unknown evaluation split')
             result = self.evaluate(call.call_id, {'split': request['split'], 'request': request,
                                                   'candidate': self._candidate(request)})
             self._record_baseline(request)
@@ -73,6 +76,16 @@ class MathSearchLab(SearchRegistry, MathLab):
                                  kind=f'{self.receipt_kind}-{call.name}')
         return OperationResult(f'{self.receipt_kind} {call.name}', (ref,), False,
             data={'request': call.arguments, 'receipt_id': ref.digest, **values}, call_id=call.call_id)
+
+    def _candidate_id(self, candidate):
+        try:
+            self.runtime.accepts.check(candidate)
+            return DomainAgent.from_data(self.runtime.accepts.kind, candidate).sha256
+        except ValueError as error:
+            raise LabToolError(f'Invalid candidate: {error}') from error
+
+    def solve(self, problems, arguments):
+        return self.run_runtime(arguments['candidate'], problems, arguments['request'])
 
     def offsets(self, request, size):
         """Example offsets an evaluation answers, in order; all of the split when indices is null."""

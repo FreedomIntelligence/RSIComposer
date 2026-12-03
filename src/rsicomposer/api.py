@@ -173,6 +173,7 @@ _EXPORTS = {
     'InstructionRuntime': ('rsicomposer.labs.math.runtimes', 'InstructionRuntime'),
     'PromptTemplateRuntime': ('rsicomposer.labs.math.runtimes', 'PromptTemplateRuntime'),
     'StepProgramRuntime': ('rsicomposer.labs.math.runtimes', 'StepProgramRuntime'),
+    'concurrent_map': ('rsicomposer.labs.math.runtimes', 'concurrent_map'),
     'CodingLab': ('rsicomposer.labs.coding.lab', 'CodingLab'),
     'ComputerUseLab': ('rsicomposer.labs.computer_use.lab', 'ComputerUseLab'),
     'ProfessionalWorkLab': ('rsicomposer.labs.professional_work.lab', 'ProfessionalWorkLab'),
@@ -285,7 +286,7 @@ if _TYPE_CHECKING:
     from rsicomposer.labs.math.runtimes import (
         CheckpointRuntime as CheckpointRuntime, InstructionRuntime as InstructionRuntime,
         PromptTemplateRuntime as PromptTemplateRuntime,
-        StepProgramRuntime as StepProgramRuntime,
+        StepProgramRuntime as StepProgramRuntime, concurrent_map as concurrent_map,
     )
     from rsicomposer.labs.coding.lab import CodingLab as CodingLab
     from rsicomposer.labs.computer_use.lab import ComputerUseLab as ComputerUseLab

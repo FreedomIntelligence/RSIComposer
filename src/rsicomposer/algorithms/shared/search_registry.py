@@ -3,7 +3,7 @@ from copy import deepcopy
 from functools import wraps
 from threading import RLock
 
-from rsicomposer.api import DEV, SEALED, Invariant, OperationCall, OperationSpec
+from rsicomposer.api import DEV, SEALED, Invariant, LabToolError, OperationCall, OperationSpec
 
 
 def _registry_locked(method):
@@ -23,9 +23,17 @@ def operation(name, **fields):
 
 
 class SearchRegistry:
-    """Candidate ownership and selection; split authorization belongs to the host."""
+    """Candidate ownership and selection; split authorization belongs to the host.
+
+    sealed_split is None for a Lab without a sealed split: its selection names no
+    final measurement, so the selection invariants do not apply. sealed_baseline
+    says whether the final plan also measures the baseline; measured_selection
+    asks the host to accept only a selection measured on a whole development split.
+    """
     search_splits = ('search', 'validation')
     sealed_split = 'test'
+    sealed_baseline = True
+    measured_selection = False
 
     def _search_init(self):
         self._search_lock = RLock()
@@ -37,12 +45,18 @@ class SearchRegistry:
         return ('artifact-search/v1',)
 
     def invariants(self):
+        if self.sealed_split is None:
+            return ()
         # Proposals are the Controller's research step; the host still requires a measured
         # baseline before a candidate can be selected.
-        return (Invariant.baseline_before('select'),)
+        return (Invariant.baseline_before('select'),
+                *((Invariant.measured_selection(),) if self.measured_selection else ()))
+
+    def candidate_identity_fields(self):
+        return {'select': ('candidate_id',)} if self.sealed_split and self.measured_selection else {}
 
     def split_roles(self):
-        return {**dict.fromkeys(self.search_splits, DEV), self.sealed_split: SEALED}
+        return {**dict.fromkeys(self.search_splits, DEV), **({self.sealed_split: SEALED} if self.sealed_split else {})}
 
     @_registry_locked
     def _search_state(self):
@@ -66,19 +80,23 @@ class SearchRegistry:
                           indices=['array', 'null'], **evaluate_fields),
                 operation('select', candidate_id='string'))
 
+    def _canonical(self, candidate):
+        """The stored form of a submitted candidate; _candidate_id identifies this form."""
+        return deepcopy(candidate)
+
     @_registry_locked
     def _register(self, request):
-        candidate = request['candidate']
+        candidate = self._canonical(request['candidate'])
         key = self._candidate_id(candidate)
         # The validated content identity may have another equivalent artifact/path.
-        self.candidate_registry.setdefault(key, deepcopy(candidate))
+        self.candidate_registry.setdefault(key, candidate)
         return {'candidate_id': key}
 
     @_registry_locked
     def _candidate(self, request):
         key = request['candidate_id']
         if key not in self.candidate_registry:
-            raise ValueError('Evaluate requires an immutable registered candidate')
+            raise LabToolError('Evaluate requires an immutable registered candidate')
         return deepcopy(self.candidate_registry[key])
 
     @_registry_locked
@@ -98,16 +116,19 @@ class SearchRegistry:
             return list(range(size))
         if (not isinstance(indices, list) or not indices or len(set(indices)) != len(indices)
                 or any(type(i) is not int or not 0 <= i < size for i in indices)):
-            raise ValueError('indices must be distinct valid example offsets')
+            raise LabToolError('indices must be distinct valid example offsets')
         return indices
 
     def final_evaluations(self):
-        if self.selected_id is None:
+        if self.selected_id is None or self.sealed_split is None:
             return ()
-        baseline = next(iter(self.baseline_ids.values()), None)
-        if baseline is None:
-            raise ValueError('Final measurement requires a measured baseline')
+        finals = [('test_selected', self.selected_id)]
+        if self.sealed_baseline:
+            baseline = next(iter(self.baseline_ids.values()), None)
+            if baseline is None:
+                raise ValueError('Final measurement requires a measured baseline')
+            finals.insert(0, ('test_initial', baseline))
         return tuple(OperationCall('evaluate', {
             'candidate_id': key, 'split': self.sealed_split, 'indices': None,
             'request_id': f'host-final-{label}', 'round': -1, 'label': label})
-            for label, key in (('test_initial', baseline), ('test_selected', self.selected_id)))
+            for label, key in finals)

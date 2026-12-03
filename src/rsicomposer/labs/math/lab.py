@@ -94,9 +94,13 @@ class MathLab:
             runtime_options['temperature'] = self.checked_actor_temperature(config['actor_temperature'])
         if concurrency > 1:
             runtime_options['evaluation_concurrency'] = concurrency
+        if 'temperature' in runtime_options and not isinstance(self.runtime, InstructionRuntime):
+            raise ValueError('actor_temperature requires the instruction runtime')
+        # A Lab-mediated runtime with an evaluation_concurrency field answers problems concurrently.
+        if 'evaluation_concurrency' in runtime_options and (
+                self.runtime.model_access != 'lab-mediated' or not hasattr(self.runtime, 'evaluation_concurrency')):
+            raise ValueError(f'Runtime {self.runtime.name!r} does not support evaluation_concurrency')
         if runtime_options:
-            if not isinstance(self.runtime, InstructionRuntime):
-                raise ValueError('actor_temperature and evaluation_concurrency require the instruction runtime')
             self.runtime = replace(self.runtime, **runtime_options)
         # The Host creates this Lab's metered actor account lazily on its first call.
         if concurrency > 1 and hasattr(self.models, 'max_concurrent'):
