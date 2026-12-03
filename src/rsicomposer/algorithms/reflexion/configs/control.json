@@ -29,7 +29,12 @@
         "controller": {
           "condition": "without_reflection",
           "count": 64,
-          "max_iters": 2
+          "max_iters": 2,
+          "source_dir": "external/reflexion",
+          "seed": 17,
+          "model": {
+            "max_output_tokens": 1024
+          }
         },
         "labs": {
           "reflexion": {
@@ -45,7 +50,7 @@
             "model": {
               "max_output_tokens": 1024
             },
-            "max_model_calls": 256
+            "max_model_calls": 192
           }
         }
       }

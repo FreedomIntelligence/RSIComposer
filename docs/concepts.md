@@ -42,7 +42,7 @@ requires an external action, such as a decision at a paused job checkpoint.
 | **Harness** | The Controller's own: builds the RSI policy's input window and provides Controller-local tools. Without one, the default Harness is used. Not the harness of a domain agent. | `ControllerHarness` |
 | **Memory** | Builds text context from past evidence for model-driven Policies. | `ControllerMemory.context(query) -> str` |
 | **Lab** | An environment that runs operations against its own data, models, and scorer, and returns receipts. | `describe()`, `execute(call)` |
-| **Domain agent** | What a Lab measures: the thing that does the domain task and is under study, such as an instruction, a configuration, a `step` program, a Harbor agent source tree or a checkpoint. The RSI policy submits and revises it; the Lab pins it by content hash, runs it and never edits or selects it. Any harness it has belongs to it, not to the Controller. | `DomainAgent`, `DomainAgentSpec` |
+| **Domain agent** | What a Lab measures: the thing that does the domain task and is under study, such as an instruction, a configuration, a `step` program, a Harbor agent source tree or a checkpoint. The RSI policy submits and revises it; the Lab pins it by content hash and runs it. The Lab may derive a new candidate by applying an operator the RSI policy chose, but never decides what to try or which one to adopt. Any harness it has belongs to it, not to the Controller. | `DomainAgent`, `DomainAgentSpec` |
 | **Runtime** | How a Lab runs one domain agent on a benchmark's tasks. It is named in the benchmark entry and recorded in the benchmark's `protocol_id`, with a trust level: `data`, `sandboxed-code` or `host-code`. | `DomainAgentRuntime` |
 | **Benchmark** | A frozen task set with its verifier, budgets and runtime. A Lab mounts benchmarks and does not override their protocol. | `Benchmark`, `protocol_id` |
 | **Operation** | A named action that a Lab publishes, with a JSON input schema describing its arguments. The schema tells the Controller what to send; the Lab enforces it. The Controller calls the operation as `<lab alias>.<operation>`, for example `math.evaluate`. | `OperationSpec`, `OperationCall` |
@@ -91,12 +91,16 @@ single-agent self-improvement loop. Both cases use the same interfaces.
 The split follows the model roles. Work done by the `decision_maker` model,
 such as writing a new prompt, reflecting on a failed minibatch, or sampling new
 programs, is research and belongs to the Controller: GEPA, OPRO and FunSearch
-generate their candidates there. Work done by the `actor`, or by whatever is
-being improved, is exploration and belongs to the Lab, together with the data
-and the scoring. A Lab never proposes candidates, so any Controller that speaks
-its profile can drive it. When the decision model is itself a model a Lab trains,
-the Controller asks the Host to admit it (`host.admit_model`) and calls it through
-the model service, so that decision work stays in the Controller.
+generate their candidates there, and Reflexion writes its reflections there.
+Work done by the `actor`, or by whatever is being improved, is exploration and
+belongs to the Lab, together with the data and the scoring. A Lab never decides
+what to try next or which domain agent to adopt. It may derive a new immutable
+candidate by applying an operator the Controller chose, such as training with a
+given recipe or applying an authored change, and it pins every candidate by
+content hash. Any Controller that speaks its profile can therefore drive it.
+When the decision model is itself a model a Lab trains, the Controller asks the
+Host to admit it (`host.admit_model`) and calls it through the model service, so
+that decision work stays in the Controller.
 
 The Controller is also replaceable at run time. The
 [Self-Reflection Lab](../src/rsicomposer/labs/self_reflection/lab.py) builds

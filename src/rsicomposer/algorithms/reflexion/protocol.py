@@ -1,40 +1,95 @@
-"""Pinned author generator adapter and official HumanEval data."""
+"""The pinned author checkout, shared by the Controller and the Lab: generator, data, seeds, artifacts."""
 
 from dataclasses import asdict
 import gzip
 from hashlib import sha256
 import json
+from pathlib import Path
+import sys
+
+from rsicomposer.api import ArtifactRef, GenerationRequest
 
 from ..shared.experiment import author_checkout
 
 
 AUTHOR_REVISION = '218cf0ef1df84b05ce379dd4a8e47f17766733a0'
 DATA_SHA256 = 'b796127e635a67f93fb35c04f4cb03cf06f38c8072ee7cee8833d7bee06979ef'
+# Each (task, attempt) phase has its own seed, so the two conditions match on
+# every call they share even though only one of them reflects.
+PHASES = {'tests': 0, 'implement': 1, 'reflect': 2, 'execute': 3, 'hidden': 4}
 
 
-def load_tasks(config):
-    source = author_checkout(config['source_dir'], AUTHOR_REVISION, 'programming_runs') / 'programming_runs'
+def author_source(source_dir):
+    """The checkout's programming_runs directory, verified clean at the pinned revision."""
+    return author_checkout(source_dir, AUTHOR_REVISION, 'programming_runs') / 'programming_runs'
+
+
+def author_generator(source):
+    """The author's Python generator, imported from the pinned checkout only."""
+    sys.path.insert(0, str(source))
+    try:
+        import generators
+        from generators import generator_factory
+
+        if not Path(generators.__file__).resolve().is_relative_to(source / 'generators'):
+            raise RuntimeError('Reflexion generator imported outside the pinned author checkout')
+        return generator_factory('py')
+    finally:
+        sys.path.remove(str(source))
+
+
+def load_tasks(source, count):
+    """The first count problems of the official HumanEval release shipped with the checkout."""
     dataset = source / 'human-eval/data/HumanEval.jsonl.gz'
     if sha256(dataset.read_bytes()).hexdigest() != DATA_SHA256:
         raise ValueError('Unexpected HumanEval release digest')
     with gzip.open(dataset, 'rt', encoding='utf-8') as stream:
         rows = [json.loads(line) for line in stream if line.strip()]
-    count = config['data']['count']
     if len(rows) != 164 or len({row['task_id'] for row in rows}) != 164 or not 1 <= count <= len(rows):
         raise ValueError('Invalid official HumanEval cohort')
-    return source, rows[:count]
+    return rows[:count]
 
 
-class BrokerModel:
+def phase_seed(seed, task, attempt, phase):
+    return (seed + task * 100 + attempt * 5 + PHASES[phase]) % 2**32
+
+
+def read_value(artifacts, value, kind):
+    ref = ArtifactRef(**value)
+    if ref.kind != 'reflexion-' + kind:
+        raise ValueError('Unexpected Reflexion artifact type')
+    return json.loads(artifacts.read(ref))
+
+
+def write_value(artifacts, value, kind):
+    """Store a JSON value as an immutable, content-addressed artifact."""
+    return artifacts.put(json.dumps(value, ensure_ascii=False, allow_nan=False).encode(), kind='reflexion-' + kind)
+
+
+class AuthorModel:
+    """The author generator's chat-model protocol over one accounted host model route.
+
+    The author passes its own decode (temperature, max_tokens, stop); the run
+    config caps the output length, and the seed is fixed by the caller's phase.
+    """
     is_chat = True
-    def __init__(self, client):
-        self.client = client
-        self.name = client.model.model_id
+
+    def __init__(self, calls, role, model, *, seed, max_output_tokens):
+        self.calls, self.role, self.model = calls, role, model
+        self.seed, self.max_output_tokens = seed, max_output_tokens
+        self.name = model.model_id
+
+    def _text(self, prompt, messages, temperature, max_tokens, stop):
+        return self.calls.text(GenerationRequest(
+            self.role, self.model, prompt, messages=messages,
+            max_output_tokens=min(max_tokens, self.max_output_tokens),
+            temperature=temperature, top_p=1, seed=self.seed, stop=stop))
+
     def generate_chat(self, messages, max_tokens=1024, temperature=.2, num_comps=1):
-        values = [self.client.generate('actor', messages=[asdict(m) for m in messages],
-                     temperature=temperature, max_tokens=max_tokens) for _ in range(num_comps)]
+        values = [self._text('', tuple(asdict(m) for m in messages), temperature, max_tokens, None)
+                  for _ in range(num_comps)]
         return values[0] if num_comps == 1 else values
+
     def generate(self, prompt, max_tokens=1024, stop_strs=None, temperature=0, num_comps=1):
-        values = [self.client.generate('actor', prompt, max_tokens=max_tokens,
-                     temperature=temperature, stop=stop_strs or None) for _ in range(num_comps)]
+        values = [self._text(prompt, None, temperature, max_tokens, stop_strs or None) for _ in range(num_comps)]
         return values[0] if num_comps == 1 else values

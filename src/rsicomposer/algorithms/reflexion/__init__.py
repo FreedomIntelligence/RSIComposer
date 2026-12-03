@@ -1,4 +1,4 @@
-"""Register Reflexion's retry policy and isolated HumanEval operations."""
+"""Register Reflexion: the Controller retries and reflects; the Lab writes and tests HumanEval programs."""
 
 from rsicomposer.api import MethodDefinition, ObservationProbe
 
@@ -8,7 +8,7 @@ from .lab import HumanEvalLab
 
 def register(registry):
     registry.register_method('reflexion', MethodDefinition.from_factories(
-        controller=ReflexionController, labs={'reflexion': HumanEvalLab}, version='1',
+        controller=ReflexionController, labs={'reflexion': HumanEvalLab}, version='2',
         observation_probes=(
             ObservationProbe('reflexion.action', 'decision', (('attempt', 'number'), ('operation', 'id'))),
             ObservationProbe('reflexion.test', 'quality', (('attempt', 'number'), ('suite', 'id'), ('passed', 'bool')), 'table'),

@@ -31,7 +31,7 @@ require; check the preset before running it.
 | `meta_rsi` | [CPU fixture](../src/rsicomposer/algorithms/meta_rsi/configs/cpu/meta_rsi.json), [CPU AIME fixture](../src/rsicomposer/algorithms/meta_rsi/configs/cpu/aime_campaign.json), [LoRA smoke test](../src/rsicomposer/algorithms/meta_rsi/configs/cpu/real_lora_smoke.json), [GSM8K](../src/rsicomposer/algorithms/meta_rsi/configs/gsm8k.json), [AIME campaign](../src/rsicomposer/algorithms/meta_rsi/configs/aime.json) | The arithmetic fixtures need nothing. The LoRA smoke test needs pinned local weights and PyTorch/Transformers/PEFT. GSM8K and AIME also need prepared data. | [README](../src/rsicomposer/algorithms/meta_rsi/README.md), [AIME protocol](../src/rsicomposer/algorithms/meta_rsi/AIME.md) |
 | `rrsi` | [`math`](../src/rsicomposer/algorithms/rrsi/configs/math.json) | Model endpoint and a math dataset manifest with `search` and `heldout` splits | — |
 | `coding_meta_agent` | [`coding.toml`](../src/rsicomposer/algorithms/coding_meta_agent/configs/coding.toml) | Model endpoint, Docker, Harbor tasks, `.[coding]` | [README](../src/rsicomposer/algorithms/coding_meta_agent/README.md) |
-| `reflexion` | [`control`](../src/rsicomposer/algorithms/reflexion/configs/control.json), [`reflection`](../src/rsicomposer/algorithms/reflexion/configs/reflection.json) | Model endpoint, pinned [Reflexion](https://github.com/noahshinn/reflexion) checkout and HumanEval files | — |
+| `reflexion` | [`control`](../src/rsicomposer/algorithms/reflexion/configs/control.json), [`reflection`](../src/rsicomposer/algorithms/reflexion/configs/reflection.json) | Model endpoint, pinned [Reflexion](https://github.com/noahshinn/reflexion) checkout and HumanEval files | [README](../src/rsicomposer/algorithms/reflexion/README.md) |
 | `aide` | [`gsm8k`](../src/rsicomposer/algorithms/aide/configs/gsm8k.json) | [AIDE](https://github.com/WecoAI/aideml) checkout and separate environment ([`requirements/aide.txt`](../requirements/aide.txt)), model endpoint | — |
 | `ft_agent` | [`gsm8k`](../src/rsicomposer/algorithms/ft_agent/configs/gsm8k.json) | [RD-Agent](https://github.com/microsoft/RD-Agent) and [LLaMA-Factory](https://github.com/hiyouga/LLaMA-Factory) checkouts, three Python environments ([`requirements/ft_agent.txt`](../requirements/ft_agent.txt)), GPUs, a math dataset manifest with `train`, `dev` and `test` splits | — |
 
@@ -178,9 +178,12 @@ with a "harness":
 | **domain agent** | the Lab | What does the domain task and is under study: an instruction, a configuration, a program, an agent source tree or a checkpoint. | the RSI policy |
 
 The RSI policy submits and revises domain agents. The Lab pins each one by content hash,
-runs it under a fixed protocol and reports the result; it never proposes, edits or selects
-a domain agent. The harness of a coding or math domain agent (a `step` program, a Harbor
-agent) is part of the domain agent and is not the Controller's `ControllerHarness`.
+runs it under a fixed protocol and reports the result. It never decides what to try next
+or which domain agent to adopt. It may derive a new immutable domain agent by applying an
+operator the RSI policy chose, such as training with a given recipe or applying an
+authored change, and pins that one by content hash too. The harness of a coding or math
+domain agent (a `step` program, a Harbor agent) is part of the domain agent and is not
+the Controller's `ControllerHarness`.
 
 How a domain agent runs on a benchmark's tasks is the benchmark's **runtime**, recorded in
 its `protocol_id` next to the budgets, so a benchmark is run the same way wherever it is

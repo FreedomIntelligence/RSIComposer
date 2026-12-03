@@ -1,60 +1,36 @@
-"""Single HumanEval operations using the pinned author prompts and isolated tests."""
+"""HumanEval operations of the actor: the pinned author prompts and isolated tests.
+
+The Lab writes internal tests and programs with the actor model and runs them.
+Reflecting on a failed attempt is the Controller's work; ``implement`` takes the
+Controller's reflection as an artifact reference.
+"""
 from dataclasses import asdict
-import json
 import random
-import sys
 from uuid import uuid4
 
-from rsicomposer.api import ModelRef, ArtifactRef, GenerationRequest, OperationResult, OperationSpec
+from rsicomposer.api import OperationResult, OperationSpec
 
 from ..shared.experiment import ModelCalls
 from .executor import SandboxedExecutor
-from .protocol import BrokerModel, load_tasks
+from .protocol import AuthorModel, author_generator, author_source, load_tasks, phase_seed, read_value, write_value
 
 
 OPERATIONS = {
     'tests': '生成内部测试',
     'implement': '生成代码',
     'execute': '运行内部测试',
-    'reflect': '根据失败反馈生成反思',
     'hidden': '运行隐藏测试',
 }
-
-
-class SessionClient:
-    """Bind the author generator's model protocol to RSIComposer accounting."""
-    def __init__(self, config, calls, model, seed, role):
-        self.config, self.calls, self.model, self.seed, self.role = config, calls, model, seed, role
-
-    def generate(self, _role, prompt='', *, messages=None, temperature, max_tokens, stop=None):
-        return self.calls.text(GenerationRequest(
-            self.role, self.model, prompt,
-            messages=tuple(messages) if messages is not None else None,
-            max_output_tokens=min(max_tokens, self.config['model']['max_output_tokens']),
-            temperature=temperature, top_p=1, seed=self.seed, stop=stop,
-        ))
 
 
 class HumanEvalLab:
     def __init__(self, context, config):
         self.config, self.context = config, context
-        self.source, self.tasks = load_tasks(config)
+        self.source = author_source(config['source_dir'])
+        self.tasks = load_tasks(self.source, config['data']['count'])
         self.calls = ModelCalls(context, config['max_model_calls'])
-        generator = context.roles['actor']
-        reflection = config['model'].get('reflection')
-        self._model_roles = {'generator': generator,
-                             'reflection': ModelRef(**reflection) if reflection is not None else generator}
-        sys.path.insert(0, str(self.source))
-        try:
-            import generators
-            from generators import generator_factory
-            from pathlib import Path
-
-            if not Path(generators.__file__).resolve().is_relative_to(self.source / 'generators'):
-                raise RuntimeError('Reflexion generator imported outside the pinned author checkout')
-            self.generator = generator_factory('py')
-        finally:
-            sys.path.remove(str(self.source))
+        self.generator_model = context.roles['actor']
+        self.generator = author_generator(self.source)
         self.executor = self.create_executor()
 
     def resource_roles(self):
@@ -62,7 +38,7 @@ class HumanEvalLab:
         return {'evaluator': ResourceRequest()}
 
     def model_roles(self):
-        return dict(self._model_roles)
+        return {'generator': self.generator_model}
 
     def create_executor(self):
         return SandboxedExecutor(self.source, self.context)
@@ -82,14 +58,10 @@ class HumanEvalLab:
                      for name, title in OPERATIONS.items())
 
     def get(self, value, kind):
-        ref = ArtifactRef(**value)
-        if ref.kind != 'reflexion-' + kind:
-            raise ValueError('Unexpected Reflexion artifact type')
-        return json.loads(self.context.artifacts.read(ref))
+        return read_value(self.context.artifacts, value, kind)
 
     def put(self, value, kind):
-        return self.context.artifacts.put(json.dumps(value, ensure_ascii=False, allow_nan=False).encode(),
-                                          kind='reflexion-' + kind)
+        return write_value(self.context.artifacts, value, kind)
 
     def execute(self, call):
         request = call.arguments
@@ -99,12 +71,9 @@ class HumanEvalLab:
         task = self.tasks[index]
         name = call.name
         prompt = task['prompt']
-        role = 'actor'
-        model_role = 'reflection' if name == 'reflect' else 'generator'
-        # Match seeds across conditions even when one condition skips reflection.
-        phase_seed = {'tests': 0, 'implement': 1, 'reflect': 2, 'execute': 3, 'hidden': 4}[name]
-        seed = (self.config['seed'] + index * 100 + attempt * 5 + phase_seed) % 2**32
-        model = BrokerModel(SessionClient(self.config, self.calls, self._model_roles[model_role], seed, role))
+        seed = phase_seed(self.config['seed'], index, attempt, name)
+        model = AuthorModel(self.calls, 'actor', self.generator_model, seed=seed,
+                            max_output_tokens=self.config['model']['max_output_tokens'])
         artifacts, values = [], {}
         public = {'summary': '操作已完成。', 'changes': []}
         if name == 'tests':
@@ -129,13 +98,6 @@ class HumanEvalLab:
             values['program'] = asdict(artifacts[-1])
             public = {'summary': '代码候选已生成。',
                       'changes': [{'field': '生成的代码', 'after': program}]}
-        elif name == 'reflect':
-            reflection = self.generator.self_reflection(
-                self.get(request['program'], 'program'), self.get(request['feedback'], 'feedback'), model)
-            artifacts.append(self.put(reflection, 'reflection'))
-            values['reflection'] = asdict(artifacts[-1])
-            public = {'summary': '反思已生成，将用于下一次代码生成。',
-                      'changes': [{'field': '反思内容', 'after': reflection}]}
         elif name == 'execute':
             result = self.executor.execute(self.get(request['program'], 'program'), self.get(request['tests'], 'tests'))
             # Keep the failure trace bounded before using it as a model input.
