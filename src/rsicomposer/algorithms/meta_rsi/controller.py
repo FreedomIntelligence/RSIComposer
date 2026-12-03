@@ -91,6 +91,30 @@ def _hash(prefix, value):
                                               separators=(',', ':')).encode()).hexdigest()[:24]
 
 
+PHASE_REASONS = {
+    'seed': 'Seed the initial candidate',
+    'baseline': 'Measure the initial candidate on validation as the baseline',
+    'diagnose': "Diagnose the incumbent's validation errors to choose the next operator",
+    'prepare': 'Prepare the brief for authoring the next proposal',
+    'gate_authored': 'Check the authored proposal before it is proposed',
+    'propose': 'Propose a candidate from the incumbent',
+    'screen': 'Screen proposal variants on the search split',
+    'prune': 'Replay the exemplar pruning before a compact Harness proposal',
+    'search': 'Screen the new candidate on the search split',
+    'validation': 'Measure the candidate on validation to decide whether it replaces the incumbent',
+    'snapshot': 'Snapshot the incumbent so Controller trials start from the same state',
+    'build_trial': 'Build a Controller variant for a matched meta trial',
+    'run_trial': 'Run a Controller variant in a nested run on independent development data',
+    'build_adoption': 'Build the Controller version that won its meta trial',
+    'adopt': 'Ask the Host to adopt the tested Controller version',
+    'admit_model': 'Ask the Host to admit trained weights so the decision model can act with them',
+    'retire_model': 'Retire admitted weights that no later decision can use',
+    'confirm_release': 'Ask the Lab to confirm the facts of the release claim',
+    'term_release': 'Release the incumbent for this term',
+    'select': 'Select the incumbent as the final candidate',
+}
+
+
 class MetaRSIController:
     def __init__(self, context, config):
         validate_config(config)
@@ -148,16 +172,22 @@ class MetaRSIController:
                 validate_inputs(state['trial_inputs'])
         self.s = deepcopy(state)
 
-    def _send(self, phase, name, **args):
+    def _send(self, phase, name, why=None, **args):
+        """Issue one call. `why` is the reason the Decision states (shown to the Host and the monitor);
+        without one the phase's standing reason is used."""
         call = (OperationCall(name, args, call_id=self.s['trial_seed_call_id'])
                 if self.targets and phase == 'seed' else OperationCall(name, args))
         self.s['pending'] = {'id': call.call_id, 'phase': phase, 'name': name, 'args': args}
         if self.campaign and name.startswith('math.') and name != 'math.snapshot':
             self.s['pending']['issued_at'] = monotonic()
-        return Decision.invoke(call)
+        return Decision.invoke(call, reason=why or PHASE_REASONS.get(phase, 'MetaRSI ' + phase))
 
-    def _eval(self, phase, candidate, split):
-        return self._send(phase, 'math.evaluate', candidate_id=candidate, split=split, indices=None)
+    def _eval(self, phase, candidate, split, why=None):
+        return self._send(phase, 'math.evaluate', why, candidate_id=candidate, split=split, indices=None)
+
+    def _incumbent_text(self):
+        score = self.s.get('scores', {}).get(self.s.get('current'))
+        return 'the incumbent' if score is None else f'the incumbent (validation {score:.3f})'
 
     def _context_rows(self, window):
         try:
@@ -217,12 +247,19 @@ class MetaRSIController:
         prompt = self.s['candidate_data'][request['parent']].get('prompt')
         if (request['operator'] != 'harness' or request['profile'] != 'compact' or prompt is None
                 or not prompt['adapter'] or not prompt['harness']['exemplars']):
-            return self._send('propose', 'math.propose', **request)
+            return self._send('propose', 'math.propose', self._propose_reason(request), **request)
         harness = {key: value for key, value in prompt['harness'].items() if key != 'revision'}
         harness.update(exemplars=harness['exemplars'][:-1], few_shot=len(harness['exemplars']) > 1)
         self.s['prune'] = {'request': request, 'removed_exemplar': prompt['harness']['exemplars'][-1],
                            'tolerance': prompt['replay_tolerance'], 'child': None, 'before': None}
-        return self._send('prune', 'math.register', candidate={'parent': request['parent'], 'harness': harness})
+        return self._send('prune', 'math.register', f"Round {request['round']}: register the incumbent's Harness without "
+                          'its last exemplar, to replay the pruning before proposing it',
+                          candidate={'parent': request['parent'], 'harness': harness})
+
+    def _propose_reason(self, request):
+        basis = self.s.get('diagnoses', {}).get(request['parent'], {}).get('basis')
+        return (f"Round {request['round']}: try the {request['operator']} operator ({request['profile']}) on "
+                f"{self._incumbent_text()}" + (f'; diagnosis: {basis}' if basis else ''))
 
     def _pruned(self, pending, payload):
         from .aime import metrics
@@ -231,7 +268,7 @@ class MetaRSIController:
             if payload['parent'] != job['request']['parent'] or payload['published'] is not True:
                 raise ValueError('The Lab did not publish the pruned child of the requested parent')
             job['child'] = payload['candidate_id']
-            return self._eval('prune', job['request']['parent'], 'search')
+            return self._eval('prune', job['request']['parent'], 'search', 'Exemplar replay: score the parent on the whole search split')
         args = pending['args']
         if args['candidate_id'] != payload['candidate_id'] or args['split'] != 'search' or payload.get('indices'):
             raise ValueError('Exemplar replay evaluation does not match its request')
@@ -240,14 +277,16 @@ class MetaRSIController:
                         payload['execution_metrics']['truncated'], payload['prompt_overlength'])
         if job['before'] is None:
             job['before'] = value
-            return self._eval('prune', job['child'], 'search')
+            return self._eval('prune', job['child'], 'search', 'Exemplar replay: score the pruned child on the whole search split')
         before, after = job['before'], value
         accepted = (after['accuracy'] + job['tolerance'] >= before['accuracy']
                     and after['invalid_format'] <= before['invalid_format']
                     and after['truncated'] <= before['truncated'])
         self.s['screened'][job['child']] = self._point(SimpleNamespace(data=payload), job['child'])
         self.s['prune'] = None
-        return self._send('propose', 'math.propose', **job['request'], replay={
+        why = (self._propose_reason(job['request']) + f"; exemplar replay {'kept' if accepted else 'rejected'} the pruning "
+               f"(search {before['accuracy']:.3f} -> {after['accuracy']:.3f})")
+        return self._send('propose', 'math.propose', why, **job['request'], replay={
             'removed_exemplar': job['removed_exemplar'], 'before': before, 'after': after, 'accepted': accepted})
 
     def _point(self, receipt, candidate):
@@ -320,7 +359,9 @@ class MetaRSIController:
         arm = pair['arms'][pair['i']]
         version_id = _hash('meta-trial-', [pair['target'], pair['i'], arm, pair['snapshot']])
         pair['version_id'] = version_id
+        arm_text = 'baseline arm' if pair['i'] == 0 else f"challenger arm {pair['change']}"
         return self._send('build_trial', 'reflect.build_candidate',
+                          f"Meta trial on {pair['target']}: build the {arm_text} ({pair['i'] + 1} of 2)",
                           version={'version_id': version_id, 'config': {'name': NAME, 'config': arm}})
 
     def _start_trial(self, pair):
@@ -330,7 +371,9 @@ class MetaRSIController:
             lab['base_model'] = str(Path(lab['base_model']).expanduser().resolve())
         lab['initial_snapshot'] = pair['snapshot']
         pair['started'] = monotonic()
-        return self._send('run_trial', 'reflect.start', candidate_ref=pair['ref'],
+        return self._send('run_trial', 'reflect.start',
+                          f"Meta trial on {pair['target']}: run arm {pair['i'] + 1} of 2 in a nested run on independent "
+                          'development data', candidate_ref=pair['ref'],
                           objective='Evaluate a fixed-budget MetaRSI Controller on independent development data',
                           budget=self.config['trial_budget'], labs={'math': {'name': NAME, 'config': lab}})
 
@@ -365,8 +408,10 @@ class MetaRSIController:
         handoff = self.state()
         handoff['active_version'] = ident
         handoff['meta'][-1]['decision'] = 'adopted'
-        return self._send('build_adoption', 'reflect.build_candidate', version={
-            'version_id': ident, 'config': {'name': NAME, 'config': config}, 'policy_state': handoff})
+        return self._send('build_adoption', 'reflect.build_candidate',
+                          f"Meta trial on {pair['target']}: the challenger {pair['change']} gained "
+                          f"{b['delta'] - a['delta']:.3f} more than the baseline arm (margin {self.margin}); build it for adoption",
+                          version={'version_id': ident, 'config': {'name': NAME, 'config': config}, 'policy_state': handoff})
 
     def _consume(self, pending, receipt):
         phase, args, payload, s = pending['phase'], pending['args'], receipt.data, self.s
@@ -445,15 +490,20 @@ class MetaRSIController:
                 if candidate in s['screened']:
                     # Measured on the whole search split while the proposal was screened: no second evaluation.
                     row['search_score'] = s['screened'][candidate]
-                    return self._eval('validation', candidate, 'validation')
-                return self._eval('search', candidate, 'search')
+                    return self._eval('validation', candidate, 'validation',
+                                      f"Already screened on the whole search split ({row['search_score']:.3f}); "
+                                      'measure it on validation to decide whether it replaces the incumbent')
+                return self._eval('search', candidate, 'search', f"Screen the round {args['round']} {args['operator']} "
+                                  'candidate on the search split')
             s['phase'] = 'advance'
         elif phase == 'prune':
             return self._pruned(pending, payload)
         elif phase == 'search':
             row = s['attempts'][-1]
             row['search_score'] = self._point(receipt, row['candidate'])
-            return self._eval('validation', row['candidate'], 'validation')
+            return self._eval('validation', row['candidate'], 'validation',
+                              f"Search score {row['search_score']:.3f}; measure it on validation to decide whether "
+                              'it replaces the incumbent')
         elif phase == 'validation':
             row = s['attempts'][-1]
             ident = row['candidate']
@@ -471,7 +521,10 @@ class MetaRSIController:
             if row['selected']:
                 s.update(current=ident, available=s['candidate_data'][ident]['available'])
                 if self.campaign:
-                    return self._send('diagnose', 'math.diagnose', candidate=ident, split='validation')
+                    return self._send('diagnose', 'math.diagnose',
+                                      f"Selected the round {row.get('round', s['spent'])} candidate (validation {score:.3f}, "
+                                      f"{score - incumbent:+.3f}); diagnose it for the next proposal",
+                                      candidate=ident, split='validation')
             s['phase'] = 'advance'
         elif phase == 'snapshot':
             s['snapshot'] = payload['snapshot']
@@ -566,7 +619,8 @@ class MetaRSIController:
     def _advance_campaign(self, window):
         s, term = self.s, self.s['term']
         if self.campaign['track'] == 'reference':
-            return self._send('term_release', 'math.select', candidate=s['current'])
+            return self._send('term_release', 'math.select', 'Reference track: release ' + self._incumbent_text(),
+                              candidate=s['current'])
         if term['stage'] == 'cross_term':
             action = self._campaign_trial([x for x in self.targets if x in CROSS_TERM_TARGETS])
             if action is not None:
@@ -580,7 +634,9 @@ class MetaRSIController:
                 return action
         operator = self._pick(self._context_rows(window)) if used < self.max_steps else None
         if operator is None:
-            return self._send('term_release', 'math.select', candidate=s['current'])
+            spent = 'operator budget spent' if used >= self.max_steps else 'no eligible operator left'
+            return self._send('term_release', 'math.select', f"Term {term['index']}: {spent}; release "
+                              + self._incumbent_text(), candidate=s['current'])
         s['cycle'].append(operator)
         s['spent'] += 1
         return self._propose(parent=s['current'], operator=operator, round=self.round_offset + s['spent'],
@@ -630,7 +686,9 @@ class MetaRSIController:
             s['meta_index'] += 1
         operator = self._pick(self._context_rows(window)) if s['spent'] < self.max_steps else None
         if operator is None:
-            return self._send('select', 'math.select', candidate=s['current'])
+            spent = 'operator budget spent' if s['spent'] >= self.max_steps else 'no eligible operator left'
+            return self._send('select', 'math.select', f'{spent.capitalize()}; select ' + self._incumbent_text(),
+                              candidate=s['current'])
         s['cycle'].append(operator)
         s['spent'] += 1
         return self._propose(parent=s['current'], operator=operator, round=s['spent'],
