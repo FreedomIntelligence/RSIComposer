@@ -45,7 +45,7 @@ def validate_config(config):
 
 
 class CodingSearchLab:
-    """Method-owned proposal/selection rules; tasks and grading stay in CodingLab."""
+    """Candidate registry, budgets and trace access for a search; tasks and grading stay in CodingLab."""
     validate_config = staticmethod(validate_config)
 
     def __init__(self, context, config):

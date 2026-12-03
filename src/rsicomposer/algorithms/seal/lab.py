@@ -77,13 +77,13 @@ def squad_scores(prediction, gold):
     return {'exact_match': float(p == g), 'f1': f1}
 
 
-def select_edits(rows):
-    selected = {}
+def top_edits(rows, top_k):
+    """Each document's top_k self-edits by reward; equal rewards keep generation order."""
+    documents = {}
     for row in rows:
-        prior = selected.get(row['doc_index'])
-        if prior is None or row['adapter_mean'] > prior['adapter_mean']:
-            selected[row['doc_index']] = row
-    return list(selected.values())
+        documents.setdefault(row['doc_index'], []).append(row)
+    return [row for edits in documents.values()
+            for row in sorted(edits, key=lambda edit: -edit['adapter_mean'])[:top_k]]
 
 
 def validate_config(config):
@@ -113,7 +113,7 @@ class SEALLab(WeightTrainingLab):
     fields = {'evaluate': {'dataset': 'string', 'split': 'string'},
               'generate': {'dataset': 'string', 'samples_per_prompt': 'integer',
                            'temperature': 'number', 'condition': 'string'},
-              'adapt': {'dataset': 'string'}, 'select': {'dataset': 'string'},
+              'adapt': {'dataset': 'string'}, 'filter': {'dataset': 'string', 'top_k': 'integer'},
               'train': {'dataset': 'string'}}
 
     def __init__(self, context, config, *, scorer=None, scorer_name=None, **kwargs):
@@ -226,16 +226,16 @@ class SEALLab(WeightTrainingLab):
             self.root / f'round-{args["round"]}' / 'adaptation-workers', seed_offset=args['round'])
         return {**self.write('adapt', args['round'], self._score_adaptations(rows, responses, repeats)), 'scorer': self.scorer_name}
 
-    def _select(self, args):
+    def _filter(self, args):
         rows = self.preceding(args['dataset'], 'adapt', args['round'])
-        # Stable top-1, including zero-reward ties, matches upstream top-k.
+        # The Controller sets top_k. The ranking is stable and keeps zero-reward ties, as upstream top-k does.
         accepted = [{'prompt': r['prompt'], 'completion': r['completion'],
                      'doc_index': r['doc_index'], 'candidate': r['candidate'], 'reward': r['adapter_mean']}
-                    for r in select_edits(rows) if r['completion'].strip()]
-        return self.write('select', args['round'], accepted)
+                    for r in top_edits(rows, args['top_k']) if r['completion'].strip()]
+        return self.write('filter', args['round'], accepted)
 
     def _train(self, args):
-        rows = self.preceding(args['dataset'], 'select', args['round'])
+        rows = self.preceding(args['dataset'], 'filter', args['round'])
         return self.train_checkpoint(args, rows)
 
     def _evaluate(self, args):

@@ -6,6 +6,6 @@ def register(registry):
     from rsicomposer.algorithms.seal.lab import SEALLab, validate_config
     factory = SEALController.from_context
     registry.register_method('seal', MethodDefinition.from_factories(
-        controller=factory, labs={'seal': SEALLab}, version='2',
+        controller=factory, labs={'seal': SEALLab}, version='3',
         validate_controller=SEALController.validate_config,
         validate_labs={'seal': validate_config}))

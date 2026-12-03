@@ -374,7 +374,7 @@ class StarLab(MathLab):
             metrics = {key: receipt[key] for key in (
                 "optimizer_steps", "text_tensors_changed", "completion_loss_first",
                 "completion_loss_last", "train_rows", "dropped_overlength")}
-            return f"第 {number} 轮完成 {steps} 次更新", {
+            return f"Round {number}: {steps} optimizer steps", {
                 "model": model, "checkpoint": str(checkpoint), "training_metrics": metrics}
 
     def _select(self, request):

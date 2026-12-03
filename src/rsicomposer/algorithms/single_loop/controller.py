@@ -8,8 +8,9 @@ from rsicomposer.api import Decision, ExecutionStatus, OperationCall, config_jso
 class SingleLoopController:
     """Repeat one Lab iteration, observing its receipt before the next call.
 
-    The Lab owns the configured experiment pipeline (for example generate/filter/train/evaluate).
-    This controller is a scheduling template, not an implementation of ReST or RL.
+    It only repeats the configured operation with the configured arguments and decides
+    nothing from the receipts, so it suits a fixed measurement. A method that proposes,
+    filters or selects needs a Controller that makes those choices.
     """
     def __init__(self, operation, *, iterations=1, arguments=None, stop_on_failure=True):
         SingleLoopController.validate_config(dict(

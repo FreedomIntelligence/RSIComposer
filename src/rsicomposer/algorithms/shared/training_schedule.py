@@ -81,7 +81,7 @@ class TrainingScheduleController:
         if config.get(cls.option, cls.default_width) < cls.minimum_width:
             raise ValueError(f'{cls.method} requires {cls.option} >= {cls.minimum_width}')
 
-    def _call(self):
+    def _arguments(self):
         args = {'round': self.round}
         if self.phase == 'evaluate':
             args.update(model=self.current_model, dataset=self.eval_data, split='dev', baseline=self.round == 0)
@@ -99,7 +99,10 @@ class TrainingScheduleController:
                         temperature=self.temperature, condition='none')
         else:
             args.update(model=self.current_model, dataset=self.artifact)
-        return OperationCall(f'{self.lab}.{self.phase}', args)
+        return args
+
+    def _call(self):
+        return OperationCall(f'{self.lab}.{self.phase}', self._arguments())
 
     def required_profiles(self):
         return {self.lab: ('reference-weight-training/v1' if self.requires_reference else 'round-weight-training/v1')}
