@@ -11,12 +11,6 @@ from rsicomposer.registry import Registry
 ALGORITHMS = Path(__file__).resolve().parents[1] / 'src' / 'rsicomposer' / 'algorithms'
 PRESETS = {'funsearch': 'funsearch/configs/evolution.json', 'gepa': 'gepa/configs/aime.toml',
            'opro': 'opro/configs/evolution.json', 'star': 'star/configs/gsm8k.json'}
-# Methods without validators yet, with the reason.
-UNVALIDATED = {
-    'promptpg': 'its validators are added separately',
-    'reflexion': 'its validators are added separately',
-}
-
 
 def preset(method, path=None):
     path = path or ALGORITHMS / PRESETS[method]
@@ -106,10 +100,7 @@ class MethodValidatorTest(unittest.TestCase):
 
     def test_every_builtin_method_validates_controller_and_labs(self):
         methods = _Recorder().methods
-        self.assertLessEqual(UNVALIDATED.keys(), methods.keys())
         for name, definition in methods.items():
-            if name in UNVALIDATED:
-                continue
             with self.subTest(method=name):
                 bound = bound_validators(definition)
                 self.assertTrue(bound, 'the method factory binds no from_factories definition')
