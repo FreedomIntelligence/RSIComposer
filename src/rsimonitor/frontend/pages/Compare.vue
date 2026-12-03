@@ -1,57 +1,108 @@
 <template>
-  <header class="page-head"><h1>{{ t('对比') }}</h1></header>
-  <div class="chips">
-    <button v-for="row in store.runs" :key="row.run_id" type="button" class="chip" :class="{active: store.compareIds.includes(row.run_id)}"
-      :aria-pressed="store.compareIds.includes(row.run_id)" @click="toggleCompare(row.run_id, !store.compareIds.includes(row.run_id))">{{ runLabel(row) }}</button>
+  <div class="head">
+    <h1>{{ t('对比') }}</h1>
+    <p class="sub">{{ t('在左侧勾选 2–6 个实验。颜色跟随实验，不随排序变化。') }}</p>
   </div>
-  <div v-if="metricKeys.length" class="toolbar">
-    <ChoiceSelect v-model="metric" :label="t('指标')" :options="metricOptions" show-label />
-    <ChoiceSelect v-if="splits.length > 1" v-model="split" :label="t('数据划分')" :options="splitOptions" show-label />
-    <ChoiceSelect v-model="axis" :label="t('横轴')" :options="axisOptions" show-label />
-  </div>
-  <section v-if="sets.length" class="section">
-    <SeriesChart :key="metric + axis + split" :title="definition(metric).label || metric" :value="best" :sets="sets"
-      :definition="definition(metric)" :axis-label="t(AXIS_LABELS[axis])" />
-  </section>
-  <DataTable :headers="[t('实验'), t('评测'), definition(metric).label || metric || t('指标')]" :numeric="[2]" :rows="table"
-    :empty="t(store.compareIds.length ? '所选实验没有可对比的评测' : '选择上方的实验开始对比')" />
+  <p v-if="views.length < 2" class="empty card pad">{{ t('至少勾选两个实验才能对比') }}</p>
+  <template v-else>
+    <section class="card">
+      <header><h2>{{ t('概况') }}</h2></header>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>{{ t('实验') }}</th><th>{{ t('状态') }}</th><th>{{ t('方法') }}</th><th class="r">{{ t('决策步') }}</th><th class="r">{{ t('操作 / 失败') }}</th>
+            <th class="r">{{ t('首次') }}</th><th class="r">{{ t('最好') }}</th><th class="r">{{ t('封存集终评') }}</th><th class="r">{{ t('运行时长') }}</th></tr></thead>
+          <tbody>
+            <tr v-for="item in views" :key="item.id">
+              <td><i class="swatch" :style="{background: item.color}"></i><button type="button" class="link" @click="selectRun(item.id)">{{ item.view.snap.experiment_name || item.id }}</button>
+                <span v-if="item.view.snap.simulated" class="flag tiny">mock</span></td>
+              <td><StatusPill :status="item.view.snap.status" /></td>
+              <td class="mono">{{ item.view.snap.config?.method || '—' }}</td>
+              <td class="r num">{{ item.view.budget.steps.used }}{{ item.view.budget.steps.limit ? ' / ' + item.view.budget.steps.limit : '' }}</td>
+              <td class="r num">{{ item.view.ops.length }} / <span :class="{bad: item.view.failed}">{{ item.view.failed }}</span></td>
+              <td class="r num">{{ score(item, item.summary.first) }}</td>
+              <td class="r num strong">{{ score(item, item.summary.best) }}</td>
+              <td class="r num">{{ item.summary.sealed.length ? item.summary.sealed.map(ev => score(item, ev)).join(' / ') : '—' }}</td>
+              <td class="r num">{{ duration(item.view.snap.workflow?.elapsed_seconds) }}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="foot-note">{{ t('“首次 / 最好”取各实验选择所用的 split（有验证集时用验证集）上的主指标；主指标或 split 不同时不能直接比较。') }}</p>
+    </section>
+    <section class="card">
+      <header><h2>{{ t('主指标走势') }}</h2><span class="note">{{ primaryNote }}</span></header>
+      <div class="body">
+        <LineChart v-if="primarySeries.some(s => s.points.length)" :series="primarySeries" :height="260" :y-format="metricFormat(primaryName)"
+          integer-x :x-format="x => '#' + x" :x-title="x => t('第 {p0} 次评测', {p0: x})" :x-label="t('评测序号')" :label="t('主指标走势')" />
+        <p v-else class="empty">{{ t('所选实验还没有可比较的评测') }}</p>
+      </div>
+    </section>
+    <section class="card">
+      <header><h2>{{ t('任意指标') }}</h2><span class="space"></span>
+        <select id="compare-metric" v-model="metric" :aria-label="t('选择指标')">
+          <option v-for="name in sharedMetrics" :key="name" :value="name">{{ name }}</option>
+        </select>
+      </header>
+      <div class="body">
+        <LineChart v-if="metric && metricSeries.some(s => s.points.length)" :series="metricSeries" :height="240" :y-format="metricFormat(metric)"
+          :x-title="x => t('第 {p0} 步', {p0: x})" :x-label="t('上报步数（无步数时为观测序号）')" :label="metric" />
+        <p v-else class="empty">{{ t('所选实验没有共同上报的指标') }}</p>
+      </div>
+    </section>
+  </template>
 </template>
 <script setup>
-import {computed, ref, watchEffect} from 'vue';
-import ChoiceSelect from '../components/ChoiceSelect.vue';
-import DataTable from '../components/DataTable.vue';
-import SeriesChart from '../components/SeriesChart.vue';
-import {store, compared, toggleCompare} from '../app/store.js';
+import {computed, ref, watch} from 'vue';
+import LineChart from '../components/LineChart.vue';
+import StatusPill from '../components/StatusPill.vue';
 import {t} from '../app/i18n.js';
-import {runLabel, evaluationRows, evaluationMetricKeys, metricDefinition, formatMetric, primaryMetric, splitsOf, stageLabel,
-  UNLABELLED} from '../app/insight.js';
-const ALL = '\u0000all', AXIS_LABELS = {index: '评测次序', round: '轮次', elapsed_seconds: '运行时间 / 秒'};
-const metric = ref(''), split = ref(ALL), axis = ref('index');
-const runs = computed(() => store.compareIds.map(id => compared.value.get(id)).filter(Boolean));
-const metricKeys = computed(() => evaluationMetricKeys(runs.value));
-const splits = computed(() => splitsOf(runs.value));
-// Units and labels come from the first compared run that declares the metric.
-const definition = key => metricDefinition(runs.value.find(run => run.metric_definitions?.[key]) || runs.value[0], key);
-const metricOptions = computed(() => metricKeys.value.map(value => ({value, label: definition(value).label || value})));
-const splitOptions = computed(() => [{value: ALL, label: t('全部')}, ...splits.value.map(value => ({value, label: value || t('未标注')}))]);
-const axisOptions = computed(() => Object.entries(AXIS_LABELS).map(([value, label]) => ({value, label: t(label)})));
-watchEffect(() => {
-  if (!metricKeys.value.includes(metric.value)) metric.value = runs.value.map(primaryMetric).find(Boolean) || metricKeys.value[0] || '';
-  if (split.value !== ALL && !splits.value.includes(split.value)) split.value = ALL;
+import {duration, metricFormat, metricText, splitName} from '../app/format.js';
+import {derive, metricGroups, resultSummary, selectionSplit} from '../app/model.js';
+import {compared, selectRun, store} from '../app/store.js';
+const COLORS = ['var(--s1)', 'var(--s2)', 'var(--s3)', 'var(--s4)', 'var(--s5)', 'var(--s6)'];
+const views = computed(() => store.compareIds.map((id, i) => {
+  const snap = compared.value.get(id);
+  if (!snap) return null;
+  const view = derive(snap), split = selectionSplit(view);
+  return {id, view, split, color: COLORS[i], summary: resultSummary(view, split)};
+}).filter(Boolean));
+const primaryName = computed(() => views.value[0]?.view.primary.name);
+const primaryNote = computed(() => {
+  const names = new Set(views.value.map(item => item.view.primary.name)), splits = new Set(views.value.map(item => item.split));
+  return names.size > 1 || splits.size > 1 ? t('注意：主指标或 split 不一致（{p0}）', {p0: views.value.map(item => `${item.view.primary.name}@${splitName(item.split)}`).join('，')})
+    : `${primaryName.value} · ${splitName([...splits][0])}`;
 });
-const selected = run => evaluationRows(run).filter(row => typeof row.flat[metric.value] === 'number'
-  && (split.value === ALL || (typeof row.split === 'string' ? row.split : UNLABELLED) === split.value));
-const sets = computed(() => runs.value.map(run => ({name: runLabel(run), points: selected(run)
-  .map((row, index) => ({x: axis.value === 'index' ? index + 1 : row[axis.value], y: row.flat[metric.value]}))
-  .filter(point => Number.isFinite(point.x)).sort((a, b) => a.x - b.x)})).filter(set => set.points.length));
-const best = computed(() => {
-  const values = sets.value.flatMap(set => set.points.map(point => point.y));
-  if (!values.length) return '';
-  return formatMetric(definition(metric.value).direction === 'lower' ? Math.min(...values) : Math.max(...values), definition(metric.value));
+const score = (item, ev) => ev && Number.isFinite(ev.value) ? metricText(item.view.primary.name, ev.value) : '—';
+const label = item => item.view.snap.experiment_name || item.id;
+const primarySeries = computed(() => views.value.map(item => ({key: item.id, label: label(item), color: item.color,
+  points: item.view.evals.filter(ev => !ev.sealed && ev.split === item.split && Number.isFinite(ev.value)).map((ev, i) => ({x: i + 1, y: ev.value}))})));
+const groupsOf = computed(() => views.value.map(item => metricGroups(item.view.snap)));
+const sharedMetrics = computed(() => {
+  const [first, ...rest] = groupsOf.value;
+  return first ? [...first.keys()].filter(name => rest.every(group => group.has(name))).sort() : [];
 });
-const table = computed(() => runs.value.flatMap(run => selected(run).map((row, index) => [runLabel(run),
-  row.label || row.protocol || stageLabel(run, row.call_id || row.decision_id) || `#${index + 1}`, formatMetric(row.flat[metric.value], definition(metric.value))])));
+const metric = ref('');
+watch(sharedMetrics, names => { if (!names.includes(metric.value)) metric.value = names[0] || ''; }, {immediate: true});
+const metricSeries = computed(() => views.value.map((item, i) => {
+  const points = groupsOf.value[i].get(metric.value) || [];
+  const stepped = points.some(p => Number.isFinite(p.step));
+  return {key: item.id, label: label(item), color: item.color,
+    points: points.map((p, k) => ({x: stepped ? p.step : k + 1, y: p.value})).filter(p => Number.isFinite(p.x))};
+}));
 </script>
 <style scoped>
-.toolbar :deep(.choice-select) { flex: 1 1 10rem; max-width: 17rem; }
+.head h1 { font-size: 20px; font-weight: 600; margin: 0; }
+.sub { color: var(--ink-2); font-size: 13px; margin: 3px 0 0; }
+.pad { padding: 16px; }
+.table-wrap { overflow-x: auto; }
+table { border-collapse: collapse; width: 100%; }
+th, td { padding: 8px 12px; border-bottom: 1px solid var(--line); font-size: 13px; text-align: left; white-space: nowrap; }
+th { font-weight: 500; font-size: 12px; color: var(--ink-3); }
+.r { text-align: right; }
+.swatch { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 8px; vertical-align: middle; }
+.link { color: var(--ink); font-weight: 500; text-decoration: underline; text-decoration-color: var(--line-strong); text-underline-offset: 3px; }
+.tiny { font-size: 11px; padding: 0 5px; margin-left: 6px; }
+.strong { font-weight: 600; }
+.foot-note { margin: 0; padding: 8px 14px 12px; font-size: 12px; color: var(--ink-3); }
+select { padding: 4px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); font: 12px var(--mono); max-width: 100%; }
 </style>

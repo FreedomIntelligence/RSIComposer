@@ -16,5 +16,5 @@ prune tools
 prune .local
 global-exclude __pycache__ *.py[cod] .DS_Store
 
-recursive-include src/rsimonitor/frontend *.vue *.js *.mjs *.json *.json5 *.css
+recursive-include src/rsimonitor/frontend *.vue *.js *.mjs *.json *.css
 prune src/rsimonitor/frontend/node_modules

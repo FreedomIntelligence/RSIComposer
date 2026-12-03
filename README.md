@@ -55,7 +55,7 @@ rsicomposer run --plugin src/rsicomposer/labs/_template --plugin src/rsicomposer
   --config src/rsicomposer/algorithms/_template/configs/run.json --data-dir runs/gpu-quickstart
 ```
 
-**Inspect runs in RSIMonitor.** Start the optional read-only web dashboard to view decision graphs, metrics, samples, and logs:
+**Inspect runs in RSIMonitor.** Start the optional read-only web dashboard to watch a run (budget, quality, Controller / Host / Lab activity, receipts, metrics and logs) and compare runs:
 
 ```sh
 python -m pip install ./src/rsimonitor

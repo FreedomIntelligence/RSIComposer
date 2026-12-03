@@ -22,9 +22,10 @@ python -m pip install ./src/rsimonitor
 rsimonitor --runs-dir runs
 ```
 
-Open `http://127.0.0.1:8765/` and select a run. The dashboard shows the decision
-graph, metrics, samples, logs, and experiment comparisons in English and Chinese.
-Search and filter the experiment list, or select multiple runs for comparison.
+Open `http://127.0.0.1:8765/` and select a run. The dashboard is built for watching a
+running experiment and, second, for comparing runs; it is available in English and
+Chinese, in light and dark themes. Search the run list on the left, and tick runs there
+to compare them.
 Give each experiment a distinct output directory, for example
 `rsicomposer run --config config.json --data-dir runs/experiment-002 --experiment-name 'Experiment 002'`.
 Point `--runs-dir` at the common parent of these directories. `rsicomposer run` publishes `monitor.json`;
@@ -39,13 +40,44 @@ For application-level integrations, `app.runner.add_observer(observer)` accepts 
 step after the execution transaction commits; observation failures warn without replaying work.
 The bundled decision endpoint also provides `observed_decisions()` as a detached ledger view.
 
+## Dashboard
+
+Each run has three views. The run list on the left puts live runs first and shows each
+run's method, last update and a sparkline of its primary metric.
+
+- **Board.** A status strip shows decision steps used against the limit, operations and
+  failures, evaluation receipts, model calls against the limit, elapsed time, and the
+  operation running now with its own timer. A warning appears when a live run has
+  published nothing for ten minutes, when the run is simulated, and when monitoring is
+  degraded. Below it:
+  - *Quality* plots the primary metric of every evaluation receipt, one line per split.
+    The result card lists the first, best and latest scores on the selection split (dev
+    when present) and, separately, the sealed final evaluations that the Host runs after
+    the Controller finishes.
+  - *Execution lanes* draw one lane for Controller decisions, one for the Host
+    (capabilities such as `host.adopt_controller` and sealed evaluations) and one per Lab,
+    by order or by time. A faint decision tick means the Controller gave no reason.
+  - *Versions* appears when the method reports versions (see below).
+  - *Operations* lists every operation, newest first, filterable by Lab, evaluations or
+    failures. Selecting one opens its receipt: the Controller decision and reason, the
+    call's public arguments, the Lab's receipt summary or error, metrics, method events,
+    samples, artifacts and log lines.
+- **Metrics.** Every reported scalar, grouped by the prefix before the last `/`, with one
+  line per reported `series`. The x axis is the reported step, observation order or elapsed
+  time; an EMA can be overlaid on the raw line.
+- **Logs.** The run log, filterable by level, source and text, with links to the
+  operation each line belongs to.
+
+**Compare** overlays the primary metric of up to six runs on their selection split, lists
+their budgets, first, best and sealed scores, and overlays any metric they share. The
+selection is part of the URL (`?compare=a,b#compare`).
+
 ## Version lineage
 
-Trajectory shows the version graph when a method reports parent links, a candidate
-list when it reports versions without links, and the operation view for other runs.
-Versions can have multiple parents. The monitor never infers ancestry from the order
-of evaluations or changes in scores. A method can opt in from its Controller:
-
+The board lists versions when a method reports them, with parent links only as reported,
+and rings the evaluation points of selected or applied versions in the quality chart.
+The monitor never infers ancestry from the order of evaluations or changes in scores.
+A method can opt in from its Controller:
 ```python
 from rsicomposer.api import report_version, report_version_evaluation, report_version_selection
 
@@ -79,9 +111,9 @@ emit_observation('my_method.prompt', event_id, subject=candidate_id,
 Probes declare `decision`, `quality` or `execution`, the public fields they
 accept, and a view (`timeline`, `lineage`, `table`, `series`, or `diff`). Use a
 candidate or attempt as the `subject` and explicit links for `derived_from`,
-`evidence`, `evaluates` and other method relationships. Views only draw parent
-edges between reported parents. A `diff` probe with `content=True` can publish
-public component text; the loopback viewer compares it with the recorded parents.
+`evidence`, `evaluates` and other method relationships. The board lists a method's
+events under the operation they belong to (same `call_id`). A `diff` probe with
+`content=True` can publish public component text, served by the version endpoint below.
 Display text should be free of private inputs and credentials. The viewer never
 opens private artifacts or model logs.
 
@@ -92,40 +124,15 @@ inputs. The snapshot keeps a recent event window; the event log remains paged.
 
 ## Metrics and probes
 
-The overview plots validation receipts as an evaluation trend. Receipts form one
-series per benchmark, metric, evaluation protocol and model, and a series appears
-once it has at least three receipts. It is plotted by recorded round when its
-rounds strictly increase, and by evaluation order otherwise. A selector switches
-between series, and the plotted points are also available as a table. Held-out
-and selected-version results are shown beside the trend, with the initial and
-selected versions listed separately.
+The quality chart uses evaluation receipts: the Lab's declared primary metric, or
+`accuracy`, from each completed evaluation, split by the split it reports. Sealed final
+evaluations are shown apart from the trend. Scalars reported any other way appear in the
+Metrics view. A metric whose name contains `accuracy`, `ratio` or `pass@` and whose value
+lies in [0, 1] is displayed as a percentage.
 
-To report the incumbent, emit `observe({"incumbent/search/accuracy": score}, step=version_step)`
-using `incumbent/<split>/<metric>`. Report step 0 for the initial version and
-emit a later point only when a measured candidate takes effect. The incumbent
-series is plotted in version order.
-
-The metrics workspace ports native chart components from
-[SwanLab-Dashboard](https://github.com/SwanHubX/SwanLab-Dashboard). Sources live in
-`src/rsimonitor/frontend/swanboard/`, with revision and license attribution in code.
-Search, namespace groups, pin/hide, smoothing, linked legends and zoom
-run directly inside RSIMonitor. Data subscriptions use RSIComposer observations. No
-SwanLab account, SDK, separate dashboard service or iframe is required. The data
-adapter currently supports scalar metrics; media observations are not wired yet.
-Layouts are browser-local and do not modify experiment artifacts.
-
-Use **Add chart** to choose one or more Y metrics and an X axis (observation order,
-reported step, elapsed/record time, or another metric). Each card's **Settings**
-button opens the chart dialog for data, axes and smoothing: title, group,
-axis labels, linear/log scales, optional bounds, Time Weighted EMA, Running Average
-or Gaussian Smoothing. Smoothing parameters and the raw-curve overlay are saved
-independently for each chart and also apply when zoomed. The workspace toolbar
-manages chart creation/removal; axis and smoothing controls live inside each chart.
-Custom X metrics first match values from the same observation. For separate log
-calls, record X before Y; alignment uses either the same step or the most recent X,
-within the same run and operation. Unmatched points are omitted. Log
-axes omit nonpositive points. **Manage charts** removes panels or restores removed
-automatic panels; these changes only affect the current browser's layout.
+To chart the incumbent, emit `observe({"incumbent/search/accuracy": score}, step=version_step)`
+using `incumbent/<split>/<metric>`. Report step 0 for the initial version and emit a later
+point only when a measured candidate takes effect.
 
 ```sh
 rsicomposer run --plugin src/rsicomposer/labs/_template --plugin src/rsicomposer/algorithms/_template \
@@ -144,7 +151,7 @@ def register(observations):
     observations.register("quality", sample, on="feedback", every=1)
 ```
 
-Any code in a run, including training or inference worker processes, can log like SwanLab:
+Any code in a run, including training or inference worker processes, can log metrics:
 `import rsicomposer; rsicomposer.log({"train/loss": loss, "note": "text"}, step=step)`. Numbers are charted,
 text appears in the run log, and worker-process records reach the board within about a second.
 Outside a monitored run it is a no-op returning `False`.
@@ -195,6 +202,21 @@ can issue more than one operation. Host-only final evaluations publish aggregate
 quality metrics without per-item samples or restricted artifact references.
 Programmatic consumers should use the `split` reported on each evaluation rather
 than treating the original closed list of evaluation split names as an enum.
+
+Three facts describe who did what. Each operation row in `decisions` carries `actor`
+(`lab`, or `host` for a Host capability such as `host.adopt_controller` and for a sealed
+final evaluation, whose `phase` is `host_finish`) and `lab`, the alias of the Lab that ran
+it. `controller_decisions` holds one row per Controller decision as the Host recorded it:
+`decision_id`, `kind` (`invoke`, `wait`, `finish`, `control`), the Controller's `reason`
+when it gave one, `call_ids`, `controller_version`, `timestamp` and `status` (`admitted`,
+or `rejected` with an `error`). The same decisions are appended to the event journal as
+`host.decision` facts. `budget` reports `decision_steps` (`used` and `limit` for the
+current Runner invocation, so it restarts on resume) and `model_calls` (`attempted` and
+`limit` from the run's Host budget, cumulative for the run; calls of a nested run count once
+it settles). A sealed final evaluation has no Controller decision. Snapshots written before
+these fields existed still open; the board then rebuilds decision ticks from operation rows
+and labels the decision count as approximate. Each row of `/api/runs` also has a `summary`
+with the method, the budget and the last 24 primary-metric values on the selection split.
 Viewing a run does not exercise the framework's checkpoint or restore protocol.
 Continuing a durable run in place preserves the history in its existing
 `monitor.json`. A portable execution snapshot does not bundle that public file.
@@ -238,8 +260,7 @@ candidate. Displayed metrics and evaluation outcomes come from reported evidence
 | --- | --- |
 | `server.py` | Run discovery, public projection, read-only HTTP API and static delivery |
 | `monitor_contract.json` | Versioned wire limits shared with the producer |
-| `frontend/` | Vue application, chart components, translations and build tooling |
-| `frontend/swanboard/` | Adapted upstream chart sources with attribution |
+| `frontend/` | Vue application (`app/` state, model and copy; `components/`; `pages/`), hand-written SVG charts and build tooling |
 | `static/` | Committed browser assets served by the Python package |
 | `pyproject.toml` | Independent distribution and `rsimonitor` console entry point |
 
@@ -256,7 +277,10 @@ To try the viewer locally, open a run from the [GPU Quickstart](../../README.md#
 After a frontend edit, rebuild and include the generated `static/app` assets in
 the same change. Use Node 24 and run `npm ci` followed by `npm run build` in
 `src/rsimonitor/frontend/`. Installing or serving the Python wheel needs no
-Node toolchain and does not rebuild the frontend.
+Node toolchain and does not rebuild the frontend. The only runtime dependency of the
+bundle is Vue; charts are hand-written SVG. UI copy is keyed by its Chinese text with
+English in `frontend/app/messages.js`; `python3 frontend/scripts/i18n_keys.py frontend`
+(from `src/rsimonitor`) lists missing or unused entries.
 
 The viewer's package metadata uses this README. Installing `rsimonitor` does not
 install `rsicomposer`; run production and run inspection can use separate environments.
@@ -268,11 +292,11 @@ install `rsicomposer`; run production and run inspection can use separate enviro
 - **Run unavailable:** check snapshot validity, supported schema and public size
   limits from `/api/schema`. A partially written snapshot is retried on later reads.
 - **No curves or samples:** inspect what the run actually reported. Scalar metrics
-  are supported; media observations are not wired into the chart adapter.
+  are supported; media observations are not drawn.
 - **Frontend changes are missing:** rebuild `frontend/` and reinstall the viewer
   if it is running from a wheel rather than the checkout.
 
 ## License
 
-Apache-2.0; see [LICENSE](LICENSE). Attribution for adapted chart sources stays
-with those files and in the bundled frontend. Dependency terms remain separate.
+Apache-2.0; see [LICENSE](LICENSE). The built script starts with the license texts of
+the npm packages it bundles (Vue), and `static/lucide.min.js` keeps its ISC header.

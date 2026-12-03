@@ -116,8 +116,9 @@ score and the selected setting.
 
 ## Watch runs in RSIMonitor
 
-RSIMonitor is an optional read-only dashboard for decisions, metrics, samples,
-and logs.
+RSIMonitor is an optional read-only dashboard for watching a run: decision budget,
+quality trend, what the Controller, Host and each Lab are doing, receipts, metrics and
+logs. Tick runs in its run list to compare them.
 
 ```sh
 python -m pip install ./src/rsimonitor

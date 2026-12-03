@@ -55,7 +55,7 @@ rsicomposer run --plugin src/rsicomposer/labs/_template --plugin src/rsicomposer
   --config src/rsicomposer/algorithms/_template/configs/run.json --data-dir runs/gpu-quickstart
 ```
 
-**用 RSIMonitor 查看运行。** 安装并启动可选的只读 Web 看板，查看决策图、指标曲线、逐样本结果和日志：
+**用 RSIMonitor 查看运行。** 安装并启动可选的只读 Web 看板，盯运行中的实验（预算、质量走势、Controller / Host / Lab 的动作、回执、指标和日志），也可以对比多个实验：
 
 ```sh
 python -m pip install ./src/rsimonitor
