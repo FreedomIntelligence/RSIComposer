@@ -139,7 +139,7 @@ class PaperHarnessContract(unittest.TestCase):
             with Application(app_config, modules=Registry().build(selection)) as app:
                 result = app.run(wait_for_jobs=True)
                 report = app.controller_report()
-                self.steps = result.decision_steps
+                self.steps, self.report = result.decision_steps, report
                 self.assertEqual(result.stop_reason, 'researcher_finished', report)
                 # The Controller authored every Harness shard request, in the order the shards are consumed, and
                 # the Lab stored each reply it was sent.
@@ -255,17 +255,19 @@ class PaperHarnessContract(unittest.TestCase):
         # Recorded on db9fdd3, where the Lab ran this search inside `propose`: per scenario, the digest of the
         # last proposal's candidate and transition (screen, actor audit, kernel execution, handoff), and its
         # decision steps. The search now runs in the Controller with one Lab operation per decision (register,
-        # evaluate on a shard or the whole split), so the steps grow; the candidates and transitions do not.
+        # evaluate on a shard or the whole split), so the steps grow; the candidates and transitions do not. The
+        # release rule runs in the Controller too and costs no step (with a Lab `compare` per validated candidate,
+        # these took 20, 30, 15, 35 and 32 steps).
         recorded = {
-            (): ('9365087034511493f4c6b0b5aaa58f38c17031718a1bc1954b20cb88ca9e77ce', 12, 20),
+            (): ('9365087034511493f4c6b0b5aaa58f38c17031718a1bc1954b20cb88ca9e77ce', 12, 19),
             (('collateral', True),): ('4ceb7e5d0aeeda78cd43b478e07ed8baf8ef26b5786fb0a13528397c67a2e1cc', 8, 12),
-            (('historical', True),): ('9f0a0bb2b424bcb75e7aa43b28f180bfc462f2e07c37c584453a9021a33692d1', 13, 30),
+            (('historical', True),): ('9f0a0bb2b424bcb75e7aa43b28f180bfc462f2e07c37c584453a9021a33692d1', 13, 29),
             (('diagnosis_valid', False),): ('44bfea91f4218fa355ada3e404ea8f785158a5b619a200beedff55ce314246e8', 8, 9),
             (('overlength', True),): ('a4c94c8e1fd4236080eb35d49a7205dbc65bcf41df5dabb95e4918f9b395a9b4', 8, 17),
             (('diagnosis_valid', 'contradictory'),): (
-                'fabd67d0641b2a500fadd0ff5ad7fffaf62565fae7106a9a7b0de08ca383d683', 12, 15),
-            (('reconcile', 'pass'),): ('9155322da8bc9ff1333f02702a060dc8aa7d85a50a018497fbb1d3047e456bb5', 27, 35),
-            (('reconcile', 'regress'),): ('e09e97092ac21e8372e5d5654e00c01eab67db2016602174baa726846a44a1d4', 23, 32),
+                'fabd67d0641b2a500fadd0ff5ad7fffaf62565fae7106a9a7b0de08ca383d683', 12, 14),
+            (('reconcile', 'pass'),): ('9155322da8bc9ff1333f02702a060dc8aa7d85a50a018497fbb1d3047e456bb5', 27, 32),
+            (('reconcile', 'regress'),): ('e09e97092ac21e8372e5d5654e00c01eab67db2016602174baa726846a44a1d4', 23, 30),
         }
         for options, (transition, _, steps) in recorded.items():
             with self.subTest(options=options):

@@ -257,8 +257,10 @@ class ModelMetaRSILoopTests(unittest.TestCase):
         self.assertEqual(len(screen['candidates']), 2)
         self.assertEqual(screen['selected_index'], 0)
         self.assertEqual(len({c['checkpoint'] for c in screen['candidates']}), 2)
-        match = [args for operation, args in ops if operation == 'math.compare']
-        self.assertEqual(match, [{'incumbent': report['initial'], 'candidate': model['candidate']}])
+        # The Controller applies the paired release rule to the outcome vectors of the validation receipts.
+        self.assertNotIn('math.compare', [operation for operation, _ in ops])
+        self.assertEqual((model['paired_selection']['incumbent'], model['paired_selection']['candidate']),
+                         (report['initial'], model['candidate']))
         self.assertEqual((model['paired_selection']['gained'], model['paired_selection']['regressed']), (2, 0))
         self.assertEqual(report['last_released'], model['candidate'])
         self.assertEqual(report['terms'][0]['term_release']['decision'], 'released')
@@ -342,17 +344,17 @@ class ModelMetaRSILoopTests(unittest.TestCase):
         self.assertEqual((a['before'], a['measurement_sha256']), (b['before'], b['measurement_sha256']))
         self.assertTrue(all(c['accepted'] for c in (a, b)))
         self.assertEqual(replay['selected_index'], 0)
-        self.assertIn('math.compare', [name for name, _ in ops])
-        # Step 2c: the Controller screens the shard's two patches itself, one Lab operation per decision, and the
-        # chosen candidate, measured on the whole search split, gets no second search evaluation (12 decision
-        # steps on db9fdd3, 18 now: one gate report, two registrations, two shard and two whole-split evaluations).
+        self.assertEqual(row['paired_selection']['candidate'], row['candidate'])
+        # The Controller screens the shard's two patches itself, one Lab operation per decision, and the chosen
+        # candidate, measured on the whole search split, gets no second search evaluation: one gate report, two
+        # registrations, two shard and two whole-split evaluations; its release rule costs no Lab operation.
         names = [name for name, _ in ops]
         screen = names[names.index('math.prepare') + 1:names.index('math.propose')]
         self.assertEqual(screen, ['math.gate_authored', 'math.register', 'math.evaluate', 'math.register',
                                   'math.evaluate', 'math.evaluate', 'math.evaluate'])
         self.assertEqual([args['indices'] is None for name, args in ops if name == 'math.evaluate'],
                          [True, False, False, True, True, True])  # baseline, 2 shard, 2 full, validation
-        self.assertEqual(len(ops) + 1, 18)
+        self.assertEqual(len(ops) + 1, 17)
 
     def test_staged_data_feeds_joint_model_and_scheduler_adoption_continues(self):
         files, ops, report, requests, adoptions = self._run([

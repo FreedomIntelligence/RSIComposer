@@ -133,6 +133,42 @@ class AIMEOperatorTests(unittest.TestCase):
             release = call(resumed, 'select', candidate=seed)['selection_evidence']
             self.assertEqual(release['baseline'], release['candidate'])
 
+    def test_the_lab_records_a_selection_below_the_seed_that_the_controller_never_makes(self):
+        # Whether a candidate is released is the Controller's rule; `select` checks only that the seed and the
+        # candidate are measured on frozen validation, and states both in its evidence.
+        from rsicomposer.algorithms.meta_rsi.controller import MetaRSIController
+        solve = FixtureEngine.generate
+
+        def worse(engine, rows, count, **options):
+            if options['harness']['instruction'] == 'compact':
+                return [['No answer.'] * count for _ in rows]
+            return solve(engine, rows, count, **options)
+
+        with TemporaryDirectory() as temporary, patch.object(FixtureEngine, 'generate', autospec=True,
+                                                             side_effect=worse):
+            lab = bind(Path(temporary))
+            seed = lab.execute(OperationCall('seed', {}))
+            ident = seed.data['candidate_id']
+            child = call(lab, 'register', candidate={'parent': ident, 'harness': {
+                'instruction': 'compact', 'few_shot': False, 'exemplars': []}})['candidate_id']
+            measured = [lab.execute(OperationCall('evaluate', {'candidate_id': key, 'split': 'validation',
+                                                               'indices': None})) for key in (ident, child)]
+            self.assertLess(measured[1].data['score'], measured[0].data['score'])
+            release = call(lab, 'select', candidate=child)['selection_evidence']
+            self.assertLess(release['candidate']['accuracy'], release['baseline']['accuracy'])
+            # The rule-based Controller (and the model-driven one without the paper kernel, which keeps its rule)
+            # moves its incumbent only to a candidate scoring more than the margin above it, or to equal-scoring
+            # verified data: so never below the seed.
+            policy = MetaRSIController(SimpleNamespace(restoring=False), {})
+            pending = {'phase': 'seed', 'args': {}, 'name': 'math.seed'}
+            policy._consume(pending, seed)
+            policy._consume({**pending, 'phase': 'baseline', 'name': 'math.evaluate'}, measured[0])
+            policy.s['candidate_data'][child] = {'available': ['data', 'harness'], 'data_count': 0}
+            policy.s['attempts'].append({'operator': 'harness', 'candidate': child, 'data_count': 0,
+                                         'selected': False})
+            policy._consume({**pending, 'phase': 'validation', 'name': 'math.evaluate'}, measured[1])
+            self.assertEqual((policy.s['attempts'][-1]['selected'], policy.s['current']), (False, ident))
+
     def test_data_to_prompt_and_model_then_replay_and_refresh(self):
         with TemporaryDirectory() as temporary:
             root = Path(temporary)

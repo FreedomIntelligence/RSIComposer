@@ -1,6 +1,7 @@
 """MetaRSI as an artifact-search Lab: the profile, its Host invariants, `register`/`derive`, and the checks the
 Lab applies to a screen its Controller ran (step 2c)."""
 from copy import deepcopy
+from hashlib import sha256
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -9,13 +10,14 @@ import unittest
 from unittest.mock import patch
 
 from rsicomposer.api import Application, LabToolError, OperationCall, Registry
-from rsicomposer.algorithms.meta_rsi import authoring, harness_search, paper_harness
+from rsicomposer.algorithms.meta_rsi import aime_synthesis, authoring, harness_search, paper_harness
 from rsicomposer.algorithms.meta_rsi.campaign import campaign_config
 from rsicomposer.algorithms.meta_rsi.engine import FixtureEngine
 from rsicomposer.algorithms.meta_rsi.lab import MetaRSILab
 from rsicomposer.loops.contracts.profiles import get_profile
 from rsicomposer.runtime.orchestration.profiles import ProfileBinding
 from rsicomposer.runtime.storage.artifacts import InMemoryArtifactStore
+from rsicomposer.runtime.storage.files import json_bytes
 from verification import meta_rsi_driver as driver
 from verification import test_meta_rsi as rule
 from verification import test_meta_rsi_model_loop as loop
@@ -66,6 +68,11 @@ class ProfileTests(unittest.TestCase):
     def test_every_mode_declares_artifact_search_and_its_catalog_validates(self):
         data = Path(rule.PRESET).parent / 'data'
         roles = {'train': 'train', 'search': 'search', 'validation': 'validation'}
+        # A paper Lab mounts a sealed split only with a pinned index of its sealed questions.
+        index = Path(self.enterContext(TemporaryDirectory())) / 'exclusion.json'
+        index.write_bytes(json_bytes(aime_synthesis.build_exclusion_index(
+            [json.loads(line)['prompt'] for line in (data / 'test.jsonl').read_text().splitlines()])))
+        exclusion = {'file': str(index), 'sha256': sha256(index.read_bytes()).hexdigest()}
         for name, config, selection in (
                 ('rule, sealed split', {'manifest': str(data / 'manifest.json'), 'aime': {},
                                          'split_roles': {**roles, 'test': 'test'}}, True),
@@ -74,17 +81,21 @@ class ProfileTests(unittest.TestCase):
                 ('model-driven', {'manifest': str(data / 'manifest.json'), 'aime': {}, 'split_roles': roles,
                                   'model_driven': True}, False),
                 ('paper kernel', {'manifest': str(data / 'manifest.json'), 'aime': {}, 'split_roles': roles,
-                                  'model_driven': True, 'paper_kernel': {}}, False)):
+                                  'model_driven': True, 'paper_kernel': {}}, False),
+                ('paper kernel, sealed split', {'manifest': str(data / 'manifest.json'), 'aime': {},
+                                                'split_roles': {**roles, 'test': 'test'}, 'model_driven': True,
+                                                'paper_kernel': {}, 'paper_data_exclusion': exclusion}, True)):
             with self.subTest(mode=name):
                 lab, binding = self.binding(config)
                 self.assertEqual(lab.profiles(), ('artifact-search/v1',))
                 get_profile('artifact-search/v1').validate_catalog(lab.describe())
                 self.assertEqual(binding.candidate_fields['evaluate'], ('candidate_id',))
                 kinds = [rule.kind for rule in binding.rules]
-                # baseline_before('select') always; measured_selection only where the Host seals a split and the
-                # `select` request names the released candidate (outside the paper kernel).
+                # baseline_before('select') always; measured_selection where the Host seals a split: in every mode
+                # the `select` request names the candidate it deploys.
                 self.assertEqual(kinds, ['sealed_after_finish', 'baseline_before', *(
                     ['measured_selection'] if selection else [])])
+                self.assertEqual(binding.candidate_fields.get('select'), ('candidate',) if selection else None)
                 names = {spec.name for spec in lab.describe()}
                 self.assertTrue({'register', 'evaluate'} <= names)
                 self.assertEqual('derive' in names, 'paper_kernel' in config)

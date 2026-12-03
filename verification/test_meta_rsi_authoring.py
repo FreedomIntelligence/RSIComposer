@@ -13,6 +13,7 @@ from rsicomposer.api import Application, ArtifactRef, LabToolError, OperationCal
 from rsicomposer.algorithms.meta_rsi import aime_synthesis, authoring
 from rsicomposer.algorithms.meta_rsi.aime_domain_policy import FAMILY, materialize_authored, materialize_task
 from rsicomposer.algorithms.meta_rsi.engine import FixtureEngine, digest
+from rsicomposer.runtime.storage.files import json_bytes
 from verification import test_meta_rsi_model_loop as loop
 from verification import test_paper_data_contract as paper_data
 from verification import test_paper_harness_contract as paper_harness
@@ -37,13 +38,31 @@ def manifest(root):
             for path in sorted(root.rglob('*')) if path.is_file()}
 
 
+def released(root, report):
+    """The release decisions of a run, as the files the Lab wrote when it applied the paired release rule.
+
+    The Controller applies that rule now. Each eligible step comparison is an attempt's `paired_selection`, which
+    the Lab stored as `approval-{candidate}-{incumbent}.json`. `term-release-{term}.json` records the `select`
+    request, which carries the Controller's term verdict; the Lab stored the same verdict with the request it was
+    sent then, `{candidate: working end, term_start, term}`."""
+    files = {f"approval-{row['candidate']}-{row['paired_selection']['incumbent']}.json":
+             sha256(json_bytes(row['paired_selection'])).hexdigest()
+             for row in report['attempts'] if row.get('paired_selection', {}).get('eligible')}
+    for path in root.glob('term-release-*.json'):
+        request = json.loads(path.read_bytes())
+        verdict = request['verdict']
+        recorded = {'candidate': verdict['working_end'], 'term_start': request['term_start'], 'term': request['term']}
+        files[path.name] = sha256(json_bytes({'verdict': verdict, 'request': recorded})).hexdigest()
+    return files
+
+
 class _Scenarios:
     """The scripted model-driven and paper-kernel runs of the existing contract tests, observed end to end."""
 
     def _loop(self, script, **options):
         files, _, report, _, _ = loop.ModelMetaRSILoopTests._run(self, script, **options)
         return {'candidates': [report['initial'], *(row['candidate'] for row in report['attempts'])],
-                'files': manifest(files)}
+                'files': {**manifest(files), **released(files, report)}}
 
     def _paper_data(self, **options):
         self.root = Path(self.enterContext(TemporaryDirectory()))
@@ -59,7 +78,9 @@ class _Scenarios:
 
         with patch.object(paper_harness, 'TemporaryDirectory', keep):
             attempt, _, _, _ = paper_harness.PaperHarnessContract.campaign(self, **options)
-        return {'candidates': [attempt['parent'], attempt['candidate']], 'files': manifest(kept / 'meta-rsi')}
+        root = kept / 'meta-rsi'
+        return {'candidates': [attempt['parent'], attempt['candidate']],
+                'files': {**manifest(root), **released(root, self.report)}}
 
     # The paper Data contract helpers launch through these names.
     launch = paper_data.PaperDataTests.launch
@@ -135,6 +156,9 @@ def _portable(files):
 #   origins, `harness-origins-*`) is the Controller's durable state now; the Lab writes neither file.
 # - SCREENED: every candidate a screen evaluates is published by `register` or `derive` (`metarsi-*.json`), and
 #   one measured on the whole search split has its frozen search diagnostic (`diagnose-*`), losers included.
+# Step 2d (the paired release rule runs in the Controller) wrote its decisions to Controller state instead of the
+# `approval-*` files, and the term verdict into the recorded `select` request: `released` maps both back, so each
+# recorded release file still has its exact bytes.
 MOVED = ('harness-score-', 'harness-origins-')
 SEED = 'metarsi-f402f6b543edc48541784a728760543d40b1bf17c41b3da113a231662beb99f9'  # The fixture seed of every run.
 SCREENED = re.compile(r'metarsi-[0-9a-f]{64}\.json|diagnose-(metarsi-[0-9a-f]{64})-([0-9a-f]{64})\.json')

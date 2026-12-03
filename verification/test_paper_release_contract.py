@@ -7,7 +7,8 @@ import unittest
 from unittest.mock import patch
 
 from rsicomposer.api import Application, ApplicationConfig, OperationCall, Registry
-from rsicomposer.algorithms.meta_rsi.aime_release import compare, deployed_candidate, make_measurement
+from rsicomposer.algorithms.meta_rsi.aime_release import (compare, deployed_candidate, make_measurement, paired_facts,
+                                                           validate_release_options)
 from rsicomposer.algorithms.meta_rsi.aime_run_config import decision_model_config
 from rsicomposer.algorithms.meta_rsi.engine import digest
 from rsicomposer.algorithms.meta_rsi.lab import MetaRSILab
@@ -20,15 +21,15 @@ PRESET = Path(__file__).resolve().parents[1] / 'src/rsicomposer/algorithms/meta_
 
 
 class PaperReleaseTests(unittest.TestCase):
-    def run_terms(self, *, threshold, rewrites=(), misreport_release=False):
+    def run_terms(self, *, threshold, rewrites=(), misreport_release=False, lab_release=None):
         raw = json.loads(PRESET.read_text())
         framework = raw.pop('framework')
         method = framework['method']
         method['name'] = 'meta_rsi'
         config = method['config']
         config['controller'] = {'warmup': 0, 'steps': 2, 'campaign': config['controller']['campaign'],
-                                'paper_kernel': True}
-        config['labs']['math'].update(model_driven=True, paper_kernel={'min_gain': threshold},
+                                'paper_kernel': True, 'paired_release': {'min_gain': threshold}}
+        config['labs']['math'].update(model_driven=True, paper_kernel=lab_release or {'min_gain': threshold},
                                       manifest=str(PRESET.parent / 'data/manifest.json'))
         del config['labs']['math']['split_roles']['test']
         root = Path(self.enterContext(TemporaryDirectory()))
@@ -135,14 +136,25 @@ class PaperReleaseTests(unittest.TestCase):
                          [('completed', 1, trained, 'released', start), ('completed', 2, trained, 'retained', start)])
         self.assertEqual(actors[0][2]['term_release'], 'released')
         self.assertEqual(actors[0][2]['dev_items_scored'], 6)
+        # The release rule is the Controller's own: the Lab runs no comparison, and the step decision is recorded.
         costs = [row['operation'] for row in first['task_operation_costs']]
-        self.assertIn('math.compare', costs)
+        self.assertNotIn('math.compare', costs)
+        self.assertTrue(report['attempts'][1]['selected'])
+        self.assertEqual(report['attempts'][1]['paired_selection'], first['term_release']['comparison'])
         # The Controller's own decision calls are in the same cost ledger, under the port it called.
         self.assertIn('models.generate', costs)
         self.assertNotIn('math.policy', costs)
+        # The Lab recorded the Controller's verdicts once: a replay of term 2 returns the same deployment, and a
+        # term out of order (an earlier one, or one after a missing term) is refused.
+        verdict = second['term_release']
+        request = {'candidate': trained, 'term_start': trained, 'term': 2, 'verdict': verdict}
+        self.assertEqual(lab.execute(OperationCall('select', request)).data['candidate_id'], trained)
+        with self.assertRaisesRegex(LabToolError, 'replays only the request it recorded'):
+            lab.execute(OperationCall('select', {**request, 'verdict': {**verdict, 'decision': 'released'}}))
         for term in (1, 4):
             with self.assertRaisesRegex(LabToolError, 'advance in order'):
-                lab.execute(OperationCall('select', {'candidate': trained, 'term_start': start, 'term': term}))
+                lab.execute(OperationCall('select', {'candidate': trained, 'term_start': start, 'term': term,
+                                                     'verdict': {**first['term_release'], 'term': term}}))
         self.assertEqual(lab._selected, trained)
 
     def test_failed_gate_retains_incumbent_but_can_still_revise_next_scheduler(self):
@@ -150,9 +162,12 @@ class PaperReleaseTests(unittest.TestCase):
         start = report['initial']
         model = report['attempts'][1]
         self.assertIsNotNone(model['candidate'])
-        self.assertFalse(model['paired_selection']['eligible'])
+        # The Controller retains a candidate its rule does not admit, and keeps the start for the term.
+        self.assertEqual((model['paired_selection']['eligible'], model['paired_selection']['reason']),
+                         (False, 'no_strict_development_gain'))
         self.assertFalse(model['selected'])
-        self.assertEqual(report['terms'][0]['term_release']['decision'], 'retained')
+        self.assertEqual(report['terms'][0]['term_release'], {'start': start, 'working_end': start, 'term': 1,
+                                                              'decision': 'retained', 'comparison': None})
         self.assertEqual([(weights, subject) for weights, subject, _ in actors], [(None, start)] * 2)
         self.assertEqual((routes, lab._selected), ([(None, 2), (None, 1)], start))
         self.assertEqual(report['admitted_models'], [])
@@ -247,33 +262,125 @@ class PaperReleaseTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'contradicts'):
             deployed_candidate({**verdict, 'decision': 'released'})
 
+    def test_release_contract_must_match_between_controller_and_lab(self):
+        with self.assertRaisesRegex(ValueError, 'another paired release contract'):
+            self.run_terms(threshold=0., lab_release={'min_gain': 0.5})
+
+
+A, B, C, D = ['metarsi-' + str(i) * 64 for i in (1, 2, 3, 4)]
+VALIDATION = 'a' * 64
+# Validation outcomes over six items: each step loses one success and gains more, but A to C loses two.
+OUTCOMES = {A: {0, 1}, B: {1, 2, 3}, C: {2, 3, 4, 5}}
+CONTRACT = {'max_regression_fraction': 1 / 6}
+
+
+def _lab(root, kernel=CONTRACT):
+    """A paper Lab with frozen validation vectors for A, B and C, without a mounted model or data."""
+    lab = MetaRSILab.__new__(MetaRSILab)
+    lab.root = root
+    lab.aime = lab._selected = lab._mounted_inputs_sha256 = None
+    lab.engine = SimpleNamespace(simulated=True)
+    lab.artifacts = SimpleNamespace(put=lambda *a, **k: 'artifact')
+    lab.paper_kernel = kernel
+    lab._protocols = {'validation': VALIDATION}
+    lab._seed_id = A
+    lab._measured = {k: ['validation'] for k in OUTCOMES}
+    lab._candidates = {k: {'data': [], 'model': {'checkpoint': None}, 'harness': {'instruction': k}}
+                       for k in (A, B, C, D)}
+    for k, correct in OUTCOMES.items():
+        lab._write_named(f'paired-validation-{k}.json', _vector(k))
+    return lab
+
+
+def _vector(key):
+    return make_measurement(key, VALIDATION, [{'id': i, 'correct': i in OUTCOMES[key]} for i in range(6)])
+
+
+def _controller(**release):
+    """A paper Controller whose term ran A to B to C, each measured."""
+    controller = ModelMetaRSIController.__new__(ModelMetaRSIController)
+    controller.paper_kernel, controller.targets, controller.campaign = True, [], {'terms': 1}
+    controller.release = validate_release_options(release or CONTRACT)
+    controller.s = {'staged': None, 'program': [], 'program_stop': None, 'term': {'start': A, 'index': 1},
+                    'current': C, 'attempts': [{'candidate': key, 'transition': {}} for key in (B, C)],
+                    'paired': {k: _vector(k) for k in OUTCOMES}, 'pending': None, 'phase': 'advance', 'failed': None}
+    return controller
+
+
+class TermReleaseFactTests(unittest.TestCase):
+    """The Controller applies the release rule; the Lab checks the verdict's facts and records it once."""
+
+    def setUp(self):
+        self.lab = _lab(Path(self.enterContext(TemporaryDirectory())))
+
+    def select(self, verdict, **changes):
+        args = {'term_start': verdict['start'], 'term': verdict['term'], 'verdict': verdict, **changes}
+        if 'candidate' not in args:
+            args['candidate'] = deployed_candidate(verdict)
+        return self.lab._release_term(OperationCall('select', args))
+
     def test_two_eligible_steps_can_still_fail_the_independent_term_gate(self):
-        # 1 new regression is allowed per comparison; the end state loses 2 original successes.
-        lab = MetaRSILab.__new__(MetaRSILab)
-        lab.root = Path(self.enterContext(TemporaryDirectory()))
-        lab.aime = lab._selected = lab._mounted_inputs_sha256 = None
-        lab.engine = SimpleNamespace(simulated=True)
-        lab.artifacts = SimpleNamespace(put=lambda *a, **k: 'artifact')
-        lab.paper_kernel = {'max_regression_fraction': 1 / 6}
-        lab._protocols = {'validation': 'a' * 64}
-        lab.cohorts = {'validation': 'dev'}
-        lab.datasets = {'dev': [SimpleNamespace(id=i) for i in range(6)]}
-        a, b, c = ['metarsi-' + str(i) * 64 for i in (1, 2, 3)]
-        lab._seed_id = a
-        lab._measured = {k: ['validation'] for k in (a, b, c)}
-        lab._candidates = {k: {'data': [], 'model': {'checkpoint': None}, 'harness': {'instruction': k}}
-                           for k in (a, b, c)}
-        for k, correct in ((a, {0, 1}), (b, {1, 2, 3}), (c, {2, 3, 4, 5})):
-            measurement = make_measurement(k, lab._protocols['validation'],
-                                           [{'id': i, 'correct': i in correct} for i in range(6)])
-            lab._write_named(f'paired-validation-{k}.json', measurement)
-        for old, new in [(a, b), (b, c)]:
-            self.assertTrue(lab._compare_candidates(old, new, publish=True)['eligible'])
-        op = OperationCall('select', {'candidate': c, 'term_start': a, 'term': 1})
-        receipt = lab._release_term(op).data
-        self.assertEqual((receipt['candidate_id'], lab._selected), (a, a))
-        self.assertEqual(receipt['term_release']['comparison']['reason'], 'regression_limit')
-        self.assertEqual(lab._release_term(op).data, receipt)
-        second = {**op.arguments, 'term': 2, 'term_start': c}
+        controller = _controller()
+        # One new regression is allowed per comparison: each step is eligible, the term start to its end is not.
+        for old, new in [(A, B), (B, C)]:
+            self.assertTrue(controller._release_comparison(old, new)['eligible'])
+        decision = controller._close_term()
+        args = decision.operations[0].arguments
+        self.assertEqual((args['candidate'], args['verdict']['decision'], args['verdict']['comparison']['reason']),
+                         (A, 'retained', 'regression_limit'))
+        receipt = self.lab._release_term(OperationCall('select', args)).data
+        self.assertEqual((receipt['candidate_id'], self.lab._selected), (A, A))
+        self.assertEqual(receipt['term_release'], args['verdict'])
+        # The request is recorded once: a replay returns the same receipt, another request for the term is refused.
+        self.assertEqual(self.lab._release_term(OperationCall('select', args)).data, receipt)
+        with self.assertRaisesRegex(LabToolError, 'replays only the request it recorded'):
+            released = {**args['verdict'], 'decision': 'released', 'comparison': compare(_vector(A), _vector(C), {})}
+            self.lab._release_term(OperationCall('select', {**args, 'candidate': C, 'verdict': released}))
         with self.assertRaisesRegex(LabToolError, 'previous deployed'):
-            lab._release_term(OperationCall('select', second))
+            self.select({'start': C, 'working_end': C, 'term': 2, 'decision': 'retained', 'comparison': None})
+
+    def test_lab_records_a_consistent_verdict_without_applying_the_thresholds(self):
+        # The Controller's rule admits A to C under no regression cap; the Lab checks facts, not the cap.
+        comparison = compare(_vector(A), _vector(C), {})
+        comparison['contract_sha256'] = digest(validate_release_options(CONTRACT))
+        verdict = {'start': A, 'working_end': C, 'term': 1, 'decision': 'released', 'comparison': comparison}
+        self.assertEqual(self.select(verdict).data['candidate_id'], C)
+        self.assertEqual(self.lab._selected, C)
+
+    def test_lab_refuses_a_verdict_that_differs_from_its_frozen_outcomes(self):
+        comparison = compare(_vector(A), _vector(B), CONTRACT)
+        verdict = {'start': A, 'working_end': B, 'term': 1, 'decision': 'released', 'comparison': comparison}
+        forged = [{'gained': 3}, {'delta': .5}, {'before_sha256': '0' * 64}, {'count': 5},
+                  {'contract_sha256': digest(validate_release_options({}))},
+                  {'basis': 'equivalent_reconciliation'},  # this Lab recorded no reconciliation of A by B
+                  {'note': 'extra'}]
+        for change in forged:
+            with self.subTest(change=change), self.assertRaisesRegex(LabToolError, 'frozen validation outcomes'):
+                self.select({**verdict, 'comparison': {**comparison, **change}})
+        # The verdict must deploy the requested candidate, by its own decision.
+        for decision, candidate, error in (('released', A, 'measured trial'), ('retained', B, 'contradicts')):
+            with self.subTest(decision=decision), self.assertRaisesRegex(LabToolError, error):
+                self.select({**verdict, 'decision': decision}, candidate=candidate)
+        self.assertIsNone(self.lab._selected)
+        self.assertFalse((self.lab.root / 'term-release-1.json').exists())
+
+    def test_lab_refuses_an_out_of_order_term_or_an_unmeasured_end(self):
+        retained = {'start': A, 'working_end': A, 'term': 1, 'decision': 'retained', 'comparison': None}
+        with self.assertRaisesRegex(LabToolError, 'advance in order'):
+            self.select({**retained, 'term': 2})
+        with self.assertRaisesRegex(LabToolError, 'advance in order'):
+            self.select({**retained, 'start': B, 'working_end': B})
+        unmeasured = {'start': A, 'working_end': D, 'term': 1, 'decision': 'retained',
+                      'comparison': {**compare(_vector(A), _vector(B), CONTRACT), 'candidate': D, 'eligible': False}}
+        with self.assertRaisesRegex(LabToolError, 'measured trial'):
+            self.select(unmeasured)
+        self.assertEqual(self.select(retained).data['candidate_id'], A)
+        with self.assertRaisesRegex(LabToolError, 'advance in order'):
+            self.select({**retained, 'term': 3})
+
+    def test_paired_facts_are_the_comparison_without_its_rule(self):
+        facts = paired_facts(_vector(A), _vector(C))
+        decided = compare(_vector(A), _vector(C), CONTRACT)
+        self.assertEqual({key: decided[key] for key in facts}, facts)
+        self.assertEqual(set(decided) - set(facts), {'protocol', 'contract_sha256', 'eligible', 'reason'})
+        self.assertEqual((facts['gained'], facts['regressed'], facts['delta']), (4, 2, 1 / 3))

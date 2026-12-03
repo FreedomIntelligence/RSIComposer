@@ -21,7 +21,13 @@ def validate_model_config(config):
         raise ValueError('MetaRSI model controller requires an object')
     if type(config.get('paper_kernel', False)) is not bool:
         raise ValueError('Invalid paper kernel selection')
-    validate_config({k: v for k, v in config.items() if k not in ('scheduler', 'paper_kernel')})
+    validate_config({k: v for k, v in config.items() if k not in ('scheduler', 'paper_kernel', 'paired_release')})
+    if config.get('paper_kernel'):
+        from .aime_release import validate_release_options
+        if validate_release_options(config.get('paired_release', {}))['min_gain'] < config.get('min_delta', 0.):
+            raise ValueError('Fixed paired release cannot be weaker than the controller margin')
+    elif 'paired_release' in config:
+        raise ValueError('Only the paper kernel applies a paired release contract')
     if (not config.get('campaign') or config['campaign'].get('track', 'adaptive') != 'adaptive'
             or config.get('meta_targets') or config.get('trial') or config.get('warmup', 0) != 0
             or config.get('steps', 4) < (1 if config.get('paper_kernel') else 2)):
@@ -48,8 +54,13 @@ class ModelMetaRSIController(MetaRSIController):
     def __init__(self, context, config):
         from .model_policy import seed_operators
         validate_model_config(config)
-        super().__init__(context, {k: v for k, v in config.items() if k not in ('scheduler', 'paper_kernel')})
+        super().__init__(context, {k: v for k, v in config.items()
+                                   if k not in ('scheduler', 'paper_kernel', 'paired_release')})
         self.paper_kernel = config.get('paper_kernel', False)
+        if self.paper_kernel:
+            from .aime_release import validate_release_options
+            # The paired release contract this Controller applies (aime_release.compare); its Lab must declare it.
+            self.release = validate_release_options(config.get('paired_release', {}))
         self.config = deepcopy(config)
         self.scheduler = _scheduler(config)
         # admitted: adapters the Host admitted for decision calls, by the Lab's model ID. released: the latest
@@ -58,22 +69,26 @@ class ModelMetaRSIController(MetaRSIController):
         # paper Harness or Model proposal, its screen and the facts gathered for it); authoring_log: one record
         # per authored model call. harness_scores and harness_origins: what the paper Harness search remembers
         # across proposals, the full-split score of each search winner and the origins of its prompt entries.
+        # paired: each measured candidate's frozen validation outcome vector (paper kernel), which the release
+        # rule reads and no model request does.
         self.s.update(staged=None, operator_policies=seed_operators(self.profiles), policy_log=[],
                       last_released=None, declined_route=None, rewritten=[], rewrite_operator=None,
                       program=[], program_invalidations=[], program_stop=None, vertical_directive=None,
                       capability_epoch=0, admitted={}, released=None, authoring=None, authoring_log=[],
-                      harness_scores={}, harness_origins={})
+                      harness_scores={}, harness_origins={}, paired={})
 
     def required_operations(self):
         return (*super().required_operations(), 'reflect.build_candidate', 'math.prepare',
-                *(('math.compare', 'math.confirm_release', 'math.gate_authored', 'math.derive')
+                *(('math.confirm_release', 'math.gate_authored', 'math.derive')
                   if self.paper_kernel else ()))
 
     def required_lab_bindings(self):
-        # The Math Lab must serve the exact model this Controller will call for its decisions.
+        # The Math Lab must serve the exact model this Controller will call for its decisions, and (paper kernel)
+        # declare the paired release contract this Controller applies.
         model = self.context.roles.get('decision_maker')
-        return {'math': {'operation_mode': 'paper_kernel' if self.paper_kernel else 'model', 'min_delta': self.margin,
-                         'decision_model': asdict(model) if model is not None else None}}
+        return {'math': {'operation_mode': 'paper_kernel' if self.paper_kernel else 'model',
+                         'decision_model': asdict(model) if model is not None else None,
+                         **({'paired_release': self.release} if self.paper_kernel else {})}}
 
     def _record_candidate(self, payload):
         ident = super()._record_candidate(payload)
@@ -262,8 +277,40 @@ class ModelMetaRSIController(MetaRSIController):
         s['staged'] = None
         s['program'] = []
         s['program_stop'] = None
-        return self._send('term_release', 'math.select', candidate=s['current'],
-            **({'term_start': s['term']['start'], 'term': s['term']['index']} if self.paper_kernel else {}))
+        if not self.paper_kernel:
+            return self._send('term_release', 'math.select', candidate=s['current'])
+        # The term verdict: the working end is released only if the release rule admits it against the term start
+        # directly, however many eligible steps led to it; otherwise the start is deployed again.
+        from .aime_release import deployed_candidate
+        start, end, term = s['term']['start'], s['current'], s['term']['index']
+        comparison = self._release_comparison(start, end) if start != end else None
+        verdict = {'start': start, 'working_end': end, 'term': term, 'comparison': comparison,
+                   'decision': 'released' if comparison is not None and comparison['eligible'] else 'retained'}
+        return self._send('term_release', 'math.select', candidate=deployed_candidate(verdict), term_start=start,
+                          term=term, verdict=verdict)
+
+    def _record_outcomes(self, receipt, ident):
+        """Keep a measured candidate's frozen validation outcome vector (paper kernel): the record the Lab froze,
+        bound to the candidate and the receipt's protocol, with the receipt's accuracy."""
+        paired = receipt.data.get('paired_outcomes')
+        items = paired.get('items') if isinstance(paired, dict) else None
+        if (not isinstance(items, dict) or not items or paired.get('candidate') != ident
+                or paired.get('protocol_id') != receipt.data['protocol_id']
+                or sum(items.values()) / len(items) != receipt.data['score']):
+            raise ValueError('Validation receipt does not carry the outcome vector of its measured candidate')
+        if self.s['paired'].setdefault(ident, deepcopy(paired)) != paired:
+            raise ValueError('A frozen validation outcome vector changed')
+
+    def _release_comparison(self, incumbent, candidate):
+        """The fixed paired release rule (aime_release.compare) on two frozen validation outcome vectors.
+
+        The reconciliation basis is the Lab's own fact: the candidate's proposal exported a reconciliation of exactly
+        this incumbent (`transition.reconciles`)."""
+        from .aime_release import compare
+        s = self.s
+        row = next(row for row in s['attempts'] if row['candidate'] == candidate)
+        return compare(s['paired'][incumbent], s['paired'][candidate], self.release,
+                       equivalent_reconciliation=row['transition'].get('reconciles') == incumbent)
 
     def _advance_campaign(self, window):
         from .model_policy import compile_operator_request, compile_route_request, program_step_invalidator
@@ -665,8 +712,7 @@ class ModelMetaRSIController(MetaRSIController):
             pending = dict(pending)
             elapsed = max(0., monotonic() - pending.pop('issued_at'))
             axis = 'meta' if phase == 'confirm_release' else 'horizontal' if phase in (
-                'prepare', 'gate_authored', 'screen', 'propose', 'search', 'validation', 'paired_selection',
-                'diagnose') else None
+                'prepare', 'gate_authored', 'screen', 'propose', 'search', 'validation', 'diagnose') else None
             if axis is not None:
                 s['term']['phase_ledger'][axis]['seconds'] += elapsed
             metrics = receipt.data.get('execution_metrics', {})
@@ -788,22 +834,18 @@ class ModelMetaRSIController(MetaRSIController):
             s['attempts'][s['staged']['attempt']]['stage_disposition'] = (
                 'consumed_by_' + args['operator'] if receipt.data['candidate_id'] else 'consumer_produced_no_candidate')
             s['staged'] = None
+        if self.paper_kernel and phase == 'baseline' and receipt.status == ExecutionStatus.COMPLETED:
+            self._record_outcomes(receipt, s['current'])
         if self.paper_kernel and phase == 'validation' and receipt.status == ExecutionStatus.COMPLETED:
+            # The in-term step: the working candidate advances only on this Controller's own eligible comparison.
             row = s['attempts'][-1]
-            ident = row['candidate']
-            s['scores'].setdefault(ident, self._point(receipt, ident))
-            return self._send('paired_selection', 'math.compare', incumbent=s['current'], candidate=ident)
-        if self.paper_kernel and phase == 'paired_selection' and receipt.status == ExecutionStatus.COMPLETED:
-            from .aime_release import PROTOCOL
-            row, evidence = s['attempts'][-1], receipt.data
             key = row['candidate']
-            score, incumbent = s['scores'][key], s['scores'][s['current']]
-            if (evidence['candidate'] != key or evidence['incumbent'] != s['current']
-                    or evidence['protocol'] != PROTOCOL or abs(evidence['delta'] - (score - incumbent)) > 1e-12):
-                raise ValueError('Paired release receipt did not match the measured candidate and incumbent')
-            row.update(validation_score=score, gain=evidence['delta'], paired_selection=deepcopy(evidence),
-                       selected=evidence['eligible'] is True)
-            self._record_kernel_selection(row, accepted=row['selected'], decision=evidence)
+            s['scores'].setdefault(key, self._point(receipt, key))
+            self._record_outcomes(receipt, key)
+            comparison = self._release_comparison(s['current'], key)
+            row.update(validation_score=s['scores'][key], gain=comparison['delta'],
+                       paired_selection=deepcopy(comparison), selected=comparison['eligible'])
+            self._record_kernel_selection(row, accepted=row['selected'], decision=comparison)
             if row['selected']:
                 s['capability_epoch'] += 1
                 s.update(current=key, available=s['candidate_data'][key]['available'])
@@ -812,15 +854,9 @@ class ModelMetaRSIController(MetaRSIController):
             return None
         if phase == 'term_release' and receipt.status == ExecutionStatus.COMPLETED:
             if self.paper_kernel:
-                from .aime_release import deployed_candidate
-                verdict = receipt.data['term_release']
-                released = receipt.data['candidate_id']
-                if (verdict['start'] != s['term']['start'] or verdict['working_end'] != s['current'] or
-                        verdict['term'] != s['term']['index'] or released != deployed_candidate(verdict)):
-                    raise ValueError('Host release must match the executed term, its origin and its working end')
-                if verdict['comparison'] is not None and abs(verdict['comparison']['delta'] -
-                        (s['scores'][s['current']] - s['scores'][verdict['start']])) > 1e-12:
-                    raise ValueError('Term release differs from the frozen development scores')
+                verdict, released = args['verdict'], args['candidate']
+                if receipt.data['term_release'] != verdict or receipt.data['candidate_id'] != released:
+                    raise ValueError('The Lab did not deploy the term verdict it was sent')
                 if released != s['current']:
                     s['capability_epoch'] += 1
                     s.update(current=released, available=s['candidate_data'][released]['available'])

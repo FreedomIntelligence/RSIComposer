@@ -467,7 +467,7 @@ class MethodBindingTest(unittest.TestCase):
         _, math = self.options(overlap=False)
         math['split_roles'].pop('test')
         math.update(model_driven=True, aime={}, paper_kernel={'min_gain': 0.1})
-        controller = {'campaign': {'track': 'adaptive'}, 'paper_kernel': True,
+        controller = {'campaign': {'track': 'adaptive'}, 'paper_kernel': True, 'paired_release': {'min_gain': 0.1},
                       'warmup': 0, 'steps': 2, 'min_delta': 0.2}
         for style, name in (('method', 'meta_rsi'), ('pair', 'meta_rsi_model')):
             with self.subTest(style=style, name=name), TemporaryDirectory() as temp:
@@ -476,6 +476,11 @@ class MethodBindingTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'weaker than the controller margin'):
                     with Application(cfg, modules=self.modules(style, controller, math, name)):
                         self.fail('Weak release bound')
+                # The Controller applies the release contract, which must be the one its Lab declares.
+                with self.assertRaisesRegex(ValueError, 'another paired release contract'):
+                    with Application(replace(cfg, data_dir=Path(temp) / 'other'), modules=self.modules(
+                            style, {**controller, 'min_delta': 0.1, 'paired_release': {'min_gain': 0.2}}, math, name)):
+                        self.fail('Different release contracts')
                 with Application(replace(cfg, data_dir=Path(temp) / 'valid'), modules=self.modules(
                         style, {**controller, 'min_delta': 0.1}, math, name)) as app:
                     self.assertIsNotNone(app.assembly.controller_host)

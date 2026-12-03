@@ -424,13 +424,12 @@ class MetaRSILab(MathLab):
             validate_inputs(expected)
             if self._mounted_inputs != expected:
                 raise ValueError('Mounted MetaRSI trial inputs differ from parent approval')
-        elif mode != 'rule' and fields == {'min_delta', 'decision_model'}:
-            if type(requirement['min_delta']) not in (int, float) or not 0 <= requirement['min_delta'] <= 1:
-                raise ValueError('Invalid model-driven MetaRSI release requirement')
+        elif mode != 'rule' and fields == {'decision_model', *(('paired_release',) if mode == 'paper_kernel' else ())}:
             if self.paper_kernel is not None:
+                # The Controller applies the paired release rule; it must apply the contract this Lab declares.
                 from .aime_release import validate_release_options
-                if validate_release_options(self.paper_kernel)['min_gain'] < requirement['min_delta']:
-                    raise ValueError('Fixed paired release cannot be weaker than the controller margin')
+                if requirement['paired_release'] != validate_release_options(self.paper_kernel):
+                    raise ValueError('The Controller applies another paired release contract than this Lab declares')
             if self._served is None or requirement['decision_model'] != asdict(self._served.base):
                 raise ValueError('The model-driven MetaRSI Controller calls the model under improvement through the '
                                  'host: declare a backend with kind "lab" in the run config and bind '
@@ -459,19 +458,14 @@ class MetaRSILab(MathLab):
         return ('artifact-search/v1',)
 
     def invariants(self):
-        # A release needs the seed measured as the baseline first. When the Host seals a split after finish and
-        # `select` names the candidate it releases (outside the paper kernel), the Host also requires that
-        # candidate to be measured on a whole split and plans its sealed evaluation. A paper `select` names the
-        # term's working end and may retain its start instead (the release rule, step 2d), so the Host cannot
-        # track that selection by the request: there the Lab's own measured-validation check decides.
+        # A release needs the seed measured as the baseline first. `select` names the candidate it deploys, so
+        # when the Host seals a split after finish it also requires that candidate to be measured on a whole split
+        # and plans its sealed evaluation.
         return (Invariant.baseline_before('select'),
-                *((Invariant.measured_selection('select'),) if self._host_selection() else ()))
-
-    def _host_selection(self):
-        return self.paper_kernel is None and 'test' in self.cohorts
+                *((Invariant.measured_selection('select'),) if 'test' in self.cohorts else ()))
 
     def candidate_identity_fields(self):
-        return {'evaluate': ('candidate_id',), **({'select': ('candidate',)} if self._host_selection() else {})}
+        return {'evaluate': ('candidate_id',), **({'select': ('candidate',)} if 'test' in self.cohorts else {})}
 
     def final_evaluations(self):
         with self._lock:
@@ -515,16 +509,15 @@ class MetaRSILab(MathLab):
             _spec('evaluate', 'Score one candidate on a frozen development cohort, or on the items at indices.', {
                 'candidate_id': _string(), 'split': _string(('search', 'validation')),
                 'indices': {'type': ['array', 'null'], 'items': {'type': 'integer', 'minimum': 0}}}),
-            _spec('select', 'Release or retain the term system using the fixed evaluator.', {'candidate': _string(),
-                **({'term_start': _string(), 'term': {'type': 'integer', 'minimum': 1}}
+            _spec('select', 'Deploy the measured candidate the Controller selected; with the paper kernel, record '
+                  'its term verdict once its facts match the frozen validation outcomes.', {'candidate': _string(),
+                **({'term_start': _string(), 'term': {'type': 'integer', 'minimum': 1}, 'verdict': {'type': 'object'}}
                    if self.paper_kernel is not None else {})}),
             _spec('snapshot', 'Export portable declarative state without model weights.', {'candidate': _string()},
                   read_only=True),
         ) + ((_spec('diagnose', 'Read the frozen aggregate signal from a completed development evaluation.', {
             'candidate': _string(), 'split': _string(aime.DEV_ROLES)}, read_only=True),) if self.aime is not None else ()) + (
-            (_spec('compare', 'Apply the fixed paired development release gate.', {
-                'incumbent': _string(), 'candidate': _string()}),
-             _spec('confirm_release', 'Confirm that a scheduler review describes the term release this Lab deployed.', {
+            (_spec('confirm_release', 'Confirm that a scheduler review describes the term release this Lab deployed.', {
                 'term': {'type': 'integer', 'minimum': 1}, 'candidate': _string(),
                 'decision': _string(('released', 'retained')), 'incumbent': _string()}, read_only=True),
              ) if self.paper_kernel is not None else ()) + (
@@ -595,18 +588,12 @@ class MetaRSILab(MathLab):
                 self._served.forget()
             for candidate in candidates.values():
                 self._hold_adapter(candidate)
-            if self.paper_kernel is not None and selected is not None and not self._release_qualified(selected):
-                raise ValueError('Checkpointed selection no longer passes the paired release chain')
             self._approved_trial_inputs = deepcopy(approved)
             self._trial_offers = deepcopy(offers)
 
     def execute(self, call):
         args = call.arguments
         with self._lock:
-            if call.name == 'compare' and self.paper_kernel is not None:
-                if set(args) != {'incumbent', 'candidate'}:
-                    raise LabToolError('Invalid paired selection request')
-                return self._receipt(call, self._compare_candidates(args['incumbent'], args['candidate'], publish=True))
             if call.name == 'confirm_release' and self.paper_kernel is not None:
                 return self._confirm_release(call)
             if call.name == 'seed' and args == {}:
@@ -702,8 +689,6 @@ class MetaRSILab(MathLab):
                 if self.aime is not None and ('validation' not in self._measured[key]
                         or 'validation' not in self._measured.get(self._seed_id, [])):
                     raise LabToolError('AIME selection requires seed and candidate on frozen validation')
-                if self.paper_kernel is not None and not self._release_qualified(key):
-                    raise LabToolError('The paper kernel requires an independent development release decision')
                 result = self._selection(key)
                 self._write_named(f'selection-{key}.json', result)
                 receipt = self._receipt(call, result, components=candidate)
@@ -1216,88 +1201,59 @@ class MetaRSILab(MathLab):
                                   simulated=self.engine.simulated)
 
     def _release_term(self, call):
-        from .aime_release import deployed_candidate
+        """Record the Controller's term verdict and deploy its candidate, checking facts, not the release rule.
+
+        Terms advance in order from the last deployed candidate; both term ends are measured on the whole validation
+        split; the comparison's paired facts are this Lab's own, from the frozen outcome vectors, under the contract
+        it declares, and a claimed reconciliation basis is this Lab's record; the verdict deploys `candidate`. The
+        request is recorded once: a replay with another request is refused."""
+        from .aime_release import deployed_candidate, paired_facts, validate_release_options
         args = call.arguments
-        if (set(args) != {'candidate', 'term_start', 'term'} or type(args['term']) is not int or args['term'] < 1
-                or not aime.candidate_id(args['term_start']) or not aime.candidate_id(args['candidate'])):
+        if (set(args) != {'candidate', 'term_start', 'term', 'verdict'} or type(args['term']) is not int
+                or args['term'] < 1 or not all(aime.candidate_id(args[key]) for key in ('term_start', 'candidate'))):
             raise LabToolError('Invalid original MetaRSI term release request')
-        incumbent, candidate, term = args['term_start'], args['candidate'], args['term']
+        start, term, verdict = args['term_start'], args['term'], args['verdict']
         name = f'term-release-{term}.json'
         saved = self._read_owned(self.root, name)
         previous = self._read_owned(self.root, f'term-release-{term - 1}.json') if term > 1 else None
-        if (term > 1 and previous is None or
-                incumbent != (deployed_candidate(previous['verdict']) if previous is not None else self._seed_id) or
-                (self.root / f'term-release-{term + 1}.json').exists()):
+        if (term > 1 and previous is None or start != (previous['candidate'] if previous is not None else self._seed_id)
+                or (self.root / f'term-release-{term + 1}.json').exists()):
             raise LabToolError('Term releases must advance in order from the previous deployed candidate')
-        if (saved is not None and saved.get('request') != args or
-                saved is None and (self._selected or self._seed_id) != incumbent or
-                not self._release_qualified(incumbent) or not self._release_qualified(candidate, origin=incumbent) or
-                any('validation' not in self._measured.get(ident, ()) for ident in (incumbent, candidate))):
+        if saved is not None and saved != args:
+            raise LabToolError('A term release replays only the request it recorded')
+        try:
+            deployed = deployed_candidate(verdict)
+        except ValueError as error:
+            raise LabToolError(str(error)) from None
+        end = verdict['working_end']
+        if (saved is None and (self._selected or self._seed_id) != start or verdict['start'] != start
+                or verdict['term'] != term or deployed != args['candidate']
+                or any('validation' not in self._measured.get(ident, ()) for ident in (start, end))):
             raise LabToolError('Term release does not start at the last deployment or end at a measured trial')
-        comparator = self._compare_candidates(incumbent, candidate) if candidate != incumbent else None
-        selected = candidate if comparator and comparator['eligible'] else incumbent
-        verdict = {'start': incumbent, 'working_end': candidate, 'term': term,
-                   'decision': 'released' if selected == candidate and candidate != incumbent else 'retained',
-                   'comparison': comparator}
-        if saved is not None and saved != {'request': args, 'verdict': verdict}:
-            raise LabToolError('Term release no longer replays its fixed verdict')
-        self._write_named(name, {'request': args, 'verdict': verdict})
-        data = self._selection(selected)
-        self._write_named(f'selection-{selected}.json', data)
-        result = self._receipt(call, {**data, 'term_release': verdict}, components=self._candidate(selected))
-        self._selected = selected
+        if start != end:
+            comparison = verdict['comparison']
+            facts = paired_facts(*(self._read_owned(self.root, f'paired-validation-{k}.json') for k in (start, end)))
+            exported = self._read_owned(self.root, f'operator-export-{end}.json')
+            reconciles = bool(exported and exported.get('reconciles') == start and
+                              self._strict_prompt_removal(self._candidate(start), self._candidate(end)))
+            if (facts['protocol_id'] != self._protocols['validation']
+                    or {key: comparison.get(key) for key in facts} != facts
+                    or set(comparison) - {'basis'} != {*facts, 'protocol', 'contract_sha256', 'eligible', 'reason'}
+                    or comparison['contract_sha256'] != digest(validate_release_options(self.paper_kernel))
+                    or 'basis' in comparison and not (comparison['basis'] == 'equivalent_reconciliation' and reconciles)):
+                raise LabToolError('Term release comparison differs from the frozen validation outcomes')
+        self._write_named(name, args)
+        data = self._selection(deployed)
+        self._write_named(f'selection-{deployed}.json', data)
+        result = self._receipt(call, {**data, 'term_release': verdict}, components=self._candidate(deployed))
+        self._selected = deployed
         return result
-
-    def _compare_candidates(self, incumbent, candidate, *, publish=False):
-        from .aime_release import compare
-        if (not aime.candidate_id(incumbent) or not aime.candidate_id(candidate)
-                or any('validation' not in self._measured.get(k, ()) for k in (incumbent, candidate))):
-            raise LabToolError('Paired release requires completed frozen development measurements')
-        anchor, challenger = self._candidate(incumbent), self._candidate(candidate)
-        if all(anchor[slot] == challenger[slot] for slot in ('harness', 'model')):
-            raise LabToolError('A data-only change cannot enter the capability release gate')
-        before, after = (self._read_owned(self.root, f'paired-validation-{k}.json') for k in (incumbent, candidate))
-        exported = self._read_owned(self.root, f'operator-export-{candidate}.json')
-        reconciliation = bool(exported and exported.get('reconciles') == incumbent and
-                              self._strict_prompt_removal(anchor, challenger))
-        result = compare(before, after, self.paper_kernel, equivalent_reconciliation=reconciliation)
-        if (result['incumbent'] != incumbent or result['candidate'] != candidate
-                or result['protocol_id'] != self._protocols['validation'] or
-                before['items'].keys() != {digest(p.id) for p in self.datasets[self.cohorts['validation']]}):
-            raise LabToolError('Paired selection protocol does not match the Lab')
-        if publish and result['eligible']:
-            if not self._release_qualified(incumbent, origin=self._selected or self._seed_id):
-                raise LabToolError('Paired release must descend from a previously eligible incumbent')
-            self._write_named(f'approval-{candidate}-{incumbent}.json', result)
-        return result
-
-    def _release_qualified(self, key, *, origin=None):
-        origin = self._seed_id if origin is None else origin
-        def walk(ident, visiting):
-            if ident == origin:
-                return True
-            if ident in visiting or not aime.candidate_id(ident) or len(visiting) >= 256:
-                return False
-            for entry in sorted(self.root.glob(f'approval-{ident}-metarsi-*.json')):
-                approval = self._read_owned(self.root, entry.name)
-                incumbent = approval['incumbent']
-                if entry.name != f'approval-{ident}-{incumbent}.json' or approval.get('candidate') != ident:
-                    raise LabToolError('Invalid paired selection proof identity')
-                comparison = self._compare_candidates(incumbent, ident)
-                if approval != comparison or approval['eligible'] is not True:
-                    raise LabToolError('Paired selection proof changed after approval')
-                if walk(incumbent, {*visiting, ident}):
-                    return True
-            return False
-        return walk(key, set())
 
     def _selection(self, key):
         result = {'candidate_id': key, 'baseline_id': self._seed_id, 'profile': PROFILE,
                 'training_performed': False, 'simulated': self.engine.simulated}
         if self.aime is not None:
             baseline, candidate = (self._diagnostic(item, 'validation') for item in (self._seed_id, key))
-            if candidate['accuracy'] < baseline['accuracy']:
-                raise LabToolError('AIME selection cannot regress relative to the seed on frozen validation')
             result['selection_evidence'] = {'baseline': baseline, 'candidate': candidate}
         return result
 
@@ -2587,12 +2543,13 @@ class MetaRSILab(MathLab):
         from .paper_harness import signature
         role = arguments['_role']
         indices = arguments.get('_indices')
+        paired = None
         if self.paper_kernel is not None and role == 'validation' and indices is None:
             from .aime_release import make_measurement
             key = arguments['candidate_id']
-            name = f'paired-validation-{key}.json'
+            paired = make_measurement(key, self._protocols[role], records)
             # Never return a second, inconsistent dev receipt against the first frozen vector.
-            self._write_named(name, make_measurement(key, self._protocols[role], records))
+            self._write_named(f'paired-validation-{key}.json', paired)
         # artifact-search per-item evidence, only where the split role allows it (dev); a sealed receipt has none.
         # `feedback` is the model's own observed failure cause per item, never a label or a parsed answer.
         per_item = role in aime.DEV_ROLES
@@ -2608,6 +2565,8 @@ class MetaRSILab(MathLab):
         return {**items, 'split': role, 'candidate_id': arguments['candidate_id'], 'baseline': arguments['baseline'],
                  'score': sum(record['correct'] for record in records) / len(records),
                  'protocol': PROFILE, 'protocol_id': self._protocols[role], 'training_performed': False,
+                 # The paired outcome vector (hashed item ids, no labels), for the Controller's release rule.
+                 **({'paired_outcomes': paired} if paired is not None else {}),
                  **({'trial_inputs_sha256': self._mounted_inputs_sha256} if self._mounted_inputs_sha256 is not None else {}),
                  **({'prompt_overlength': sum(row['finish_reason'] == 'prompt_budget' for row in records)}
                     if self.aime is not None and role in aime.DEV_ROLES else {})}

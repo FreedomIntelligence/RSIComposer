@@ -47,7 +47,10 @@ that the Math Lab serves, so the run config also declares that backend and
 The Controller also authors the model requests each proposal is built from; the
 Math Lab gates the replies and decodes none itself
 ([proposal authoring](../src/rsicomposer/algorithms/meta_rsi/README.md#model-driven-proposal-authoring)).
-The MetaRSI definitions are version 5.
+The Controller decides which candidate is released; the Math Lab checks the
+facts of that decision against its own measurements
+([release](../src/rsicomposer/algorithms/meta_rsi/README.md#release-in-the-controller)).
+The MetaRSI definitions are version 6.
 
 A preset is a starting configuration, not a verified reproduction. Datasets are
 not included; prepare the files that each preset names. A dash in the Guide

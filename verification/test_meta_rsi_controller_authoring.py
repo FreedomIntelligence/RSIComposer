@@ -42,6 +42,10 @@ TRAIN = {json.loads(line)['prompt'] for line in (loop.PRESET.parent / 'data/trai
 APPROVE = dict.fromkeys(('self_contained', 'unambiguous', 'gold_correct', 'derivation_consistent'), True)
 PAPER_DATA = [('route', loop._routed('data')), ('diagnose:data', _valid_diagnosis), ('domain:data', {'tasks': [BAD]}),
               STOP, KEEP]
+# Paper Data, then a Model portfolio of two recipes trained on it.
+DATA_THEN_MODEL = [('route', loop.DATA_MODEL), ('diagnose:data', _valid_diagnosis), ('domain:data', {'tasks': []}),
+                   ('diagnose:model', _valid_diagnosis), ('domain:model', {'candidates': [
+                       loop.MODEL_PROPOSAL, {'learning_rate_scale': 'base'}]}), STOP, KEEP]
 
 
 class _PaperDataModel(loop._ScriptedModel):
@@ -468,16 +472,14 @@ class PaperDataAuthoringTests(_Campaigns, unittest.TestCase):
         # 3 Host model calls (the decisions); Data then a Model portfolio took 14 steps and 5 calls. Both gave the
         # same candidate ids as now. Now Data costs `prepare` and one step per gate report, and each review,
         # diagnosis, proposal and revision is a Host model call of the Controller.
-        data_then_model = [('route', loop.DATA_MODEL), ('diagnose:data', _valid_diagnosis), ('domain:data', {'tasks': []}),
-                           ('diagnose:model', _valid_diagnosis), ('domain:model', {'candidates': [
-                               loop.MODEL_PROPOSAL, {'learning_rate_scale': 'base'}]}), STOP, KEEP]
-        # Step 2c (measured on db9fdd3, then now): the Model portfolio is screened by the Controller. Its replies are
-        # stored by one gate report, each recipe is derived and each fit evaluated on the whole search split, and the
-        # chosen fit needs no second search evaluation: Data then Model went from 15 to 19 steps (+4), with the
-        # same 9 model calls and the same candidates and transitions; Data alone is unchanged.
+        # The Model portfolio is screened by the Controller: its replies are stored by one gate report, each recipe
+        # is derived and each fit evaluated on the whole search split, and the chosen fit needs no second search
+        # evaluation. The release rule is the Controller's and costs no step: Data then Model takes 18 steps
+        # (15 on db9fdd3, 19 with a Lab `compare` per validated candidate) with the same 9 model calls and the
+        # same candidates and transitions; Data alone validates no candidate.
         for name, script, steps, calls, lab in (
                 ('data', PAPER_DATA, 11, 9, ['math.prepare', *['math.gate_authored'] * 3, 'math.propose']),
-                ('data then model', data_then_model, 19, 9, ['math.prepare', 'math.propose', 'math.prepare',
+                ('data then model', DATA_THEN_MODEL, 18, 9, ['math.prepare', 'math.propose', 'math.prepare',
                                                              'math.gate_authored', 'math.propose'])):
             with self.subTest(run=name), self.paper_data(script) as app:
                 result = app.run(wait_for_jobs=True)
@@ -488,23 +490,26 @@ class PaperDataAuthoringTests(_Campaigns, unittest.TestCase):
                 self.assertEqual(len(report['policy_decisions']) + len(report['authored_calls']), calls)
                 self.assertEqual(operations, lab)
 
-    def resumed(self, pending, nth):
-        """Run the paper Data campaign durably until the nth `pending` operation was sent, then resume it."""
-        with self.paper_data() as app:
+    def resumed(self, pending, nth, script=PAPER_DATA):
+        """Run a paper Data campaign durably until the nth `pending` operation was sent, then resume it."""
+        with self.paper_data(script) as app:
             self.assertEqual(app.run(wait_for_jobs=True).status, 'finished')
             uninterrupted = app.controller_report()
             names = [name for name, _ in loop._operations(app)]
         steps = [index for index, name in enumerate(names) if name == pending][nth] + 1
-        with self.paper_data(durable=True) as app:
+        with self.paper_data(script, durable=True) as app:
             self.assertEqual(app.run(wait_for_jobs=True, max_decision_steps=steps).status, 'step_limit')
             self.assertEqual(self.policy.s['pending']['name'], pending)
             before = len(self.policy.s['authoring_log'])
+            self.interrupted = self.policy.state()
         with self.open(Application.resume(self.root, modules=Registry().build(self.selection))) as app:
             self.assertEqual(app.run(wait_for_jobs=True).status, 'finished')
             resumed = app.controller_report()
         self.assertFalse(self.actor.script)
         self.assertEqual([row['candidate'] for row in resumed['attempts']],
                          [row['candidate'] for row in uninterrupted['attempts']])
+        self.assertEqual([term['term_release'] for term in resumed['terms']],
+                         [term['term_release'] for term in uninterrupted['terms']])
         self.assertEqual([(row['binding'], row['response_sha256'], row['stored']) for row in resumed['authored_calls']],
                          [(row['binding'], row['response_sha256'], row['stored'])
                           for row in uninterrupted['authored_calls']])
@@ -520,6 +525,16 @@ class PaperDataAuthoringTests(_Campaigns, unittest.TestCase):
     def test_durable_resume_after_a_gate_report_keeps_the_data_candidate(self):
         # Interrupted while the second report is pending: reviews, diagnosis, proposal and revision are authored.
         self.assertEqual(self.resumed('math.gate_authored', 1), 5)
+
+    def test_durable_resume_with_the_term_verdict_pending_keeps_the_release(self):
+        # Interrupted while the term release is pending: the frozen outcome vectors of the seed and the trained
+        # candidate are checkpointed Controller state, and the pending `select` carries the Controller's verdict.
+        self.resumed('math.select', 0, DATA_THEN_MODEL)
+        state = self.interrupted
+        verdict = state['pending']['args']['verdict']
+        self.assertEqual(set(state['paired']), {verdict['start'], verdict['working_end']})
+        self.assertEqual((verdict['decision'], state['pending']['args']['candidate']),
+                         ('released', verdict['working_end']))
 
 
 class RuleBasedModeTests(unittest.TestCase):
@@ -544,16 +559,18 @@ class RuleBasedModeTests(unittest.TestCase):
 
 
 class VersionTests(unittest.TestCase):
-    def test_metarsi_definitions_are_version_5(self):
+    def test_metarsi_definitions_are_version_6(self):
+        # Version 6: the Controller applies the paired release rule to the outcome vectors of validation receipts,
+        # and a paper `select` carries its term verdict, which the Lab checks against its frozen measurements.
         # Version 5: the Lab declares artifact-search/v1 (`register`, `evaluate(candidate_id, split, indices)`), a
         # paper Harness or Model proposal is screened by the Controller (`derive`, a `gate_authored` report, and a
         # `propose` naming its choice), and a rule-mode exemplar replay travels in `propose`. Version 4: paper Data
         # is authored by the Controller (`gate_authored`) and a model-driven `propose` carries its replies.
-        self.assertEqual(meta_rsi.VERSION, '5')
+        self.assertEqual(meta_rsi.VERSION, '6')
         catalog = Registry().describe()
         self.assertEqual({catalog[kind][name]['version'] for kind, name in (
             ('labs', 'meta_rsi'), ('methods', 'meta_rsi'), ('controllers', 'meta_rsi'),
-            ('controllers', 'meta_rsi_model'))}, {'5'})
+            ('controllers', 'meta_rsi_model'))}, {'6'})
 
 
 if __name__ == '__main__':

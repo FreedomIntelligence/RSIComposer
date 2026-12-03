@@ -1,4 +1,5 @@
-"""Fixed paired development selection; target-model policy cannot edit this contract."""
+"""Fixed paired development release: the facts two frozen outcome vectors show, and the rule a Controller applies
+to them. Target-model policy cannot edit this contract."""
 import math
 
 from . import aime
@@ -27,8 +28,8 @@ def make_measurement(candidate, protocol, records):
     return {'candidate': candidate, 'protocol_id': protocol, 'items': items}
 
 
-def compare(before, after, options, *, equivalent_reconciliation=False):
-    options = validate_release_options(options)
+def paired_facts(before, after):
+    """What two frozen outcome vectors on one development binding show, with no release rule applied."""
     if (not isinstance(before, dict) or not isinstance(after, dict) or any(
             set(x) != {'candidate', 'protocol_id', 'items'} or not aime.candidate_id(x['candidate']) or
             not aime.sha256_text(x['protocol_id']) or not isinstance(x['items'], dict) or not x['items'] or
@@ -39,16 +40,23 @@ def compare(before, after, options, *, equivalent_reconciliation=False):
     count = len(before['items'])
     won = sum(after['items'][key] and not value for key, value in before['items'].items())
     lost = sum(value and not after['items'][key] for key, value in before['items'].items())
-    delta = (won - lost) / count
+    return {'protocol_id': before['protocol_id'], 'incumbent': before['candidate'], 'candidate': after['candidate'],
+            'before_sha256': digest(before), 'after_sha256': digest(after),
+            'count': count, 'gained': won, 'regressed': lost, 'delta': (won - lost) / count}
+
+
+def compare(before, after, options, *, equivalent_reconciliation=False):
+    """The fixed release rule on the paired facts: eligible unless the regressions exceed the cap or the gain does
+    not exceed `min_gain`; a proven equivalent reconciliation that changes no outcome is eligible at `min_gain` 0."""
+    options = validate_release_options(options)
+    facts = paired_facts(before, after)
+    won, lost, count = facts['gained'], facts['regressed'], facts['count']
     same_accuracy_simplification = (equivalent_reconciliation is True and won == lost == 0 and options['min_gain'] == 0.)
     reject = ('regression_limit' if lost / count > options['max_regression_fraction'] else
-              'no_strict_development_gain' if delta <= options['min_gain'] and not same_accuracy_simplification else None)
-    return {'protocol': PROTOCOL, 'protocol_id': before['protocol_id'],
-            'incumbent': before['candidate'], 'candidate': after['candidate'],
-            'before_sha256': digest(before), 'after_sha256': digest(after), 'contract_sha256': digest(options),
-            'count': count, 'gained': won, 'regressed': lost, 'delta': delta,
-            'eligible': reject is None, 'reason': reject,
-             **({'basis': 'equivalent_reconciliation'} if same_accuracy_simplification else {})}
+              'no_strict_development_gain' if facts['delta'] <= options['min_gain'] and not same_accuracy_simplification
+              else None)
+    return {'protocol': PROTOCOL, **facts, 'contract_sha256': digest(options), 'eligible': reject is None,
+            'reason': reject, **({'basis': 'equivalent_reconciliation'} if same_accuracy_simplification else {})}
 
 
 def deployed_candidate(verdict):
