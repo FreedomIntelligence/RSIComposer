@@ -549,6 +549,54 @@ class RunSnapshot:
         except (OSError, ValueError, RecursionError):
             pass
 
+    def _evaluated(self, ident, row, data, scores, *, call_id, sealed=False, operation=None):
+        """Record one scored receipt as an evaluation of the stage in ``row``, once per ident."""
+        if not scores or ident in self.seen_evaluations:
+            return False
+        self.seen_evaluations.add(ident)
+        coordinates = self.coordinates(row)
+        model = None if sealed else data.get('model')
+        request = data.get('request') if isinstance(data.get('request'), dict) else {}
+        split = row.get('split') or request.get('split') or data.get('split') or data.get('role')
+        split = split if token(split) else None
+        operation = operation if isinstance(operation, str) else row['operation']
+        metric = self.lab_metrics.get(operation.split('.', 1)[0], {})
+        metric = metric if isinstance(metric, dict) else {}
+        subject = None if sealed else data.get('candidate_id') or model or request.get('candidate_id')
+        subject = subject if token(subject) else ident
+        benchmark = data.get('benchmark') or request.get('benchmark')
+        benchmark = benchmark if token(benchmark) else None
+        protocols = data.get('benchmarks')
+        protocols = {name: ref for name, ref in protocols.items() if token(name)} if isinstance(protocols, dict) else {}
+        if benchmark is None and len(protocols) == 1:
+            benchmark = next(iter(protocols))
+        measurements = {benchmark: scores}
+        for name in protocols:
+            prefix = name + '_'
+            per_bench = {key.removeprefix(prefix): value for key, value in scores.items() if key.startswith(prefix)}
+            if name != benchmark and per_bench:
+                measurements[name] = per_bench
+        if isinstance(data.get('by_benchmark'), dict):
+            for name, result in data['by_benchmark'].items():
+                if token(name) and isinstance(result, dict):
+                    measurements[name] = numeric_fields(result.get('quality_metrics', result.get('metrics', result)))
+        for name, values in measurements.items():
+            if values:
+                # A benchmark row may use a different scorer than the Lab's primary aggregate.
+                primary = metric.get('name') if name == benchmark else None
+                primary = primary if primary in values else None
+                self._fact('host.evaluated', ident, name, scope=ident, subject=subject, call_id=call_id,
+                           links={'evaluates': [subject]}, fields={'benchmark': name, 'split': split,
+                               'model': model, 'metrics': values, 'protocol': protocols.get(name),
+                               'scorer': metric.get('scorer') if primary else None,
+                               'direction': metric.get('direction') if primary else None, 'primary_metric': primary})
+        self.data['evaluations'].append({'evaluation_id': ident, **coordinates,
+            'split': {'validation': 'dev', 'development': 'dev'}.get(split, split), 'benchmark': benchmark,
+            'model': model if isinstance(model, str) and PUBLIC_ID.fullmatch(model) else row.get('model'),
+            'label': row.get('label'), 'round': row.get('round'), 'timestamp': now(),
+            'elapsed_seconds': round(monotonic() - self.clock, 3), 'metrics': scores})
+        return True
+
     def record(self, event):
         if not isinstance(event, dict):
             return
@@ -615,50 +663,17 @@ class RunSnapshot:
                 self.add_artifact(model, 'checkpoint', model=model, **coordinates)
             if not sealed and data.get('dataset') and grouped['collection']:
                 self.add_artifact('accepted.jsonl', 'training_data', **coordinates)
-            request = data.get('request') if isinstance(data.get('request'), dict) else {}
-            split = row.get('split') or request.get('split') or data.get('split') or data.get('role')
-            split = split if token(split) else None
-            if status == 'completed' and grouped['quality_metrics'] and ident not in self.seen_evaluations:
-                self.seen_evaluations.add(ident)
-                alias = row['operation'].split('.', 1)[0]
-                metric = self.lab_metrics.get(alias, {})
-                metric = metric if isinstance(metric, dict) else {}
-                subject = None if sealed else data.get('candidate_id') or model or request.get('candidate_id')
-                subject = subject if token(subject) else ident
-                benchmark = data.get('benchmark') or request.get('benchmark')
-                benchmark = benchmark if token(benchmark) else None
-                scores = grouped['quality_metrics']
-                protocols = data.get('benchmarks')
-                protocols = {name: ref for name, ref in protocols.items() if token(name)} if isinstance(protocols, dict) else {}
-                if benchmark is None and len(protocols) == 1:
-                    benchmark = next(iter(protocols))
-                measurements = {benchmark: scores}
-                for name in protocols:
-                    prefix = name + '_'
-                    per_bench = {key.removeprefix(prefix): value for key, value in scores.items() if key.startswith(prefix)}
-                    if name != benchmark and per_bench:
-                        measurements[name] = per_bench
-                if isinstance(data.get('by_benchmark'), dict):
-                    for name, result in data['by_benchmark'].items():
-                        if token(name) and isinstance(result, dict):
-                            measurements[name] = numeric_fields(result.get('quality_metrics', result.get('metrics', result)))
-                for name, scores in measurements.items():
-                    if scores:
-                        # A benchmark row may use a different scorer than the Lab's primary aggregate.
-                        primary = metric.get('name') if name == benchmark else None
-                        primary = primary if primary in scores else None
-                        self._fact('host.evaluated', ident, name, scope=ident, subject=subject, call_id=call_id,
-                                   links={'evaluates': [subject]}, fields={'benchmark': name, 'split': split,
-                                       'model': model, 'metrics': scores, 'protocol': protocols.get(name),
-                                       'scorer': metric.get('scorer') if primary else None,
-                                       'direction': metric.get('direction') if primary else None, 'primary_metric': primary})
-                self.data['evaluations'].append({'evaluation_id': ident, **coordinates,
-                    'split': {'validation': 'dev', 'development': 'dev'}.get(split, split), 'benchmark': benchmark,
-                    'model': model if isinstance(model, str) and PUBLIC_ID.fullmatch(model) else row.get('model'),
-                    'label': row.get('label'), 'round': row.get('round'), 'timestamp': now(),
-                    'elapsed_seconds': round(monotonic() - self.clock, 3), 'metrics': grouped['quality_metrics']})
-                if not sealed:
-                    self.evaluation_samples(data.get('evidence'), **coordinates)
+            if status == 'completed' and not sealed and isinstance(data.get('evaluations'), list):
+                # A nested run reports the scored receipts of its child run: each one is an
+                # evaluation the child measured, shown under the operation that returned it.
+                for nested in data['evaluations'][:LIMITS['evaluations']]:
+                    if isinstance(nested, dict) and token(nested.get('call_id')):
+                        self._evaluated(nested['call_id'], row, nested, numeric_fields(nested.get('quality_metrics')),
+                                        call_id=call_id, operation=nested.get('operation'))
+            if (status == 'completed'
+                    and self._evaluated(ident, row, data, grouped['quality_metrics'], call_id=call_id, sealed=sealed)
+                    and not sealed):
+                self.evaluation_samples(data.get('evidence'), **coordinates)
             if receipt.get('simulated') is True:
                 self.data['simulated'] = True
             execution = grouped.get('execution_metrics')

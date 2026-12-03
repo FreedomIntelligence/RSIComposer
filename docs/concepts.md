@@ -115,8 +115,9 @@ that decision work stays in the Controller.
 
 The Controller is also replaceable at run time. The
 [Self-Reflection Lab](../src/rsicomposer/labs/self_reflection/lab.py) builds
-candidate Controllers and tests them in nested runs. The current Controller then
-decides whether to adopt one. The host adopts only after the candidate has
+candidate Controllers and tests them in nested runs. The result of a nested run
+references the child's evidence and lists the evaluations the child measured. The
+current Controller then decides whether to adopt one. The host adopts only after the candidate has
 restored and bound its execution view. Controller factories must return their
 own Policy and Harness instances. The outgoing Policy and Harness need state
 ports for archiving, even when the workspace itself is not durable. Any installed

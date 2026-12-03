@@ -24,6 +24,28 @@ from .process_identity import process_identity, process_group_alive
 from .resources import ResourceRequest
 
 
+def _child_evaluations(events):
+    """The child's scored Lab receipts, so the parent's receipt states what the child measured.
+
+    Each row repeats facts already in the evidence: the child's call, the candidate and
+    split it scored, and the metrics the child's Lab returned.
+    """
+    rows = []
+    for event in events if isinstance(events, list) else ():
+        output = event.get('output') if isinstance(event, dict) else None
+        data = output.get('data') if isinstance(output, dict) else None
+        if (not isinstance(data, dict) or event.get('kind') != 'receipt' or event.get('source') != 'lab'
+                or output.get('status') != 'completed' or not isinstance(data.get('quality_metrics'), dict)
+                or not data['quality_metrics'] or not isinstance(output.get('call_id'), str)):
+            continue
+        request = event.get('request') if isinstance(event.get('request'), dict) else {}
+        rows.append({'call_id': output['call_id'], 'operation': request.get('name'),
+                     'simulated': output.get('simulated'),
+                     **{key: deepcopy(data[key]) for key in ('candidate_id', 'split', 'model', 'benchmark',
+                                                             'benchmarks', 'quality_metrics') if key in data}})
+    return rows
+
+
 class _LocalAttachment:
     """Observe the original supervisor; an absent PID never proves cleanup."""
     def __init__(self, descriptor):
@@ -388,7 +410,8 @@ class NestedRun:
                 'events': self._import_evidence(job, value)}), kind='nested-run-evidence')
             outcome = {'status': 'succeeded', 'error': None, 'result': {
                 'child_run_id': ident, 'parent_call_id': value['parent_call_id'],
-                'evidence_ref': asdict(evidence), 'validation': value['validation'], 'budget_used': usage}}
+                'evidence_ref': asdict(evidence), 'validation': value['validation'], 'budget_used': usage,
+                'evaluations': _child_evaluations(value['evidence'])}}
         else:
             outcome = {'status': 'failed', 'error': 'Nested child failed; see its owned worker log', 'result': None}
         job['phase'], job['outcome'] = 'terminal', outcome

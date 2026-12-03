@@ -98,6 +98,13 @@ report_version_evaluation('candidate-2', evaluation_call_id)
 report_version_selection('candidate-2', step=2, action='selected', event_id=decision_id)
 ```
 
+An evaluation is a completed operation whose receipt carries `quality_metrics`; its
+ID is the operation's call ID. A nested run measures inside its child run, so its
+result receipt lists the child's scored receipts under `evaluations`. The Monitor
+records each of them once, under the parent operation that first returned it, with
+the child's call ID as the evaluation ID. A Controller links a version to a nested
+measurement with that child call ID.
+
 Use a stable public ID per candidate or attempt. Omit `parent_ids` if ancestry is
 unknown, or pass `()` if the version intentionally has no parents. References to
 prior decisions can be reported as `source_decision_ids`; they do not become parent
