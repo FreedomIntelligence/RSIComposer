@@ -26,6 +26,9 @@ MAX_PANEL_METRICS = CONTRACT['max_panel_metrics']
 MAX_METRIC_DEFINITIONS = CONTRACT['max_metric_definitions']
 MAX_METRIC_POINTS = CONTRACT['max_metric_points']
 MAX_EVENT_BYTES = CONTRACT['max_observation_event_bytes']
+MAX_DEVICES = CONTRACT['max_devices']
+MAX_DEVICE_SAMPLES = CONTRACT['max_device_samples']
+DEVICE_SOURCES = ("CUDA_VISIBLE_DEVICES", "resources")
 EVENT_ID = re.compile(r'[A-Za-z0-9_.-]{1,200}\Z')
 EVENT_REF = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.:/-]{0,199}\Z')
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -499,6 +502,42 @@ def budget_only(value):
     return result
 
 
+def devices_only(value):
+    """GPU telemetry of the run's own devices; malformed GPUs and samples are dropped."""
+    if not isinstance(value, dict) or not isinstance(value.get("gpus"), list):
+        return None
+
+    def count(number):
+        return type(number) is int and 0 <= number <= 2**53
+
+    def amount(number, high=2**53):
+        return (count(number) or type(number) is float and math.isfinite(number) and number >= 0) and number <= high
+
+    gpus, seen = [], set()
+    for gpu in value["gpus"]:
+        if len(gpus) == MAX_DEVICES:
+            break
+        if (not isinstance(gpu, dict) or not count(gpu.get("index")) or gpu["index"] in seen
+                or not isinstance(gpu.get("name"), str) or not 0 < len(gpu["name"]) <= 100
+                or not count(gpu.get("memory_total_mib")) or not isinstance(gpu.get("samples"), list)):
+            continue
+        seen.add(gpu["index"])
+        samples = [[elapsed, utilization, used, power] for sample in gpu["samples"][-MAX_DEVICE_SAMPLES:]
+                   if isinstance(sample, list) and len(sample) == 4
+                   for elapsed, utilization, used, power in (sample,)
+                   if amount(elapsed) and amount(utilization, 100) and count(used) and (power is None or amount(power))]
+        gpus.append({"index": gpu["index"], "name": gpu["name"], "memory_total_mib": gpu["memory_total_mib"],
+                     "samples": samples})
+    if not gpus:
+        return None
+    result = {"gpus": gpus}
+    if count(value.get("interval_seconds")):
+        result["interval_seconds"] = value["interval_seconds"]
+    if value.get("source") in DEVICE_SOURCES:
+        result["source"] = value["source"]
+    return result
+
+
 def version_history_only(raw):
     # IDs are opaque public tokens; contents, arbitrary metadata and paths stay private.
     def ident(value):
@@ -594,6 +633,12 @@ def run_summary(snapshot):
         summary["method"] = method
     if isinstance(snapshot.get("budget"), dict):
         summary["budget"] = snapshot["budget"]
+    # Latest reading per GPU; the history stays in the run snapshot.
+    latest = [{"index": gpu["index"], "name": gpu["name"], "utilization_percent": gpu["samples"][-1][1],
+               "memory_used_mib": gpu["samples"][-1][2], "memory_total_mib": gpu["memory_total_mib"]}
+              for gpu in (snapshot.get("devices") or {}).get("gpus", ()) if gpu["samples"]]
+    if latest:
+        summary["devices"] = latest
     sealed = {row.get("call_id") or row.get("decision_id") for row in snapshot.get("decisions", ())
               if isinstance(row, dict) and row.get("phase") == "host_finish"}
     facts = [event.get("fields") or {} for event in snapshot.get("observation_events", ())
@@ -643,6 +688,9 @@ def project_snapshot(raw, run_id):
     budget = budget_only(raw.get("budget"))
     if budget:
         result["budget"] = budget
+    devices = devices_only(raw.get("devices"))
+    if devices:
+        result["devices"] = devices
     result.update(version_history_only(raw))
     if raw.get('observation_status') == 'degraded':
         result['observation_status'] = 'degraded'

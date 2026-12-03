@@ -49,7 +49,8 @@ Hover a run and tick it to compare.
 - **Board.** The header says in one sentence what the run is doing (the Controller's latest
   reason and the operation running now, with its timer), then the best score on the selection
   split and its gain over the first evaluation. Cards show decision steps and model calls
-  against their limits, operations, evaluation receipts and elapsed time. A red banner names
+  against their limits, operations, evaluation receipts, GPU utilization and memory, and elapsed
+  time. A red banner names
   the latest failed operation and opens its receipt. Flags mark a simulated run, degraded
   monitoring and a live run that has published nothing for ten minutes. Below:
   - *Quality* opens with a sentence such as "Best 0.667 (operation #26, round 3), 33.3 pt
@@ -63,10 +64,12 @@ Hover a run and tick it to compare.
     text as a line diff against its parent.
   - *Operations* lists every operation, newest first and grouped by round, filterable by Lab,
     evaluations or failures. Selecting one opens its receipt: the Controller decision and
-    reason, the call's public arguments, the Lab's receipt summary or error, metrics, method
-    events, samples, artifacts and log lines. When the snapshot window is full, earlier
+    reason, the call's public arguments, the Lab's receipt summary or error, GPU utilization
+    during the operation, the metrics it logged over time (e.g. loss by step), method events,
+    samples, artifacts and log lines. When the snapshot window is full, earlier
     operations can be loaded from the event log (name and status only).
-- **Metrics.** Every reported scalar, grouped by the prefix before the last `/`, with one
+- **Metrics.** GPU utilization and memory of the run's own GPUs over time come first. Then every
+  reported scalar, grouped by the prefix before the last `/`, with one
   line per reported `series`. The x axis is the reported step, observation order or elapsed
   time; an EMA can be overlaid on the raw line. A chart opens enlarged; drag to zoom,
   double-click to reset.
@@ -225,7 +228,16 @@ current Runner invocation, so it restarts on resume) and `model_calls` (`attempt
 it settles). A sealed final evaluation has no Controller decision. Snapshots written before
 these fields existed still open; the board then rebuilds decision ticks from operation rows
 and labels the decision count as approximate. Each row of `/api/runs` also has a `summary`
-with the method, the budget and the last 24 primary-metric values on the selection split.
+with the method, the budget, the last 24 primary-metric values on the selection split and the
+latest GPU readings.
+
+`devices` holds GPU telemetry of the run's own GPUs: `interval_seconds`, `source` and per GPU
+`index`, `name`, `memory_total_mib` and up to 240 `samples` of `[elapsed_seconds,
+utilization_percent, memory_used_mib, power_w]` on the run clock. The producer reads
+`nvidia-smi` every 30 seconds (`RSICOMPOSER_MONITOR_GPU_INTERVAL` changes it, `0` turns it off)
+for the GPUs in `CUDA_VISIBLE_DEVICES`, or in the run config's local resource pools when that
+is unset; it never samples other GPUs of a shared machine. A missing or failing `nvidia-smi`
+stops sampling with one warning in the run log; the run itself is unaffected.
 Viewing a run does not exercise the framework's checkpoint or restore protocol.
 Continuing a durable run in place preserves the history in its existing
 `monitor.json`. A portable execution snapshot does not bundle that public file.

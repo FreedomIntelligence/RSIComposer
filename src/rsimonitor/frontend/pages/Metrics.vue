@@ -15,6 +15,16 @@
     <p v-if="view.snap.history_window?.truncated" class="window-note">{{ t('只显示最近的指标点') }}<Tip :text="t('快照只保留最近的指标点；完整记录在运行目录的 observations.jsonl。')" /></p>
     <div class="body">
       <p v-if="!names.length" class="empty">{{ t('还没有指标。在代码里调用 rsicomposer.log({...}) 就会出现在这里。') }}</p>
+      <section v-if="gpuCharts.length" class="group">
+        <h3>GPU <span class="faint">{{ gpuCharts.length }}</span><Tip :text="t('本实验使用的卡，每 {p0} 秒采样一次；横轴为运行时间。', {p0: devices.interval})" /></h3>
+        <div class="grid">
+          <article v-for="chart in gpuCharts" :key="chart.name" class="mcard">
+            <header><span class="mono">{{ chart.name }}</span><b class="num">{{ chart.lastText }}</b></header>
+            <LineChart :series="chart.series" :height="170" :direct-labels="false" :y-domain="chart.domain" :fit-y="false"
+              :x-format="x => duration(x)" :x-title="x => duration(x)" :y-format="chart.format" :label="chart.name" />
+          </article>
+        </div>
+      </section>
       <section v-for="group in groups" :key="group.name" class="group">
         <h3>{{ group.name || t('未分组') }} <span class="faint">{{ group.charts.length }}</span></h3>
         <div class="grid">
@@ -47,7 +57,7 @@ import LineChart from '../components/LineChart.vue';
 import Tip from '../components/Tip.vue';
 import {t} from '../app/i18n.js';
 import {duration, metricFormat, metricText} from '../app/format.js';
-import {metricFamily, metricGroups, namespaceOf} from '../app/model.js';
+import {devicesOf, metricFamily, metricGroups, namespaceOf} from '../app/model.js';
 const props = defineProps({view: {type: Object, required: true}});
 const MAX_SERIES = 8, COLORS = ['var(--s1)', 'var(--s2)', 'var(--s3)', 'var(--s4)', 'var(--s5)', 'var(--s6)', 'var(--s7)', 'var(--s8)'];
 const query = ref(''), smoothing = ref(0), expanded = ref('');
@@ -89,6 +99,22 @@ const closeOnEscape = event => { if (event.key === 'Escape' && expanded.value) {
 onMounted(() => addEventListener('keydown', closeOnEscape, true));
 onBeforeUnmount(() => removeEventListener('keydown', closeOnEscape, true));
 const big = computed(() => expanded.value && byName.value.has(expanded.value) ? chartOf(expanded.value) : null);
+const devices = computed(() => devicesOf(props.view.snap));
+const GPU_COLORS = ['var(--s1)', 'var(--s2)', 'var(--s3)', 'var(--s4)', 'var(--s5)', 'var(--s6)', 'var(--s7)', 'var(--s8)'];
+const gpuCharts = computed(() => {
+  const d = devices.value;
+  if (!d) return [];
+  const line = (column, scale = 1) => d.gpus.map((gpu, i) => ({key: 'gpu' + gpu.index, label: 'GPU ' + gpu.index, color: GPU_COLORS[i % 8],
+    points: gpu.samples.filter(s => Number.isFinite(s[column])).map(s => ({x: s[0], y: s[column] * scale}))}));
+  const total = Math.max(...d.gpus.map(gpu => gpu.memory_total_mib || 0)) / 1024;
+  const avg = list => list.reduce((a, b) => a + b, 0) / Math.max(1, list.length);
+  return [
+    {name: t('利用率'), series: line(1), domain: [0, 100], format: v => Math.round(v) + '%',
+      lastText: Math.round(avg(d.gpus.map(g => g.samples.at(-1)[1]))) + '%'},
+    {name: t('显存（GB）'), series: line(2, 1 / 1024), domain: [0, Math.ceil(total || 1)], format: v => Math.round(v) + '',
+      lastText: Math.round(avg(d.gpus.map(g => g.samples.at(-1)[2])) / 1024) + ' GB'},
+  ];
+});
 const groups = computed(() => {
   const needle = query.value.trim().toLowerCase(), map = new Map();
   for (const name of names.value) {

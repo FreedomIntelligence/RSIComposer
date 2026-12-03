@@ -180,3 +180,30 @@ export function sealedName(ev, index, t) {
   if (/selected|final|best|chosen/i.test(label)) return t('选中');
   return label || String(index + 1);
 }
+
+/** GPU telemetry of the run's own devices: samples are [elapsed_seconds, utilization %, memory used MiB, power W]. */
+export function devicesOf(snap) {
+  const block = snap.devices;
+  const gpus = (Array.isArray(block?.gpus) ? block.gpus : []).filter(gpu => Array.isArray(gpu.samples) && gpu.samples.length);
+  return gpus.length ? {interval: block.interval_seconds || 30, source: block.source, gpus} : null;
+}
+
+/** Utilization and memory over a window of the run clock (seconds); null bounds mean open. Averages over samples. */
+export function deviceWindow(devices, from = null, to = null) {
+  if (!devices) return null;
+  let util = 0, n = 0, used = 0, total = 0, peak = 0;
+  for (const gpu of devices.gpus) {
+    const inside = gpu.samples.filter(([t]) => (from === null || t >= from) && (to === null || t <= to));
+    for (const [, u, m] of inside) { util += u; n += 1; peak = Math.max(peak, m); }
+    const last = inside.at(-1);
+    if (last) { used += last[2]; total += gpu.memory_total_mib || 0; }
+  }
+  return n ? {util: util / n, samples: n, usedMiB: used, totalMiB: total, peakMiB: peak, gpus: devices.gpus.length} : null;
+}
+
+/** The window of one operation on the run clock. */
+export function operationWindow(view, op) {
+  if (!op?.start || !view.start) return null;
+  const end = op.end ?? (view.live ? Date.now() : view.end);
+  return [(op.start - view.start) / 1000, (end - view.start) / 1000];
+}

@@ -13,6 +13,7 @@ from uuid import uuid4
 from rsicomposer.runtime.observation import Observations, activate, current_observations
 from rsicomposer.runtime.observation.facts import observation_id, token
 from rsicomposer.runtime.observation.journal import ObservationJournal
+from rsicomposer.runtime.orchestration.gpu_telemetry import GpuSampler
 from rsicomposer.runtime.storage.files import atomic_write, json_bytes
 
 
@@ -28,9 +29,10 @@ LIMITS = {'decisions': CONTRACT['max_rows'], 'evaluations': CONTRACT['max_rows']
           'logs': CONTRACT['max_logs'], 'observation_events': CONTRACT['max_observation_events'],
           'controller_decisions': CONTRACT['max_rows']}
 VERSION_LIMITS = {'versions': CONTRACT['max_rows'], 'version_selections': CONTRACT['max_rows']}
+MAX_DEVICES, MAX_DEVICE_SAMPLES = CONTRACT['max_devices'], CONTRACT['max_device_samples']
 # Shed the bulkiest history first when a snapshot would exceed what the monitor accepts.
 SHED_ORDER = ('metric_points', 'samples', 'logs', 'events', 'versions', 'version_selections', 'observation_events',
-              'controller_decisions')
+              'controller_decisions', 'devices')
 
 
 def now():
@@ -46,6 +48,22 @@ def numeric_fields(values):
         return {}
     return {key: value for key, value in values.items()
             if isinstance(key, str) and re.fullmatch(r'[\w./-]{1,100}', key) and numeric(value)}
+
+
+def device_history(value):
+    """Well-formed GPU rows of an earlier snapshot's `devices` block, for a resumed run."""
+    gpus = value.get('gpus') if isinstance(value, dict) else None
+    rows = {}
+    for gpu in gpus if isinstance(gpus, list) else ():
+        if (isinstance(gpu, dict) and type(gpu.get('index')) is int and 0 <= gpu['index'] <= 2**53
+                and gpu['index'] not in rows and isinstance(gpu.get('name'), str) and 0 < len(gpu['name']) <= 100
+                and type(gpu.get('memory_total_mib')) is int and gpu['memory_total_mib'] >= 0
+                and isinstance(gpu.get('samples'), list)):
+            rows[gpu['index']] = {key: gpu[key] for key in ('index', 'name', 'memory_total_mib')} | {'samples': [
+                list(sample) for sample in gpu['samples'][-MAX_DEVICE_SAMPLES:]
+                if isinstance(sample, list) and len(sample) == 4 and all(numeric(v) for v in sample[:3])
+                and (sample[3] is None or numeric(sample[3]))]}
+    return list(rows.values())[:MAX_DEVICES]
 
 
 def attribute(row):
@@ -157,6 +175,13 @@ class RunSnapshot:
                 self.data[key] = {**self.data.get(key, {}), **previous[key]}
         if type(previous.get('simulated')) is bool:
             self.data['simulated'] = previous['simulated']
+        gpus = device_history(previous.get('devices'))
+        if gpus:
+            # The next reading of this invocation restates its own interval and source.
+            interval, source = previous['devices'].get('interval_seconds'), previous['devices'].get('source')
+            self.data['devices'] = {**({'interval_seconds': interval} if type(interval) is int and interval >= 0 else {}),
+                                    **({'source': source} if source in ('CUDA_VISIBLE_DEVICES', 'resources') else {}),
+                                    'gpus': gpus}
         self.stages = {row.get('call_id') or row['decision_id']: row for row in self.data.pop('decisions')
                        if isinstance(row.get('decision_id'), str) and isinstance(row.get('operation'), str)}
         for row in self.stages.values():
@@ -196,11 +221,20 @@ class RunSnapshot:
         encoded = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode('utf-8')
         # The monitor rejects larger files outright; keep the newest half of bulky lists until it fits.
         # observations.jsonl still holds every metric point.
+        def length(name):
+            if name == 'devices':
+                return max((len(gpu['samples']) for gpu in payload.get('devices', {}).get('gpus', ())), default=0)
+            return len(payload.get(name, ()))
         while len(encoded) > CONTRACT['max_bytes']:
-            key = max(SHED_ORDER, key=lambda name: len(payload.get(name, ())))
-            if len(payload[key]) < 2:
+            key = max(SHED_ORDER, key=length)
+            if length(key) < 2:
                 break
-            payload[key] = payload[key][len(payload[key]) // 2:]
+            if key == 'devices':
+                # Every GPU keeps its identity; only the older half of its samples goes.
+                payload[key] = {**payload[key], 'gpus': [{**gpu, 'samples': gpu['samples'][len(gpu['samples']) // 2:]}
+                                                         for gpu in payload[key]['gpus']]}
+            else:
+                payload[key] = payload[key][len(payload[key]) // 2:]
             payload['history_window'] = {'truncated': True}
             encoded = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode('utf-8')
         temporary = None
@@ -696,6 +730,22 @@ class RunSnapshot:
         self.data['resources']['allocated_gpu_count'] = len(devices)
         self.publish()
 
+    def observe_gpus(self, interval, source, gpus):
+        """One nvidia-smi reading of the run's GPUs, on the run clock that workflow.elapsed_seconds uses."""
+        elapsed = round(monotonic() - self.clock, 3)
+        known = {gpu['index']: gpu for gpu in self.data.get('devices', {}).get('gpus', ())}
+        current = [{'index': gpu['index'], 'name': gpu['name'], 'memory_total_mib': gpu['memory_total_mib'],
+                    'samples': [*known.get(gpu['index'], {}).get('samples', ()),
+                                [elapsed, gpu['utilization_percent'], gpu['memory_used_mib'], gpu['power_w']]
+                                ][-MAX_DEVICE_SAMPLES:]}
+                   for gpu in gpus]
+        indices = {gpu['index'] for gpu in current}
+        rows = (current + [gpu for index, gpu in known.items() if index not in indices])[:MAX_DEVICES]
+        # Replaced, never mutated: the observer thread may be encoding the previous block.
+        self.data['devices'] = {'interval_seconds': interval, 'source': source,
+                                'gpus': sorted(rows, key=lambda gpu: gpu['index'])}
+        self.publish()
+
     def fail(self, exception_name):
         row = self.stages.get(self.current_id)
         status = 'cancelled' if exception_name == 'KeyboardInterrupt' else 'failed'
@@ -732,7 +782,12 @@ def run_monitored(app, *, rounds, max_decision_steps, framework=None, experiment
         observations.degraded('Could not read Lab metric declarations: ' + metric_error)
     publisher._publish_deferred = True
     with activate(observations, inbox=Path(config.data_dir) / 'log-inbox', background=True):
-        return _run(app, publisher, observations, rounds, max_decision_steps, probe_paths)
+        sampler = GpuSampler(publisher, observations.lock, os.environ, getattr(config, 'resources', None))
+        sampler.start()
+        try:
+            return _run(app, publisher, observations, rounds, max_decision_steps, probe_paths)
+        finally:
+            sampler.stop()
 
 
 def _run(app, publisher, observations, rounds, max_decision_steps, probe_paths):

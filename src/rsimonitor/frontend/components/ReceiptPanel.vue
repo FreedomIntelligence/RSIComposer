@@ -42,6 +42,11 @@
         <div class="meter"><i :style="{width: Math.min(100, (op.step || 0) / op.total_steps * 100) + '%'}"></i></div>
         <span class="num small">{{ op.step || 0 }} / {{ op.total_steps }}</span>
       </section>
+      <section v-if="devices" class="gpu">
+        <h3>{{ t('GPU（此操作期间）') }}</h3>
+        <p v-if="during" class="num">{{ t('平均利用率 {p0}% · 显存峰值 {p1} GB · {p2} 个采样', {p0: Math.round(during.util), p1: Math.round(during.peakMiB / 1024), p2: during.samples}) }}</p>
+        <p v-else class="faint small">{{ t('操作太短，期间没有采样') }}</p>
+      </section>
       <section v-if="curves.length" class="curves">
         <h3>{{ op.live ? t('进度') : t('过程曲线') }}</h3>
         <div v-for="curve in curves" :key="curve.name" class="curve">
@@ -94,7 +99,7 @@ import LineChart from './LineChart.vue';
 import Tip from './Tip.vue';
 import {t} from '../app/i18n.js';
 import {clock, duration, metricFormat, metricText} from '../app/format.js';
-import {logText} from '../app/model.js';
+import {deviceWindow, devicesOf, logText, operationWindow} from '../app/model.js';
 import {store} from '../app/store.js';
 const props = defineProps({view: {type: Object, required: true}, selected: {type: String, default: ''}});
 const emit = defineEmits(['select']);
@@ -136,6 +141,11 @@ const curves = computed(() => {
       return {name, short: name.slice(name.lastIndexOf('/') + 1), stepped, last: points.at(-1).value, step: stepped ? points.at(-1).step : null,
         series: [{key: name, label: '', color: 'var(--s1)', points: points.map((p, i) => ({x: stepped ? p.step : i + 1, y: p.value}))}]};
     });
+});
+const devices = computed(() => devicesOf(props.view.snap));
+const during = computed(() => {
+  const window = operationWindow(props.view, op.value);
+  return window ? deviceWindow(devices.value, window[0], window[1] + (devices.value?.interval || 30) / 2) : null;
 });
 const metrics = computed(() => Object.entries(op.value?.metrics || {}).filter(([, value]) => Number.isFinite(value)));
 const forCall = list => (Array.isArray(list) ? list : []).filter(row => row.call_id ? row.call_id === op.value?.call_id : row.decision_id === op.value?.decision_id);

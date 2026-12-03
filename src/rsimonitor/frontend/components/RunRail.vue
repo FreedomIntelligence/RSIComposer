@@ -13,6 +13,7 @@
           <span class="meta">
             <span v-if="run.summary?.method">{{ run.summary.method }}</span>
             <span v-if="statusTone(run.status) === 'live'" class="live-text num">{{ t('已运行 {p0}', {p0: duration((store.now - Date.parse(run.started_at)) / 1000)}) }}</span>
+            <span v-if="statusTone(run.status) === 'live' && gpuText(run)" class="num">{{ gpuText(run) }}</span>
             <span v-else>{{ statusName(run.status) }} · {{ ago(store.now - Date.parse(run.updated_at)) }}</span>
           </span>
         </button>
@@ -36,6 +37,11 @@ import {t} from '../app/i18n.js';
 import {ago, duration, statusName, statusTone} from '../app/format.js';
 import {orderedRuns, selectRun, setView, store, toggleCompare} from '../app/store.js';
 const query = ref('');
+/** Latest utilization over the run's GPUs, from the run list summary. */
+function gpuText(run) {
+  const gpus = Array.isArray(run.summary?.devices) ? run.summary.devices.filter(g => Number.isFinite(g.utilization_percent)) : [];
+  return gpus.length ? `GPU ${Math.round(gpus.reduce((a, g) => a + g.utilization_percent, 0) / gpus.length)}%` : '';
+}
 const runs = computed(() => {
   const needle = query.value.trim().toLowerCase();
   return orderedRuns(store.runs).filter(run => !needle || [run.run_id, run.experiment_name, run.summary?.method, run.project?.name]

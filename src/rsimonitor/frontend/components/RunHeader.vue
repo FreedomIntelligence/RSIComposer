@@ -36,6 +36,11 @@
       <dd class="num">{{ view.budget.calls.attempted }}<small v-if="view.budget.calls.limit"> / {{ view.budget.calls.limit }}</small></dd>
       <div v-if="view.budget.calls.limit" class="meter"><i :style="{width: share(view.budget.calls.attempted, view.budget.calls.limit)}"></i></div>
     </div>
+    <div v-if="gpu" class="kpi">
+      <dt>{{ view.live ? t('GPU 利用率') : t('GPU 平均利用率') }}<Tip :text="t('每 {p0} 秒采样一次本实验使用的 {p1} 张卡。运行中显示最近一次采样，结束后显示整个实验的平均值。', {p0: devices.interval, p1: devices.gpus.length})" /></dt>
+      <dd class="num">{{ Math.round(gpu.util) }}%<small> {{ t('显存 {p0} / {p1} GB', {p0: gb(gpu.usedMiB), p1: gb(gpu.totalMiB)}) }}</small></dd>
+      <div class="meter"><i :style="{width: share(gpu.util, 100)}"></i></div>
+    </div>
     <div class="kpi"><dt>{{ t('运行时长') }}</dt><dd class="num">{{ duration(elapsed) }}</dd></div>
   </dl>
 </template>
@@ -46,7 +51,7 @@ import StatusPill from './StatusPill.vue';
 import Tip from './Tip.vue';
 import {t} from '../app/i18n.js';
 import {ago, dateTime, duration, metricText, splitName} from '../app/format.js';
-import {failures, latestReason, resultSummary, selectionSplit} from '../app/model.js';
+import {deviceWindow, devicesOf, failures, latestReason, resultSummary, selectionSplit} from '../app/model.js';
 import {openOperation, setView, store} from '../app/store.js';
 const props = defineProps({view: {type: Object, required: true}});
 const TABS = [['board', '看板'], ['metrics', '指标'], ['logs', '日志']];
@@ -58,6 +63,16 @@ const sealedCount = computed(() => props.view.evals.filter(ev => ev.sealed).leng
 const elapsed = computed(() => props.view.live && props.view.start ? (store.now - props.view.start) / 1000 : snap.value.workflow?.elapsed_seconds);
 const failed = computed(() => failures(props.view));
 const share = (used, limit) => Math.min(100, used / limit * 100) + '%';
+const gb = mib => Math.round(mib / 1024);
+const devices = computed(() => devicesOf(snap.value));
+// Live: the latest sample of every GPU; finished: the whole run's average utilization.
+const gpu = computed(() => {
+  const d = devices.value;
+  if (!d) return null;
+  if (!props.view.live) return deviceWindow(d);
+  const latest = Math.max(...d.gpus.map(g => g.samples.at(-1)[0]));
+  return deviceWindow(d, latest - d.interval / 2);
+});
 const current = computed(() => props.view.ops.findLast(op => op.live) || null);
 
 /** What the run is doing now, in one sentence: the Controller's own words when it gave them. */

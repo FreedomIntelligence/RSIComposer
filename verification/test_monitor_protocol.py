@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -19,11 +20,138 @@ CONFIG = SRC / 'rsicomposer' / 'algorithms' / 'rest_em' / 'configs' / 'cpu' / 'r
 CONTRACT = json.loads((SRC / 'rsimonitor' / 'monitor_contract.json').read_text())
 CJK = re.compile(r'[　-〿㐀-䶿一-鿿豈-﫿＀-￯]')
 
+QUERY = ['nvidia-smi', '--query-gpu=index,uuid,name,utilization.gpu,memory.used,memory.total,power.draw',
+         '--format=csv,noheader,nounits']
+# Real output of QUERY on the lion host (8x NVIDIA H20Z, driver 570.124.06), 2026-12-03T13:18:28Z.
+NVIDIA_SMI = '''\
+0, GPU-032f7000-bb3d-2d29-4e33-b39417e7c27d, NVIDIA H20Z, 100, 128642, 143771, 592.23
+1, GPU-8dbabfbc-e76b-196d-b0ba-92b26698cbca, NVIDIA H20Z, 100, 128626, 143771, 545.64
+2, GPU-dd458528-884b-5502-9e6f-d377915f75b2, NVIDIA H20Z, 100, 128552, 143771, 557.22
+3, GPU-54b3ef93-1c3b-9113-2fb6-5bab13ab44b9, NVIDIA H20Z, 100, 128598, 143771, 539.61
+4, GPU-eb45e2df-0799-81f4-ff9a-0059c1cac3fb, NVIDIA H20Z, 100, 128636, 143771, 584.86
+5, GPU-bd32278a-a993-04a1-6466-103473bb579b, NVIDIA H20Z, 100, 128556, 143771, 573.90
+6, GPU-955715c6-3395-4527-658f-3ebb3e6dd746, NVIDIA H20Z, 100, 128782, 143771, 571.21
+7, GPU-2309494b-eb33-3237-4531-8c4599b222e3, NVIDIA H20Z, 100, 128514, 143771, 538.98
+'''
+# Real output from the same host, 2026-12-03T13:14:07Z, of the same columns with power.draw replaced by
+# module.power.draw.instant, which this driver does not report: the form an unreported power column takes.
+NVIDIA_SMI_NO_POWER = '''\
+0, GPU-032f7000-bb3d-2d29-4e33-b39417e7c27d, NVIDIA H20Z, 0, 17870, 143771, [N/A]
+1, GPU-8dbabfbc-e76b-196d-b0ba-92b26698cbca, NVIDIA H20Z, 0, 17870, 143771, [N/A]
+'''
+# The local resource pools of .local/showcase/configs/rest-em.json.
+SHOWCASE_RESOURCES = {'executor': 'local', 'pools': {'gpu': {'nodes': 1, 'gpus': [0, 1], 'gpus_per_node': 2}}}
 
-def cli(*args):
-    # The preset's data paths are relative to the repository root.
+
+def cli(*args, env=None):
+    # The preset's data paths are relative to the repository root. An env value of None unsets it.
+    environment = {**os.environ, 'PYTHONPATH': str(SRC)}
+    for key, value in (env or {}).items():
+        if value is None:
+            environment.pop(key, None)
+        else:
+            environment[key] = value
     return subprocess.run([sys.executable, '-m', 'rsicomposer', *args], cwd=ROOT,
-                          env={**os.environ, 'PYTHONPATH': str(SRC)}, capture_output=True, text=True, timeout=120)
+                          env=environment, capture_output=True, text=True, timeout=120)
+
+
+def device_block(lines, indices):
+    """The `devices` block the producer builds from one reading, kept in memory (no run directory)."""
+    from rsicomposer.runtime.orchestration import gpu_telemetry
+    from rsicomposer.runtime.orchestration.monitor_snapshot import RunSnapshot
+    with TemporaryDirectory() as directory:
+        publisher = RunSnapshot(directory, 'devices', 'devices')
+        publisher.publish = lambda *args, **kwargs: None
+        publisher.observe_gpus(30, 'CUDA_VISIBLE_DEVICES',
+                               gpu_telemetry.select(gpu_telemetry.parse(lines), indices))
+        return publisher.data['devices']
+
+
+class GpuTelemetryTest(unittest.TestCase):
+    def setUp(self):
+        from rsicomposer.runtime.orchestration import gpu_telemetry
+        self.telemetry = gpu_telemetry
+
+    def test_query_matches_the_sampler(self):
+        self.assertEqual(list(self.telemetry.COMMAND), QUERY)
+
+    def test_parses_real_output(self):
+        rows = self.telemetry.parse(NVIDIA_SMI)
+        self.assertEqual([row['index'] for row in rows], list(range(8)))
+        self.assertEqual(rows[0], {'index': 0, 'uuid': 'GPU-032f7000-bb3d-2d29-4e33-b39417e7c27d',
+                                   'name': 'NVIDIA H20Z', 'utilization_percent': 100, 'memory_used_mib': 128642,
+                                   'memory_total_mib': 143771, 'power_w': 592.23})
+        self.assertEqual([row['power_w'] for row in self.telemetry.parse(NVIDIA_SMI_NO_POWER)], [None, None])
+        for broken in ('No devices were found', NVIDIA_SMI.replace(', 100,', ', 101,', 1),
+                       NVIDIA_SMI.splitlines()[0].rsplit(',', 1)[0]):
+            with self.subTest(broken=broken[:40]), self.assertRaises(ValueError):
+                self.telemetry.parse(broken)
+
+    def test_selects_only_the_runs_devices(self):
+        rows = self.telemetry.parse(NVIDIA_SMI)
+
+        def chosen(environ, resources=None):
+            selection = self.telemetry.selection(environ, resources)
+            return selection and (selection[0], [row['index'] for row in self.telemetry.select(rows, selection[1])])
+
+        cases = [
+            ({'CUDA_VISIBLE_DEVICES': '6,2'}, ('CUDA_VISIBLE_DEVICES', [6, 2])),
+            ({'CUDA_VISIBLE_DEVICES': 'GPU-8dbabfbc-e76b-196d-b0ba-92b26698cbca, GPU-955715c6'},
+             ('CUDA_VISIBLE_DEVICES', [1, 6])),
+            ({'CUDA_VISIBLE_DEVICES': '3,-1,4'}, ('CUDA_VISIBLE_DEVICES', [3])),
+            ({'CUDA_VISIBLE_DEVICES': '9,5'}, ('CUDA_VISIBLE_DEVICES', [5])),
+            # MIG instances are not rows of --query-gpu, so their UUIDs select nothing.
+            ({'CUDA_VISIBLE_DEVICES': 'MIG-0b1a7c34-d8d0-5a2c-9c42-6b2e8d0f5c11'}, ('CUDA_VISIBLE_DEVICES', [])),
+            ({'CUDA_VISIBLE_DEVICES': ''}, None),
+            ({'CUDA_VISIBLE_DEVICES': '-1'}, None),
+            # The process's visibility wins over the config; without it the config's pools decide.
+            ({'CUDA_VISIBLE_DEVICES': '7'}, ('CUDA_VISIBLE_DEVICES', [7])),
+            ({}, ('resources', [0, 1])),
+        ]
+        for environ, expected in cases:
+            with self.subTest(environ=environ):
+                self.assertEqual(chosen(environ, SHOWCASE_RESOURCES), expected)
+        self.assertEqual(chosen({}, {'pools': {'gpu': {'nodes': 1, 'gpus_per_node': 2}}}), ('resources', [0, 1]))
+        self.assertIsNone(chosen({}, {}))
+        self.assertIsNone(chosen({}, {'executor': 'ray', 'pools': {'gpu': {'bundles': [{'GPU': 1}]}}}))
+
+    def test_interval_override(self):
+        env = self.telemetry.INTERVAL_ENV
+        self.assertEqual(self.telemetry.sampling_interval({}), (30, None))
+        for value, expected in (('0', 0), ('2', 5), ('60', 60)):
+            self.assertEqual(self.telemetry.sampling_interval({env: value}), (expected, None))
+        interval, problem = self.telemetry.sampling_interval({env: 'fast'})
+        self.assertEqual(interval, 30)
+        self.assertIn(env, problem)
+
+    def test_runs_without_readable_telemetry_finish_without_devices(self):
+        with TemporaryDirectory(prefix='rsimonitor-gpu-') as temporary:
+            failing = Path(temporary) / 'bin' / 'nvidia-smi'
+            failing.parent.mkdir()
+            # Exits non-zero without printing anything: it reports no GPU readings at all.
+            failing.write_text('#!/bin/sh\nexit 9\n')
+            failing.chmod(failing.stat().st_mode | stat.S_IXUSR)
+            python_only = str(Path(sys.executable).parent)
+            cases = {
+                'disabled': ({'CUDA_VISIBLE_DEVICES': '0', 'RSICOMPOSER_MONITOR_GPU_INTERVAL': '0'}, None),
+                'no_gpus': ({'CUDA_VISIBLE_DEVICES': '-1'}, None),
+                'missing': ({'CUDA_VISIBLE_DEVICES': '0', 'PATH': python_only}, 'nvidia-smi was not found on PATH'),
+                'failing': ({'CUDA_VISIBLE_DEVICES': '0', 'PATH': f'{failing.parent}:{python_only}'},
+                            'nvidia-smi exited with status 9'),
+            }
+            for name, (env, warning) in cases.items():
+                with self.subTest(name):
+                    run = Path(temporary) / name
+                    result = cli('run', '--config', str(CONFIG), '--data-dir', str(run),
+                                 env={'RSICOMPOSER_MONITOR_GPU_INTERVAL': None, **env})
+                    self.assertEqual(result.returncode, 0, result.stderr[-4000:])
+                    snapshot = read(run / 'monitor.json')
+                    self.assertEqual(snapshot['status'], read(run / 'result.json')['status'])
+                    self.assertNotIn('devices', snapshot)
+                    self.assertNotIn('observation_status', snapshot)
+                    warnings = [row for row in snapshot['logs'] if row['level'] == 'WARNING']
+                    self.assertEqual([(row['source'], row['message']) for row in warnings],
+                                     [('observation', 'GPU telemetry stopped: ' + warning)] if warning else [])
 
 
 def read(path):
@@ -136,10 +264,49 @@ class MonitorProtocolTest(unittest.TestCase):
         self.assertEqual(projected['controller_decisions'][0]['call_ids'], ['ok'])
         self.assertNotIn('budget', projected)
 
-        older = {key: value for key, value in self.snapshot.items() if key not in ('controller_decisions', 'budget')}
+        older = {key: value for key, value in self.snapshot.items()
+                 if key not in ('controller_decisions', 'budget', 'devices')}
         projected = project_snapshot(older, self.run_dir.name)
         self.assertNotIn('controller_decisions', projected)
         self.assertNotIn('budget', projected)
+        self.assertNotIn('devices', projected)
+
+    def test_viewer_projection_validates_devices(self):
+        from rsimonitor.server import project_snapshot, run_summary
+        # The run itself used no GPU; its snapshot carries a block built in memory from a real reading.
+        devices = device_block(NVIDIA_SMI, (4, 1))
+        self.assertEqual(devices['source'], 'CUDA_VISIBLE_DEVICES')
+        self.assertEqual([gpu['index'] for gpu in devices['gpus']], [1, 4])
+        self.assertEqual(devices['gpus'][0]['samples'][0][1:], [100, 128626, 545.64])
+        snapshot = {**deepcopy(self.snapshot), 'devices': devices}
+        projected = project_snapshot(snapshot, self.run_dir.name)
+        self.assertEqual(projected['devices'], devices)
+        self.assertEqual(run_summary(projected)['devices'], [
+            {'index': 1, 'name': 'NVIDIA H20Z', 'utilization_percent': 100, 'memory_used_mib': 128626,
+             'memory_total_mib': 143771},
+            {'index': 4, 'name': 'NVIDIA H20Z', 'utilization_percent': 100, 'memory_used_mib': 128636,
+             'memory_total_mib': 143771}])
+        unpowered = {**snapshot, 'devices': device_block(NVIDIA_SMI_NO_POWER, (0,))}
+        self.assertIsNone(project_snapshot(unpowered, self.run_dir.name)['devices']['gpus'][0]['samples'][0][3])
+
+        tampered = deepcopy(devices)
+        first, second = tampered['gpus']
+        sample = first['samples'][0]
+        first['samples'] = [sample] * (CONTRACT['max_device_samples'] + 10) + [
+            [sample[0], 101, sample[2], sample[3]], [sample[0], sample[1], -1, sample[3]],
+            [sample[0], sample[1], sample[2], 'hot'], [-1, *sample[1:]], sample[:3]]
+        second['name'] = 'x' * 101
+        tampered['gpus'] += [{**deepcopy(first), 'index': index} for index in range(10, 40)]
+        tampered['gpus'].append({**deepcopy(first), 'index': True})
+        tampered.update(source='everything', interval_seconds=-30)
+        projected = project_snapshot({**snapshot, 'devices': tampered}, self.run_dir.name)['devices']
+        self.assertEqual(set(projected), {'gpus'})
+        self.assertEqual(len(projected['gpus']), CONTRACT['max_devices'])
+        self.assertNotIn(4, [gpu['index'] for gpu in projected['gpus']])
+        self.assertEqual(projected['gpus'][0]['samples'], [sample] * (CONTRACT['max_device_samples'] - 5))
+        for broken in ('nope', {'gpus': 'nope'},
+                       {'gpus': [{'index': -1, 'name': 'x', 'memory_total_mib': 1, 'samples': []}]}):
+            self.assertNotIn('devices', project_snapshot({**snapshot, 'devices': broken}, self.run_dir.name))
 
     def test_http_server_serves_snapshot_and_revalidates(self):
         from rsimonitor.server import MonitorServer

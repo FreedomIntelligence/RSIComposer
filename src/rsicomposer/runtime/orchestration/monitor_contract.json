@@ -7,6 +7,8 @@
   "max_logs": 400,
   "max_metric_history": 1000,
   "max_metric_points": 10000,
+  "max_devices": 16,
+  "max_device_samples": 240,
   "max_metric_definitions": 100,
   "max_dashboard_panels": 24,
   "max_panel_metrics": 12,
