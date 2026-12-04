@@ -20,7 +20,7 @@
               <td class="r num">{{ Number.isFinite(version.round) ? version.round : '—' }}</td>
               <td>{{ parents(version) }}</td>
               <td class="r num">
-                <button v-for="ev in version.evals" :key="ev.order" type="button" class="link" @click.stop="emit('select', ev.id)">{{ metricText(view.primary.name, ev.value) }}<small> {{ splitName(ev.split) }}</small></button>
+                <button v-for="group in version.groups" :key="group.split" type="button" class="link" :title="group.title" @click.stop="emit('select', group.last.id)">{{ group.evals.length > 1 ? t('均值') + ' ' : '' }}{{ metricText(view.primary.name, group.mean) }}<small> {{ splitName(group.split) }}{{ group.evals.length > 1 ? ' ×' + group.evals.length : '' }}</small></button>
                 <span v-if="!version.evals.length" class="faint">—</span>
               </td>
               <td><span v-for="action in version.actions" :key="action" :class="['pill', action === 'kept' ? 'tone-neutral' : 'tone-good']">{{ t(ACTIONS[action] || action) }}</span></td>
@@ -31,9 +31,14 @@
                 <p v-else-if="content.state === 'missing'" class="faint">{{ t('这个版本没有公开内容（方法的 diff 探针需要 content=True 才会发布）') }}</p>
                 <p v-else-if="content.state === 'error'" class="bad">{{ content.message }}</p>
                 <div v-else v-for="part in content.parts" :key="part.name" class="part">
-                  <h3>{{ part.name }} <span class="faint">{{ part.against ? t('与 {p0} 比较', {p0: part.against}) : t('没有可比较的内容，显示全文') }}</span></h3>
+                  <h3>{{ part.name }} <span class="faint">{{ part.against ? t('与 {p0} 比较', {p0: part.against}) : t('没有可比较的内容，显示全文') }}</span><span v-if="part.against && !part.same" class="count num"><span class="good">+{{ part.diff.added }}</span> <span class="bad">−{{ part.diff.removed }}</span> {{ t('行') }}</span></h3>
                   <p v-if="part.same" class="faint">{{ t('内容相同') }}</p>
-                  <pre v-else class="diff"><template v-for="(chunk, i) in part.diff" :key="i"><span :class="chunk.kind">{{ chunk.lines.map(line => ({added: '+ ', removed: '− ', same: '  '})[chunk.kind] + line).join('\n') + '\n' }}</span></template></pre>
+                  <div v-else class="diff">
+                    <template v-for="(row, i) in part.diff.rows" :key="i">
+                      <button v-if="row.kind === 'fold' && !unfolded.has(part.name + i)" type="button" class="fold" @click="unfold(part.name + i)">{{ t('⋯ {p0} 行未改动，点开显示', {p0: row.rows.length}) }}</button>
+                      <template v-else v-for="(line, k) in row.kind === 'fold' ? row.rows : [row]" :key="k"><div :class="['ln', line.kind]"><span class="sign">{{ SIGNS[line.kind] }}</span><span v-for="(seg, s) in line.segs" :key="s" :class="{w: seg.changed}">{{ seg.text }}</span></div></template>
+                    </template>
+                  </div>
                 </div>
               </td>
             </tr>
@@ -47,20 +52,35 @@
 import {computed, ref} from 'vue';
 import {t} from '../app/i18n.js';
 import {metricText, splitName} from '../app/format.js';
-import {lineDiff} from '../app/diff.js';
+import {diffRows} from '../app/diff.js';
 import Tip from './Tip.vue';
 const props = defineProps({view: {type: Object, required: true}});
 const emit = defineEmits(['select']);
 const ACTIONS = {applied: '已采用', selected: '已选中', kept: '保留原版本'};
-const open = ref(''), content = ref({state: 'idle'}), order = ref('round'), against = ref('parent');
+const open = ref(''), content = ref({state: 'idle'}), order = ref('round'), against = ref('parent'), unfolded = ref(new Set());
+const SIGNS = {added: '+', removed: '−', same: ' '};
+const SPLIT_ORDER = ['validation', 'dev', 'search', 'train'];
+/** Evaluations of a version grouped by split, selection split first: methods such as GEPA score one version on many
+ *  small batches, and a row of a dozen percentages says less than their mean and count (each value is in the tooltip). */
+function groups(evals) {
+  const by = new Map();
+  for (const ev of evals) by.set(ev.split, [...(by.get(ev.split) || []), ev]);
+  const rank = split => { const i = SPLIT_ORDER.indexOf(split); return i < 0 ? SPLIT_ORDER.length : i; };
+  return [...by].sort((a, b) => rank(a[0]) - rank(b[0])).map(([split, list]) => ({split, evals: list, last: list.at(-1),
+    mean: list.reduce((sum, ev) => sum + ev.value, 0) / list.length,
+    title: list.length > 1 ? list.map(ev => metricText(props.view.primary.name, ev.value)).join(', ') : ''}));
+}
+function unfold(key) { unfolded.value = new Set([...unfolded.value, key]); }
 const TARGETS = [['parent', '父版本'], ['initial', '初始版本'], ['selected', '已选版本']];
 const versions = computed(() => {
   const snap = props.view.snap, list = Array.isArray(snap.versions) ? snap.versions : [];
   const byEval = new Map(props.view.evals.map(ev => [ev.evaluation_id, ev]));
   const selections = Array.isArray(snap.version_selections) ? snap.version_selections : [];
-  return list.filter(version => typeof version.version_id === 'string').map(version => ({...version,
-    evals: (version.evaluation_ids || []).map(id => byEval.get(id)).filter(ev => ev && Number.isFinite(ev.value)),
-    actions: [...new Set(selections.filter(row => row.version_id === version.version_id).map(row => row.action))]}));
+  return list.filter(version => typeof version.version_id === 'string').map(version => {
+    const evals = (version.evaluation_ids || []).map(id => byEval.get(id)).filter(ev => ev && Number.isFinite(ev.value));
+    return {...version, evals, groups: groups(evals),
+    actions: [...new Set(selections.filter(row => row.version_id === version.version_id).map(row => row.action))]};
+  });
 });
 /** Best score of a version on the selection split (dev when present), for sorting. */
 const scoreOf = version => {
@@ -108,7 +128,7 @@ async function load(id) {
       : against.value === 'parent' ? t('初始版本（没有上报父版本）') : t('初始版本');
     content.value = {state: 'ready', parts: Object.entries(data.components || {}).map(([part, text]) => {
       const before = other?.components?.[part];
-      return {name: part, against: before !== undefined ? `${tag} ${name}` : '', same: before === text, diff: lineDiff(before ?? '', text)};
+      return {name: part, against: before !== undefined ? `${tag} ${name}` : '', same: before === text, diff: diffRows(before ?? '', text)};
     })};
   } catch (error) {
     if (open.value === id) content.value = {state: 'error', message: t('读取失败：{p0}', {p0: error.message})};
@@ -117,6 +137,7 @@ async function load(id) {
 function toggle(id) {
   if (open.value === id) { open.value = ''; return; }
   open.value = id;
+  unfolded.value = new Set();
   load(id);
 }
 function reload() { if (open.value) load(open.value); }
@@ -140,8 +161,18 @@ tbody tr:not(.content-row):hover td { background: var(--sunk); }
 .part + .part { margin-top: 12px; }
 .part h3 { font: 600 12px var(--mono); margin: 0 0 6px; }
 .part h3 span { font-family: var(--sans); font-weight: 400; margin-left: 6px; }
-.diff { margin: 0; max-height: 360px; overflow: auto; font: 12px/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; background: var(--panel); border-radius: 8px; padding: 8px 10px; }
-.diff .added { color: var(--good); background: var(--good-soft); display: block; }
-.diff .removed { color: var(--crit); background: var(--crit-soft); display: block; text-decoration: line-through; text-decoration-color: color-mix(in srgb, var(--crit) 40%, transparent); }
-.diff .same { color: var(--ink-3); display: block; }
+.part h3 .count { font-family: var(--sans); font-weight: 500; margin-left: 10px; }
+.good { color: var(--good); }
+.diff { margin: 0; max-height: 420px; overflow: auto; font: 12px/1.5 var(--mono); background: var(--panel); border-radius: 8px; padding: 8px 0; }
+.ln { position: relative; min-height: 1.5em; padding: 0 10px 0 22px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.sign { position: absolute; left: 0; width: 22px; text-align: center; color: var(--ink-3); user-select: none; }
+.ln.added { color: var(--ink); background: var(--good-soft); }
+.ln.removed { color: var(--ink-2); background: var(--crit-soft); }
+.ln.added .sign { color: var(--good); }
+.ln.removed .sign { color: var(--crit); }
+.ln.same { color: var(--ink-3); }
+.ln.added .w { background: color-mix(in srgb, var(--good) 28%, transparent); border-radius: 2px; }
+.ln.removed .w { background: color-mix(in srgb, var(--crit) 24%, transparent); border-radius: 2px; text-decoration: line-through; text-decoration-color: color-mix(in srgb, var(--crit) 60%, transparent); }
+.fold { display: block; width: 100%; text-align: left; padding: 2px 10px 2px 22px; color: var(--accent); font: 12px/1.5 var(--sans); background: var(--sunk); }
+.fold:hover { text-decoration: underline; }
 </style>

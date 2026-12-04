@@ -1,5 +1,8 @@
 /** English UI copy keyed by the Chinese source text. Checked by frontend/scripts/i18n_keys.py. */
 export const english = {
+  "⋯ {p0} 行未改动，点开显示": "⋯ {p0} unchanged lines, click to show",
+  "均值": "mean",
+  "行": "lines",
   "这个方法没有上报用于选择的评测，只有下方的封存集终评": "This method reported no evaluations used for selection; only the sealed final evaluation below.",
   "{p0} 个离群点超出纵轴，以三角标在边缘": "{p0} outliers beyond the axis, marked by triangles at the edge",
   "第 {p0} 个决策": "Decision {p0}",
