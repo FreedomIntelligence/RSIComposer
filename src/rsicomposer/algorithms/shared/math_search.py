@@ -7,6 +7,12 @@ registry (register, evaluate, select), evaluation by integer offsets into a
 split, and the per-example fields artifact-search Controllers read: scores,
 feedback, trace_refs and receipt_id (the digest of the stored evaluation trace).
 
+A Lab that sets reports_feedback declares MATH_FEEDBACK, the per-item facts it can
+report. A call names the fields its Controller reads in `feedback`; evaluate
+answers them for every evaluated item, and read_feedback answers them for chosen
+items of a stored evaluation, with long text cut to max_chars. The Host hands a
+Controller only the fields its call named and its split permits.
+
 By default a candidate is the domain agent the Lab's runtime accepts (an
 instruction, or an instruction with its decoding settings): its candidate_id is
 that domain agent's content hash and the runtime answers with it. A method Lab
@@ -18,15 +24,51 @@ OPRO); the harness Lab runs candidate programs against a model pool.
 from dataclasses import asdict
 import json
 
-from rsicomposer.api import DomainAgent, LabToolError, MathLab, MetricSpec, OperationResult, PromptTemplateRuntime
+from rsicomposer.api import (DomainAgent, FeedbackField, LabToolError, MathLab, MetricSpec, OperationResult,
+                             OperationSpec, PromptTemplateRuntime)
 
 from .experiment import ModelCalls
 from .search_registry import SearchRegistry
 
 
+# Field name -> how to read it from one MathLab record.
+_FEEDBACK_VALUES = {
+    'item': lambda row: row['id'],
+    'status': lambda row: row['status'],
+    'predicted': lambda row: row['predicted'],
+    'output': lambda row: row['completion'],
+    'output_tokens': lambda row: row['usage'].get('output_tokens'),
+    'seconds': lambda row: row['elapsed_seconds'],
+    'input': lambda row: row['question'],
+    'reference': lambda row: row['expected'],
+}
+MATH_FEEDBACK = (
+    FeedbackField('item', 'Identifier of the problem, the same in every evaluation', 'inputs'),
+    FeedbackField('status', 'correct, incorrect, invalid_format (no usable answer) or truncated '
+                            '(the output stopped at its token limit)'),
+    FeedbackField('predicted', 'The answer read from the output, or null when none could be read'),
+    FeedbackField('output', "The candidate's output text, or null when the provider returned none"),
+    FeedbackField('output_tokens', 'Output tokens the provider reported, or null'),
+    FeedbackField('seconds', 'Wall-clock seconds the attempt took'),
+    FeedbackField('input', 'The problem text', 'inputs'),
+    FeedbackField('reference', 'The reference answer', 'labels'),
+)
+
+
+def excerpt(text, limit):
+    """text within limit characters: its head and tail around a note of how much was left out."""
+    if limit is None or not isinstance(text, str) or len(text) <= limit:
+        return text
+    head = limit // 2
+    tail = limit - head
+    return f'{text[:head]}\n[... {len(text) - limit} characters omitted ...]\n{text[len(text) - tail:]}'
+
+
 class MathSearchLab(SearchRegistry, MathLab):
     # Prefix of the receipts stored for register, select and other bookkeeping operations.
     receipt_kind = 'search'
+    # True: the Lab declares MATH_FEEDBACK and answers feedback requests instead of writing its own feedback text.
+    reports_feedback = False
 
     def __init__(self, context, config):
         self._search_init()
@@ -52,10 +94,31 @@ class MathSearchLab(SearchRegistry, MathLab):
         return MetricSpec('accuracy', 'maximize', self.datasets[self.sealed_split][0].verifier.name)
 
     def describe(self):
-        return self._search_specs()
+        if not self.reports_feedback:
+            return self._search_specs()
+        fields = {'type': 'array', 'items': {'type': 'string', 'enum': [field.name for field in MATH_FEEDBACK]},
+                  'uniqueItems': True}
+        limit = {'type': 'integer', 'minimum': 1}
+        register, evaluate, select = self._search_specs()
+        evaluate.input_schema['properties'].update(feedback=fields, max_chars=limit)
+        return (register, evaluate, select, OperationSpec(
+            'read_feedback', 'Report feedback fields for chosen items of a stored evaluation of this split.',
+            {'type': 'object', 'properties': {
+                'split': {'type': 'string'}, 'evaluation': {'type': 'object'},
+                'indices': {'type': 'array', 'items': {'type': 'integer', 'minimum': 0}, 'minItems': 1,
+                            'uniqueItems': True},
+                'feedback': {**fields, 'minItems': 1}, 'max_chars': limit},
+             'required': ['split', 'evaluation', 'indices', 'feedback'], 'additionalProperties': False},
+            read_only=True, idempotent=True))
+
+    def feedback_fields(self):
+        return MATH_FEEDBACK if self.reports_feedback else ()
 
     def execute(self, call):
         request = call.arguments
+        if call.name == 'read_feedback' and self.reports_feedback:
+            return OperationResult('Math evaluation feedback', (), False, call_id=call.call_id,
+                                   data={'request': request, **self._read_feedback(request)})
         if call.name == 'evaluate':
             if request.get('split') not in self.datasets:
                 raise LabToolError('Unknown evaluation split')
@@ -98,11 +161,33 @@ class MathSearchLab(SearchRegistry, MathLab):
     def feedback(self, record):
         return 'Correct answer' if record['correct'] else f"Incorrect answer; reference: {record['expected']}"
 
+    def _feedback_rows(self, records, request):
+        """One row per record with the fields the request names; long text is cut to its max_chars."""
+        names, limit = request.get('feedback', []), request.get('max_chars')
+        if (not isinstance(names, list) or any(name not in _FEEDBACK_VALUES for name in names)
+                or len(set(names)) != len(names)):
+            raise LabToolError('feedback must list distinct fields of: ' + ', '.join(_FEEDBACK_VALUES))
+        if limit is not None and (type(limit) is not int or limit < 1):
+            raise LabToolError('max_chars must be a positive integer')
+        return [{name: excerpt(_FEEDBACK_VALUES[name](row), limit) for name in names} for row in records]
+
+    def _read_feedback(self, request):
+        if not {'split', 'evaluation', 'indices', 'feedback'} <= request.keys() <= {
+                'split', 'evaluation', 'indices', 'feedback', 'max_chars'}:
+            raise LabToolError('read_feedback takes split, evaluation, indices, feedback and optionally max_chars')
+        if request['split'] not in self.datasets or self.roles[request['split']].after_finish_only:
+            raise LabToolError('read_feedback reads an evaluation of a development split')
+        records = self.trace_records(request['split'], request['evaluation'])
+        rows = [records[index] for index in self._indices(request, len(records))]
+        return {'indices': list(request['indices']), 'feedback': self._feedback_rows(rows, request)}
+
     def result_data(self, records, ref, arguments):
-        return {'request': arguments['request'], 'receipt_id': ref.digest, 'valid': True,
+        request = arguments['request']
+        return {'request': request, 'receipt_id': ref.digest, 'valid': True,
                 'scores': [int(row['correct']) for row in records],
                 'trace_refs': [asdict(ref)] * len(records),
-                'feedback': [self.feedback(row) for row in records]}
+                'feedback': (self._feedback_rows(records, request) if self.reports_feedback
+                             else [self.feedback(row) for row in records])}
 
 
 class PromptSearchLab(MathSearchLab):

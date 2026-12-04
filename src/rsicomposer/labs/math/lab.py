@@ -444,6 +444,18 @@ class MathLab:
             raise LabToolError('Only development evaluation traces are available')
         if type(index) is not int or index < 0 or type(offset) is not int or offset < 0:
             raise LabToolError('index and offset must be nonnegative integers')
+        records = self.trace_records(split, evaluation)
+        if index >= len(records):
+            raise LabToolError('index is outside the recorded evaluation')
+        sample = dict(records[index])
+        sample.pop('question')
+        text = sample.pop('completion') or ''
+        end = offset + _TRACE_PAGE_CHARS
+        return {'sample': sample, 'completion': text[offset:end],
+                'next_offset': end if end < len(text) else None}
+
+    def trace_records(self, split, evaluation):
+        """The per-item records of one stored evaluation of this Lab's own binding on that split."""
         try:
             ref = ArtifactRef(**evaluation)
         except (TypeError, ValueError) as error:
@@ -456,15 +468,7 @@ class MathLab:
             raise LabToolError('Development trace could not be located with that reference') from error
         if document.get('split') != split or document.get('binding') != self.binding():
             raise LabToolError('Trace does not belong to this development binding')
-        records = document['records']
-        if index >= len(records):
-            raise LabToolError('index is outside the recorded evaluation')
-        sample = dict(records[index])
-        sample.pop('question')
-        text = sample.pop('completion') or ''
-        end = offset + _TRACE_PAGE_CHARS
-        return {'sample': sample, 'completion': text[offset:end],
-                'next_offset': end if end < len(text) else None}
+        return document['records']
 
 
 def _usage(usage):

@@ -2,10 +2,18 @@
 
 The Controller drives any artifact-search/v1 Lab: it registers each new candidate,
 evaluates it on the whole split, and selects the winner by its candidate ID.
+
+By default the proposer sees each measured candidate and its score. The Controller
+config names the Lab feedback fields it also reads, which the Lab must declare:
+outcome_fields are requested with every evaluation and counted over its items;
+evidence_fields are read before each round, with the Lab's read_feedback, for
+evidence_items of the incumbent's lowest-scoring items, a different group each
+round. Both reach the proposer as the Lab reported them.
 """
 from rsicomposer.api import reject_unknown_options
 from copy import deepcopy
 from dataclasses import asdict
+import json
 from operator import gt, lt
 import re
 
@@ -19,12 +27,14 @@ from .proposer import SEED_RULE, InferenceProposer, PromptProposer
 _DEFAULTS = {'rounds': 3, 'unlock': 'adaptive', 'patience': 1, 'unlock_round': 2,
              'max_output_tokens': 32768, 'lab': 'math', 'split': 'dev',
              'task_description': 'Follow the task requirements for each input.',
-             'initial_instruction': 'Complete the task as instructed.'}
+             'initial_instruction': 'Complete the task as instructed.',
+             'outcome_fields': [], 'evidence_fields': [], 'evidence_items': 4, 'evidence_chars': 1200}
 _ARMS = ('control', 'challenger')  # Control wins a tie between improving arms.
 _HISTORY_LIMIT = 8
 _MAX_ROUNDS = 20
+_MAX_EVIDENCE_ITEMS = 16
 _STATE_FIELDS = ('phase', 'pending_call_id', 'registered_id', 'incumbent', 'mutation_rule', 'stalled_rounds',
-                 'evaluations', 'rounds', 'selection')
+                 'evaluations', 'rounds', 'selection', 'item_results', 'evidence')
 
 
 def _text(proposal):
@@ -36,6 +46,15 @@ def _arm(rule, fields):
             'candidate_id': None, 'call_id': None}
 
 
+def _tally(values):
+    """How many items reported each value, keyed by the value as JSON text."""
+    counts = {}
+    for value in values:
+        key = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, sort_keys=True)
+        counts[key] = counts.get(key, 0) + 1
+    return counts
+
+
 def _development(record, include=()):
     if record is None:
         return None
@@ -45,7 +64,7 @@ def _development(record, include=()):
 
 class PromptSearchController:
     mode = 'prompt_search'
-    _version = 3
+    _version = 4
     _proposer = PromptProposer
     _candidate_keys = ('instruction',)
     _development_keys = ()  # Prompt search reports only the measurement here, not its instruction.
@@ -71,6 +90,10 @@ class PromptSearchController:
         self.evaluations = []
         self.rounds = []
         self.selection = None
+        # Per evaluation call: its per-item scores and trace, kept to choose and read evidence.
+        self.item_results = {}
+        # What the Lab reported for the incumbent's lowest-scoring items, read for the coming round.
+        self.evidence = None
 
     @classmethod
     def validate_config(cls, config):
@@ -97,12 +120,27 @@ class PromptSearchController:
         tokens = config.get('max_output_tokens', _DEFAULTS['max_output_tokens'])
         if type(tokens) is not int or tokens < 1:
             raise ValueError('max_output_tokens must be a positive integer')
+        for key in ('outcome_fields', 'evidence_fields'):
+            fields = config.get(key, _DEFAULTS[key])
+            if (not isinstance(fields, list) or any(not isinstance(name, str) or not name.strip() for name in fields)
+                    or len(set(fields)) != len(fields)):
+                raise ValueError(f'{key} must list distinct Lab feedback field names')
+        for key, limit in (('evidence_items', _MAX_EVIDENCE_ITEMS), ('evidence_chars', 20000)):
+            value = config.get(key, _DEFAULTS[key])
+            if type(value) is not int or not 1 <= value <= limit:
+                raise ValueError(f'{key} must be an integer from 1 to {limit}')
 
     def required_operations(self):
-        return tuple(f'{self.lab}.{name}' for name in ('register', 'evaluate', 'select'))
+        names = ('register', 'evaluate', 'select', *(('read_feedback',) if self.config['evidence_fields'] else ()))
+        return tuple(f'{self.lab}.{name}' for name in names)
 
     def required_profiles(self):
         return {self.lab: 'artifact-search/v1'}
+
+    def required_feedback(self):
+        """The Lab feedback fields this Controller reads; the Host hands over no others."""
+        fields = tuple(dict.fromkeys((*self.config['outcome_fields'], *self.config['evidence_fields'])))
+        return {self.lab: fields} if fields else {}
 
     def _seed(self):
         return {'instruction': self.initial_instruction}
@@ -136,21 +174,26 @@ class PromptSearchController:
         number = len(self.rounds) + 1
         unlocked, reason = self._unlock(number)
         rule, incumbent = self.mutation_rule, self.incumbent
-        history = [{key: row[key] for key in (*self._candidate_keys, 'score', 'count', 'simulated')}
-                   for row in self.evaluations[-_HISTORY_LIMIT:]]
+        history = [{key: row[key] for key in (*self._candidate_keys, 'score', 'count', 'simulated', 'outcomes')
+                    if key in row} for row in self.evaluations[-_HISTORY_LIMIT:]]
+        # Without evidence fields the proposer is called exactly as before, on candidates and scores alone.
+        evidence = {'evidence': deepcopy(self.evidence['rows'])} if self.config['evidence_fields'] else {}
         candidate = None
         if unlocked:
-            candidate = _text(self.proposer.mutation_rule(rule, incumbent, deepcopy(history)))
-        control = self._proposal_fields(self.proposer.solver(rule, incumbent, deepcopy(history)))
+            candidate = _text(self.proposer.mutation_rule(rule, incumbent, deepcopy(history), **evidence))
+        control = self._proposal_fields(self.proposer.solver(rule, incumbent, deepcopy(history), **evidence))
         # An invalid rewrite still leaves a second solver attempt under the current rule.
         challenger_rule = candidate or rule
-        challenger = self._proposal_fields(self.proposer.solver(challenger_rule, incumbent, deepcopy(history)))
+        challenger = self._proposal_fields(
+            self.proposer.solver(challenger_rule, incumbent, deepcopy(history), **evidence))
         self.rounds.append({
             'round': number, 'unlocked': unlocked, 'unlock_reason': reason,
             'stalled_rounds_before': self.stalled_rounds, 'incumbent_before': dict(self._measurement(incumbent)),
             'rule_before': rule, 'candidate_rule': candidate,
             'control': _arm(rule, control), 'challenger': _arm(challenger_rule, challenger),
             'winner': None, 'solver_improved': None, 'rule_adopted': None,
+            # Which items of which evaluation the proposer was shown this round.
+            **({'evidence': {key: deepcopy(self.evidence[key]) for key in ('call_id', 'indices')}} if evidence else {}),
         })
         self.phase = 'control'
 
@@ -195,7 +238,40 @@ class PromptSearchController:
                   'simulated': receipt.simulated}
         if self.metric.name == 'accuracy':
             result['accuracy'] = score
+        if fields := self.config['outcome_fields']:
+            rows = data.get('feedback')
+            if not isinstance(rows, list) or len(rows) != count:
+                raise ValueError(f'Expected one feedback row per item in {receipt.call_id}')
+            result['outcomes'] = {name: _tally(row[name] for row in rows) for name in fields}
+        if self.config['evidence_fields']:
+            traces = data.get('trace_refs')
+            if not isinstance(traces, list) or len(traces) != count or any(ref != traces[0] for ref in traces):
+                raise ValueError('DRSI evidence needs one stored trace for the whole evaluation')
+            self.item_results[receipt.call_id] = {'scores': list(scores), 'trace': traces[0]}
         return result
+
+    def _evidence_items(self, number):
+        """Offsets of the incumbent's lowest-scoring items to read for round `number`, a new group each round.
+
+        Items below the evaluation's best item score are the pool; when every item scored the same, all are.
+        """
+        scores = self.item_results[self._measurement(self.incumbent)['call_id']]['scores']
+        best = max(scores)
+        pool = sorted((index for index, score in enumerate(scores) if score < best),
+                      key=lambda index: (scores[index], index)) or list(range(len(scores)))
+        size = min(self.config['evidence_items'], len(pool))
+        start = (number - 1) * size
+        return [pool[(start + step) % len(pool)] for step in range(size)]
+
+    def _read_evidence(self, number):
+        measured = self._measurement(self.incumbent)
+        indices = self._evidence_items(number)
+        self.evidence = {'round': number, 'call_id': measured['call_id'], 'indices': indices, 'rows': []}
+        self.phase = 'evidence'
+        return self._invoke('read_feedback', {
+            'split': self.split, 'evaluation': self.item_results[measured['call_id']]['trace'], 'indices': indices,
+            'feedback': list(self.config['evidence_fields']), 'max_chars': self.config['evidence_chars']},
+            f'Read what the Lab reported for {len(indices)} low-scoring items of the incumbent')
 
     def _consume(self, window):
         call_id = self.pending_call_id
@@ -210,6 +286,13 @@ class PromptSearchController:
                               'evaluation_call_id': winning['call_id'], **self._selected_fields(winning)}
             report_version_selection(winning['candidate_id'], step=len(self.rounds), event_id=call_id)
             self.phase = 'finished'
+        elif self.phase == 'evidence':
+            rows, indices = receipt.data.get('feedback'), self.evidence['indices']
+            if not isinstance(rows, list) or len(rows) != len(indices):
+                raise ValueError(f'Expected one feedback row per requested item in {call_id}')
+            scores = self.item_results[self.evidence['call_id']]['scores']
+            self.evidence['rows'] = [{'score': scores[index], **row} for index, row in zip(indices, rows)]
+            self.phase = 'round'
         elif self.registered_id is None:
             key = receipt.data.get('candidate_id')
             if not isinstance(key, str) or not key.strip():
@@ -249,6 +332,8 @@ class PromptSearchController:
         """Register a new candidate, then evaluate it on the whole development split."""
         if self.registered_id is None:
             return self._invoke('register', {'candidate': candidate}, f'Register {reason}')
+        if self.config['outcome_fields']:
+            options['feedback'] = list(self.config['outcome_fields'])
         return self._invoke('evaluate', {'candidate_id': self.registered_id, 'split': self.split, 'indices': None,
                                          **options}, f'Measure {reason} on the full development split')
 
@@ -264,10 +349,13 @@ class PromptSearchController:
             if self.phase == 'baseline':
                 return self._measure(self.initial_candidate, 'the starting DRSI solver', baseline=True)
             if self.phase == 'round':
-                if len(self.rounds) < self.config['rounds']:
-                    self._start_round()
-                else:
+                number = len(self.rounds) + 1
+                if number > self.config['rounds']:
                     self.phase = 'select'
+                elif self.config['evidence_fields'] and (self.evidence is None or self.evidence['round'] != number):
+                    return self._read_evidence(number)
+                else:
+                    self._start_round()
             elif self.phase in _ARMS:
                 arm = self.rounds[-1][self.phase]
                 if arm['instruction'] is not None:
@@ -317,7 +405,7 @@ class InferenceSearchController(PromptSearchController):
     """Compare full solver candidates using the same two-arm search and selection."""
 
     mode = 'inference_search'
-    _version = 4
+    _version = 5
     _proposer = InferenceProposer
     _candidate_keys = ('instruction', 'inference_settings')
     _development_keys = _candidate_keys

@@ -73,6 +73,23 @@ PYTHONPATH=src python3.12 -m rsicomposer run \
 
 With three rounds the AIME preset allows up to 249 model calls including the final 30 sealed answers. Duplicate proposals can reduce actual cost. A new solver takes two Lab operations, `register` and `evaluate`; a repeated solver reuses its measurement and takes none. A search of R rounds needs at most 4R + 5 decision steps (17 for three rounds). The presets' `max_decision_steps` cover this. To compare unlock policies, use the same models, data, starting prompts, number of rounds and Host budget, and record actual call counts. The Controller report records development measurements, the selected solver, its rewrite rule and the round decisions. The Host accepts the selection only for a solver measured on the whole development split, and the sealed evaluation measures that solver. The sealed score is in the separate Host finish event. A durable run can continue with `rsicomposer resume --data-dir <its-run-directory> --no-monitor`.
 
+### Show the proposer what the Lab reported
+
+By default the proposer sees each measured instruction and its score. Two Controller options name the [feedback fields](../../../../docs/components.md#feedback-fields) of the Lab that it also reads. The Host hands the Controller these fields and no others, and the run stops at startup if the Lab does not declare one of them.
+
+| Option | What the Controller does with the fields |
+| --- | --- |
+| `outcome_fields` | Requests them with every evaluation and counts their values over the items. Each measurement in the proposer's history carries the counts, for example how many answers were `truncated`. |
+| `evidence_fields` | Before each round, reads them with `read_feedback` for `evidence_items` (default 4) of the incumbent's lowest-scoring items, a different group each round. The proposer receives the rows as the Lab reported them, with text cut to `evidence_chars` characters (default 1200). |
+
+```toml
+[framework.method.config.controller]
+outcome_fields = ["status"]
+evidence_fields = ["input", "output", "status", "predicted"]
+```
+
+The DRSI math Lab declares `item`, `status`, `predicted`, `output`, `output_tokens`, `seconds`, `input` and `reference`. Leave `reference` out unless the proposer may see the answers: on a development split that is also the reported score, an instruction can then memorize them. Reading evidence adds one Lab operation and one decision step per round. The round record in the Controller report lists which items the proposer was shown. The Self-Reflection Controllers below do not read feedback fields yet.
+
 ## Self-Reflection on the rewrite rule
 
 The reflection presets treat a change of rewrite rule as a Controller update and test it in nested runs. The parent Controller measures the starting instruction once on the 60 development problems of the [two-year manifest](#prepare-the-aime-data). In each round it asks the `decision_maker` model for a revised rewrite rule, then starts two child Controllers through the Self-Reflection Lab from the same incumbent solver. One child proposes a solver with the current rule and the other with the revised rule. Each child makes one proposal and scores it on all 60 problems.

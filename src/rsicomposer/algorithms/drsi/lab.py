@@ -11,6 +11,7 @@ from ..shared.math_search import MathSearchLab
 
 class DRSIMathLab(MathSearchLab):
     receipt_kind = 'drsi'
+    reports_feedback = True
     search_splits = ('dev',)
     sealed_baseline = False
     measured_selection = True
