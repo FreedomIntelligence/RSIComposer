@@ -12,7 +12,8 @@ from rsicomposer.loops.contracts.jobs import JobRef
 from rsicomposer.loops.contracts.lifecycle import ExecutionStatus
 from rsicomposer.loops.contracts.model_service import ModelRef
 from rsicomposer.loops.contracts.metrics import InvalidMetrics, validated_metrics
-from rsicomposer.loops.contracts.profiles import Invariant, MetricSpec, SPLIT_ROLES, SplitRole, candidate_fields, get_profile
+from rsicomposer.loops.contracts.profiles import (FeedbackField, Invariant, MetricSpec, SPLIT_ROLES, SplitRole,
+                                                  candidate_fields, feedback_request, get_profile)
 from rsicomposer.runtime.capabilities import optional_method
 
 
@@ -113,6 +114,12 @@ class ProfileBinding:
             if name in self.roles and self.roles[name].after_finish_only and role != self.roles[name]:
                 raise ValueError(f'Lab {alias} cannot weaken sealed split {name}')
             self.roles[name] = role
+        fields = _optional(lab, 'feedback_fields', ())
+        if (not isinstance(fields, tuple) or any(not isinstance(item, FeedbackField) for item in fields)
+                or len({item.name for item in fields}) != len(fields)):
+            raise TypeError(f'Lab {alias} feedback_fields() must return distinctly named FeedbackField entries')
+        # What this Lab can report per item. A Lab that declares none keeps `feedback` to itself.
+        self.feedback = {item.name: item for item in fields}
         bindings = _optional(lab, 'data_bindings', ())
         if not isinstance(bindings, tuple) or any(not isinstance(item, DatasetBinding) for item in bindings):
             raise TypeError(f'Lab {alias} data_bindings() must return a DatasetBinding tuple')
@@ -168,6 +175,7 @@ class ProfileBinding:
                    if self.data_bindings else {}),
                 **({'evaluation_operations': sorted(self.declared_evaluations)} if self.declared_evaluations else {}),
                 **self._identity_declaration(),
+                **({'feedback_fields': [asdict(item) for item in self.feedback.values()]} if self.feedback else {}),
                 'profiles': [p.identity for p in self.profiles],
                 'primary_metric': asdict(self.metric) if self.metric is not None else None,
                 'split_roles': {name: asdict(role) for name, role in sorted(self.roles.items())},
@@ -256,6 +264,8 @@ class ProfileBinding:
             raise ValueError('Unlabeled split does not permit label-conditioned generation')
         if call.name in self.candidate_fields:
             self._candidate_key(call)  # No dispatch/replay with a missing or ambiguous identity part.
+        if self.feedback:
+            self._check_feedback(call, role)
         if not history:
             return
         for rule in self.rules:
@@ -272,6 +282,31 @@ class ProfileBinding:
                     raise ValueError(f'{call.name} violates once_per{rule.key}')
                 if key in self.pending_once:
                     raise ValueError('Operation conflicts with an in-flight once_per request')
+
+    def _check_feedback(self, call, role):
+        """A call may ask only for fields this Lab declared and its split lets the Controller see."""
+        names = feedback_request(call.arguments)
+        if unknown := [name for name in names if name not in self.feedback]:
+            raise ValueError(f'Lab {self.alias} declares no feedback field ' + ', '.join(unknown))
+        if names and role is None:
+            raise ValueError(f'Lab {self.alias}: a feedback request must name its split')
+        if hidden := [name for name in names if not self.feedback[name].permitted(role)]:
+            raise ValueError(f'Lab {self.alias}: split {call.arguments["split"]} does not show feedback field '
+                             + ', '.join(hidden))
+
+    def _requested_feedback(self, call, result):
+        """Cut each feedback row to the fields the call named; anything else the Lab wrote is not handed over."""
+        if (not self.feedback or not isinstance(result, OperationResult) or result.status != ExecutionStatus.COMPLETED
+                or 'feedback' not in result.data):
+            return result
+        names, rows = feedback_request(call.arguments), result.data['feedback']
+        if not names:
+            return replace(result, data={**result.data, 'feedback': []})
+        if not isinstance(rows, list) or any(not isinstance(row, dict) or any(name not in row for name in names)
+                                               for row in rows):
+            return replace(result, status=ExecutionStatus.FAILED, adopted_candidate_ids=(),
+                           error=f'{call.name} receipt lacks a requested feedback field')
+        return replace(result, data={**result.data, 'feedback': [{name: row[name] for name in names} for row in rows]})
 
     def validate_result(self, call, result):
         if not isinstance(result, OperationResult) or result.status != ExecutionStatus.COMPLETED:
@@ -337,6 +372,7 @@ class ProfileBinding:
         result = self.validate_result(call, raw)
         role = self.role(call)
         if role is None or role.per_item_results:
+            result = self._requested_feedback(call, result)
             return result, result
         if not isinstance(result, OperationResult):
             raise TypeError('Sealed evaluations must return a terminal OperationResult')

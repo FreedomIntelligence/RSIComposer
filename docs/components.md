@@ -335,3 +335,46 @@ A Controller that requires a profile works with any Lab that implements it.
 
 See [`loops/contracts/profiles.py`](../src/rsicomposer/loops/contracts/profiles.py)
 for the operations each profile requires.
+
+### Feedback fields
+
+Besides scores, a Lab can report per-item facts in the `feedback` rows of a
+receipt: how an item ended, what the candidate wrote, the item's text. What a
+Controller reads of this belongs to its method, so two methods on the same Lab
+can read different things.
+
+- **The Lab declares what it can report.** `feedback_fields()` returns a tuple of
+  `FeedbackField(name, description, needs)`. `needs` is the split permission the
+  field depends on: `results` (per-item results, the default), `inputs` (the
+  item's input) or `labels` (its reference answer).
+- **The Controller names what it reads.** `required_feedback()` returns
+  `{alias: (field, ...)}`; the Host checks it against the Lab at startup. Each
+  call then lists the fields it wants in its `feedback` argument.
+- **The Host hands over those fields only.** It rejects a field the Lab did not
+  declare or the call's split does not show, before the Lab runs, and cuts every
+  `feedback` row of the receipt to the fields the call named. A call that names
+  none receives no rows. A sealed split reports no per-item feedback at all.
+
+```python
+class MyLab:
+    def feedback_fields(self):
+        return (FeedbackField('status', 'How the item ended'),
+                FeedbackField('input', 'The item text', 'inputs'),
+                FeedbackField('reference', 'The reference answer', 'labels'))
+
+class MyController:
+    def required_feedback(self):
+        return {'lab': ('status', 'input')}   # This method never sees the reference.
+
+    def decide(self, window):
+        return Decision.invoke(OperationCall('lab.evaluate', {
+            'candidate_id': key, 'split': 'dev', 'indices': None, 'feedback': ['status', 'input']}))
+```
+
+The shared math search Lab declares `item`, `status`, `predicted`, `output`,
+`output_tokens`, `seconds`, `input` and `reference` when a method Lab sets
+`reports_feedback = True` (the DRSI Labs do). Its `evaluate` answers a `feedback`
+request for every evaluated item, and `read_feedback(split, evaluation, indices,
+feedback, max_chars)` answers it for chosen items of a stored evaluation, with
+long text cut to its head and tail. A Lab that declares no fields keeps writing
+its own `feedback` values, and the Host passes them through unchanged.

@@ -221,6 +221,12 @@ def validate_controller_requirements(endpoint, lab):
                 raise TypeError('required_profiles() must map Lab aliases to profile IDs')
             if profiles:
                 raise ValueError('Controller requires a Lab provider that validates profiles')
+        if validate is None and (required := optional_method(owner, 'required_feedback')) is not None:
+            fields = required()
+            if not isinstance(fields, Mapping):
+                raise TypeError('required_feedback() must map Lab aliases to tuples of feedback field names')
+            if any(fields.values()):
+                raise ValueError('Controller requires a Lab provider that declares feedback fields')
         required = optional_method(owner, 'required_operations')
         if required is not None:
             names = required()

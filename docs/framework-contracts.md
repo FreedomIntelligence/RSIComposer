@@ -50,7 +50,9 @@ each component must implement. Import public types from `rsicomposer.api`.
   without dots; the Host publishes them as `<alias>.<operation>`. Direct
   `LabExecution` supplies its own installed operation names. A Host-wired
   Controller can declare `required_operations()`; the check is against installed
-  operations, not permission to call them. Nonempty `required_profiles()` also need
+  operations, not permission to call them. `required_feedback()` names the
+  [feedback fields](components.md#feedback-fields) the Controller reads from each
+  Lab; the Host rejects fields a Lab does not declare. Nonempty `required_profiles()` also need
   a profile-aware Lab provider, such as the Registry's grouped Labs. Bare
   `LabExecution` providers cannot advertise sealed splits; use the grouped Lab
   route for Host-enforced split roles.

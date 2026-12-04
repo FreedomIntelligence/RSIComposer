@@ -147,6 +147,10 @@ Things to know when writing a Controller:
 - **Declare required operations.** Define `required_operations()` to return a
   tuple of distinct, fully qualified names such as `("math.evaluate",)`. The
   host rejects missing names at startup, before the first decision.
+- **Declare the feedback you read.** For a Lab that declares
+  [feedback fields](components.md#feedback-fields), define `required_feedback()`
+  to return `{alias: (field, ...)}` and list the fields in each call's `feedback`
+  argument. The host hands over those fields and no others.
 - **Follow the Lab's rules.** The host enforces call permissions and Lab profile
   rules at dispatch. Local operation names cannot contain dots: the host uses
   the dot to separate the Lab alias from the local name. The Lab validates

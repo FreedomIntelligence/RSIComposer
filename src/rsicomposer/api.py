@@ -42,6 +42,7 @@ _EXPORTS = {
     'DatasetBinding': ('rsicomposer.loops.contracts.data', 'DatasetBinding'),
     'MetricSpec': ('rsicomposer.loops.contracts.profiles', 'MetricSpec'),
     'SplitRole': ('rsicomposer.loops.contracts.profiles', 'SplitRole'),
+    'FeedbackField': ('rsicomposer.loops.contracts.profiles', 'FeedbackField'),
     'Invariant': ('rsicomposer.loops.contracts.profiles', 'Invariant'),
     'LabProfile': ('rsicomposer.loops.contracts.profiles', 'LabProfile'),
     'get_profile': ('rsicomposer.loops.contracts.profiles', 'get_profile'),
@@ -487,6 +488,7 @@ if _TYPE_CHECKING:
     from rsicomposer.loops.contracts.profiles import (
         MetricSpec as MetricSpec,
         SplitRole as SplitRole,
+        FeedbackField as FeedbackField,
         Invariant as Invariant,
         LabProfile as LabProfile,
         get_profile as get_profile,

@@ -191,17 +191,26 @@ class LabGroup:
         return result
 
     def validate_controller(self, controller):
-        required = optional_method(controller, 'required_profiles')
-        if required is None:
-            return
         from collections.abc import Mapping
-        names = required()
+        required = optional_method(controller, 'required_profiles')
+        names = required() if required is not None else {}
         if not isinstance(names, Mapping):
             raise TypeError('required_profiles() must map Lab aliases to profile IDs')
         for alias, identity in names.items():
             binding = self._bindings.get(alias)
             if binding is None or identity not in {p.identity for p in binding.profiles}:
                 raise ValueError(f'Controller requires Lab {alias} profile {identity}')
+        required = optional_method(controller, 'required_feedback')
+        fields = required() if required is not None else {}
+        if not isinstance(fields, Mapping) or any(
+                not isinstance(wanted, tuple) or any(not isinstance(name, str) for name in wanted)
+                for wanted in fields.values()):
+            raise TypeError('required_feedback() must map Lab aliases to tuples of feedback field names')
+        for alias, wanted in fields.items():
+            binding = self._bindings.get(alias)
+            declared = binding.feedback if binding is not None else {}
+            if missing := [name for name in wanted if name not in declared]:
+                raise ValueError(f'Controller reads feedback fields Lab {alias} does not declare: ' + ', '.join(missing))
 
     def execute(self, call):
         return self._execute(call, finishing=False)

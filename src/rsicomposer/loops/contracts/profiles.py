@@ -56,6 +56,42 @@ class SplitRole:
             raise ValueError('Sealed roles expose only aggregate results after finish')
 
 
+_FEEDBACK_NEEDS = {'results': 'per_item_results', 'inputs': 'inputs_visible', 'labels': 'labels_visible'}
+
+
+@dataclass(frozen=True)
+class FeedbackField:
+    """One per-item fact a Lab can report in a receipt's `feedback` rows.
+
+    A Lab declares the fields it can report with feedback_fields(); that is the
+    most any Controller can read. A call names the fields its Controller reads in
+    the `feedback` argument, and the Host hands over those and nothing else.
+    needs is the split permission the field depends on: results (per-item
+    results), inputs (the item's input) or labels (its reference answer).
+    """
+    name: str
+    description: str
+    needs: Literal['results', 'inputs', 'labels'] = 'results'
+
+    def __post_init__(self):
+        _text(self.name, 'Feedback field name')
+        _text(self.description, 'Feedback field description')
+        if self.needs not in _FEEDBACK_NEEDS:
+            raise ValueError('A feedback field needs results, inputs or labels')
+
+    def permitted(self, role):
+        return getattr(role, _FEEDBACK_NEEDS[self.needs])
+
+
+def feedback_request(arguments):
+    """The distinct field names a call asks for in `feedback`; () when it asks for none."""
+    names = arguments.get('feedback', [])
+    if (not isinstance(names, list) or any(not isinstance(name, str) for name in names)
+            or len(set(names)) != len(names)):
+        raise ValueError('feedback must be an array of distinct field names')
+    return tuple(names)
+
+
 TRAIN = SplitRole(True, True, True, False)
 TRAIN_UNLABELED = SplitRole(True, False, True, False)
 DEV = SplitRole(True, True, True, False)
