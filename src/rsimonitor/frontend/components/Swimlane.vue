@@ -128,8 +128,9 @@ const gpu = computed(() => {
     const cols = [];
     for (const op of props.view.ops) {
       const window = operationWindow(props.view, op), bar = slot.get(op.id);
-      const usage = window && bar ? deviceWindow(d, window[0], window[1] + d.interval / 2) : null;
-      if (!usage) continue;  // no reading during this operation: leave the slot empty rather than show 0 %
+      // Half a sampling interval on each side, so operations shorter than the interval still get their nearest reading.
+      const usage = window && bar ? deviceWindow(d, window[0] - d.interval / 2, window[1] + d.interval / 2) : null;
+      if (!usage) continue;  // no reading at all (telemetry not running then): leave the slot empty rather than show 0 %
       cols.push({id: op.id, x: bar.x, w: bar.w, h: Math.max(1, gpuH(usage.util)), head: bar.head,
         body: t('GPU 平均 {p0}%', {p0: Math.round(usage.util)}) + ' · ' + (usage.gpus > 1 ? t('{p0} 张卡', {p0: usage.gpus}) : 'GPU')});
     }

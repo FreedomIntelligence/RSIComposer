@@ -644,6 +644,11 @@ class RunSnapshot:
         if ident not in self.stages:
             if event.get('kind') == 'finished' and not (receipt or progress or directive or event.get('job')):
                 return
+            if event.get('kind') == 'waiting' and not (receipt or progress or directive):
+                # A wait is a Controller decision (controller_decisions), not an operation: the job it waits
+                # on is a Lab call with its own row or the Controller's own inference, which never returns
+                # a receipt, so a row for it would stay running forever and crowd out real operations.
+                return
             self.start(decision_id or ident, (operation or {}).get('name') or directive.get('strategy')
                        or event.get('kind') or 'operation', (operation or {}).get('arguments'), call_id=call_id)
         row = self.stages[ident]

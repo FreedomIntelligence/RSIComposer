@@ -7,6 +7,7 @@
         <span v-if="snap.simulated === true" class="flag" :title="t('模拟数据：mock 模型，分数不代表真实效果')">{{ t('模拟数据') }}</span>
         <span v-if="snap.observation_status === 'degraded'" class="flag">{{ t('监控降级：部分观测没有记录') }}</span>
         <span v-if="stale" class="flag">{{ t('{p0} 没有新事件', {p0: ago(store.now - updated)}) }}</span>
+        <span v-else-if="idle" class="flag">{{ t('GPU 已空闲 {p0}', {p0: duration(idle)}) }}</span>
       </div>
       <p class="headline">{{ headline }}</p>
       <p class="facts">{{ facts }}</p>
@@ -51,20 +52,23 @@ import StatusPill from './StatusPill.vue';
 import Tip from './Tip.vue';
 import {t} from '../app/i18n.js';
 import {ago, dateTime, duration, metricText, splitName} from '../app/format.js';
-import {deviceWindow, devicesOf, failures, latestReason, resultSummary, selectionSplit} from '../app/model.js';
+import {ALERT_MS, deviceWindow, devicesOf, failures, idleSeconds, latestReason, resultSummary, selectionSplit} from '../app/model.js';
 import {openOperation, setView, store} from '../app/store.js';
 const props = defineProps({view: {type: Object, required: true}});
 const TABS = [['board', '看板'], ['metrics', '指标'], ['logs', '日志']];
-const STALE_MS = 10 * 60 * 1000;
 const snap = computed(() => props.view.snap);
 const updated = computed(() => Date.parse(snap.value.updated_at));
-const stale = computed(() => props.view.live && store.now - updated.value > STALE_MS);
+const stale = computed(() => props.view.live && store.now - updated.value > ALERT_MS);
 const sealedCount = computed(() => props.view.evals.filter(ev => ev.sealed).length);
 const elapsed = computed(() => props.view.live && props.view.start ? (store.now - props.view.start) / 1000 : snap.value.workflow?.elapsed_seconds);
 const failed = computed(() => failures(props.view));
 const share = (used, limit) => Math.min(100, used / limit * 100) + '%';
 const gb = mib => Math.round(mib / 1024);
 const devices = computed(() => devicesOf(snap.value));
+const idle = computed(() => {
+  const seconds = props.view.live ? idleSeconds(devices.value) : 0;
+  return seconds * 1000 >= ALERT_MS ? seconds : 0;
+});
 // Live: the latest sample of every GPU; finished: the whole run's average utilization.
 const gpu = computed(() => {
   const d = devices.value;

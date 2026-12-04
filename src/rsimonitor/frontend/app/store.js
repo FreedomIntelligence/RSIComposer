@@ -1,5 +1,8 @@
 /** Client state and the sync loop. Every view reads from here; nothing here writes to the server. */
 import {reactive, shallowRef} from 'vue';
+import {t} from './i18n.js';
+import {ago} from './format.js';
+import {ALERT_MS, IDLE_PERCENT} from './model.js';
 
 export const VIEWS = ['board', 'metrics', 'logs', 'compare'];
 const RUN_ID = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
@@ -56,7 +59,7 @@ export async function refresh() {
     if (!active()) return;
     if (!Array.isArray(list.runs)) throw new Error('实验清单格式无效');
     store.runs = list.runs.filter(row => row && RUN_ID.test(row.run_id));
-    announceEndings(store.runs);
+    announce(store.runs);
     if (!store.runs.some(row => row.run_id === store.runId)) {
       store.runId = orderedRuns(store.runs)[0]?.run_id || '';
       store.selectedId = '';
@@ -87,17 +90,39 @@ export async function refresh() {
   }
 }
 
-// Remember each run's last status so a live run that ends can be announced once.
-const lastStatus = new Map();
-function announceEndings(runs) {
+// Remember each run's last status so a live run that ends is announced once; a live run that stops
+// changing, or whose GPUs stay idle, is announced once per episode (the run list carries the latest GPU reading).
+const lastStatus = new Map(), idleSince = new Map(), told = new Set();
+const STALLED = '没有新事件', IDLE = 'GPU 空闲';
+const tag = (run, kind) => run.run_id + '\u0000' + kind;
+function notify(run, kind, body) {
+  const key = tag(run, kind);
+  if (told.has(key)) return;
+  told.add(key);
+  try { new Notification(`${run.experiment_name || run.run_id} · ${t(kind)}`, {body, tag: key}); } catch { /* Notifications are optional. */ }
+}
+function announce(runs) {
+  const now = Date.now();
   for (const run of runs) {
-    const before = lastStatus.get(run.run_id);
+    const before = lastStatus.get(run.run_id), live = LIVE.has(run.status);
     lastStatus.set(run.run_id, run.status);
-    if (!store.notify || !before || !LIVE.has(before) || LIVE.has(run.status)) continue;
-    try {
-      new Notification(`${run.experiment_name || run.run_id} · ${run.status}`,
-        {body: run.summary?.trend?.length ? `${run.summary.primary_metric}: ${Number(run.summary.trend.at(-1).toFixed(3))}` : '', tag: run.run_id});
-    } catch { /* Notifications are optional. */ }
+    if (store.notify && before && LIVE.has(before) && !live) {
+      try {
+        new Notification(`${run.experiment_name || run.run_id} · ${run.status}`,
+          {body: run.summary?.trend?.length ? `${run.summary.primary_metric}: ${Number(run.summary.trend.at(-1).toFixed(3))}` : '', tag: run.run_id});
+      } catch { /* Notifications are optional. */ }
+    }
+    const quiet = now - Date.parse(run.updated_at);
+    if (!(live && quiet > ALERT_MS)) told.delete(tag(run, STALLED));
+    else if (store.notify) notify(run, STALLED, t('{p0} 没有新事件', {p0: ago(quiet)}));
+    const gpus = run.summary?.devices || [];
+    if (live && gpus.length && gpus.every(gpu => gpu.utilization_percent < IDLE_PERCENT)) {
+      if (!idleSince.has(run.run_id)) idleSince.set(run.run_id, now);
+      if (store.notify && now - idleSince.get(run.run_id) >= ALERT_MS) notify(run, IDLE, t('GPU 已空闲 {p0}', {p0: ago(now - idleSince.get(run.run_id))}));
+    } else {
+      idleSince.delete(run.run_id);
+      told.delete(tag(run, IDLE));
+    }
   }
 }
 export async function toggleNotify() {

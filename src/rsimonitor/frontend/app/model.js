@@ -8,7 +8,9 @@ export const SEALED_PHASE = 'host_finish';
 
 export function operationsOf(snap) {
   let round = null;
-  return rows(snap.decisions).filter(row => typeof row.operation === 'string')
+  // Older producers recorded a Controller wait (e.g. on its own inference) as an operation named `waiting`
+  // that never closes; it is a decision, already shown in the Controller lane, not an operation.
+  return rows(snap.decisions).filter(row => typeof row.operation === 'string' && !(row.operation === 'waiting' && !row.call_id && !row.actor))
     .map((row, order) => ({row, order}))
     .sort((a, b) => (time(a.row.started_at) ?? 0) - (time(b.row.started_at) ?? 0) || a.order - b.order)
     .map(({row}, index) => {
@@ -199,6 +201,24 @@ export function deviceWindow(devices, from = null, to = null) {
     if (last) { used += last[2]; total += gpu.memory_total_mib || 0; }
   }
   return n ? {util: util / n, samples: n, usedMiB: used, totalMiB: total, peakMiB: peak, gpus: devices.gpus.length} : null;
+}
+
+/** A live run deserves a look when nothing changed for this long, or when its GPUs stayed idle this long. */
+export const ALERT_MS = 10 * 60 * 1000, IDLE_PERCENT = 5;
+
+/** Seconds every GPU of the run has stayed below IDLE_PERCENT up to its latest reading (0 when any is busy). */
+export function idleSeconds(devices) {
+  if (!devices) return 0;
+  let since = -Infinity, latest = -Infinity;
+  for (const gpu of devices.gpus) {
+    const samples = gpu.samples;
+    let i = samples.length - 1;
+    if (!(samples[i][1] < IDLE_PERCENT)) return 0;
+    while (i > 0 && samples[i - 1][1] < IDLE_PERCENT) i -= 1;
+    since = Math.max(since, samples[i][0]);
+    latest = Math.max(latest, samples.at(-1)[0]);
+  }
+  return Math.max(0, latest - since);
 }
 
 /** The window of one operation on the run clock. */

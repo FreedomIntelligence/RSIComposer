@@ -4,8 +4,8 @@
     <span v-if="syncNote" class="sync" :class="{bad: store.error}" role="status"><i></i>{{ syncNote }}</span>
     <span class="space"></span>
     <button type="button" class="ghost" :title="t('立即同步')" :aria-label="t('立即同步')" @click="refresh"><Icon name="rotate-cw" /></button>
-    <button v-if="canNotify" type="button" class="ghost" :aria-pressed="store.notify" :title="store.notify ? t('关闭结束提醒') : t('实验结束时提醒我')"
-      :aria-label="t('实验结束时提醒我')" @click="toggleNotify"><Icon :name="store.notify ? 'bell-ring' : 'bell'" /></button>
+    <button v-if="canNotify" type="button" class="ghost" :aria-pressed="store.notify" :title="store.notify ? t('关闭提醒') : t('实验结束、停滞或 GPU 长时间空闲时提醒我')"
+      :aria-label="t('实验结束、停滞或 GPU 长时间空闲时提醒我')" @click="toggleNotify"><Icon :name="store.notify ? 'bell-ring' : 'bell'" /></button>
     <button type="button" class="ghost" :title="t('主题')" :aria-label="t('主题')" @click="cycleTheme"><Icon :name="THEME_ICONS[store.theme]" /></button>
     <button type="button" class="ghost lang" :title="t('界面语言')" @click="setLanguage(language === 'zh' ? 'en' : 'zh')">{{ language === 'zh' ? 'EN' : '中' }}</button>
     <button type="button" class="ghost" :title="t('键盘快捷键')" :aria-label="t('键盘快捷键')" @click="store.help = !store.help"><Icon name="keyboard" /></button>

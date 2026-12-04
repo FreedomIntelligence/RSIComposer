@@ -12,7 +12,7 @@
     </header>
     <div class="body">
       <p v-if="headline" class="headline">{{ headline }}</p>
-      <LineChart v-if="series.length" :series="series" :height="240" :y-domain="ratio ? [0, 1] : null" :fit-y="fit" :y-format="yFormat"
+      <LineChart v-if="series.length" :series="series" :height="240" :y-domain="ratio ? [0, 1] : null" :fit-y="fit" robust-y :y-format="yFormat"
         integer-x :x-format="x => '#' + x" :x-title="x => t('第 {p0} 次评测', {p0: x})" :x-label="t('评测序号')" :selected="selected"
         :ring-note="hasRings ? t('已选中 / 已采用版本的评测') : ''" :label="t('主指标随评测变化')" @pick="point => emit('select', point.id)" />
       <p v-else class="empty">{{ t('还没有评测回执') }}</p>

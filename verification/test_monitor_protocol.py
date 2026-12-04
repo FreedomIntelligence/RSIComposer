@@ -116,6 +116,21 @@ class GpuTelemetryTest(unittest.TestCase):
         self.assertIsNone(chosen({}, {}))
         self.assertIsNone(chosen({}, {'executor': 'ray', 'pools': {'gpu': {'bundles': [{'GPU': 1}]}}}))
 
+    def test_controller_waits_are_not_operations(self):
+        from rsicomposer.runtime.orchestration.monitor_snapshot import RunSnapshot
+        with TemporaryDirectory() as directory:
+            publisher = RunSnapshot(directory, 'waits', 'waits')
+            publisher.publish = lambda *args, **kwargs: None
+            job = {'job_id': 'research-job', 'kind': 'research'}
+            for ident in ('wait-1', 'wait-2'):  # the Controller waiting on its own inference
+                publisher.record({'kind': 'waiting', 'decision_id': ident, 'job': job, 'decision_steps': 0,
+                                  'reason': 'Controller inference is generating'})
+            self.assertEqual(publisher.stages, {})
+            publisher.start('d1', 'lab.train', {})
+            publisher.record({'kind': 'waiting', 'decision_id': 'd1', 'job': {'job_id': 'lab-job'}})
+            row, = publisher.stages.values()
+            self.assertEqual((row['operation'], row['job_id']), ('lab.train', 'lab-job'))
+
     def test_full_window_merges_instead_of_dropping(self):
         from rsicomposer.runtime.orchestration.monitor_snapshot import MAX_DEVICE_SAMPLES, add_gpu_sample
         samples = []

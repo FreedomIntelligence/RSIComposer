@@ -1,8 +1,9 @@
 <template>
   <div ref="box" class="chart">
-    <div v-if="legend.length > 1 || ringNote || xLabel || zoomed" class="legend">
+    <div v-if="legend.length > 1 || ringNote || xLabel || zoomed || clipped" class="legend">
       <template v-if="legend.length > 1"><span v-for="item in legend" :key="item.key"><i :class="{dashed: item.dashed}" :style="{background: item.dashed ? 'none' : item.color, borderColor: item.color}"></i>{{ item.label }}</span></template>
       <span v-if="ringNote"><i class="ring"></i>{{ ringNote }}</span>
+      <span v-if="clipped" class="clip-note">{{ t('{p0} 个离群点超出纵轴，以三角标在边缘', {p0: clipped}) }}</span>
       <span class="axis-caption">
         <button v-if="zoomed" type="button" class="reset" @click="zoom = null">{{ t('还原缩放') }}</button>
         <template v-if="xLabel">{{ t('横轴：{p0}', {p0: xLabel}) }}</template>
@@ -26,8 +27,11 @@
           <template v-if="item.markers">
             <circle v-for="point in item.visible.filter(p => p.ring)" :key="'r' + point.id" :cx="X(point.x)" :cy="Y(point.y)" r="8"
               fill="none" class="ring-mark" stroke-width="1.5" />
-            <circle v-for="point in item.visible" :key="point.id ?? point.x" :cx="X(point.x)" :cy="Y(point.y)"
-              :r="point.id && point.id === selected ? 5.5 : 3.5" :fill="item.color" class="mark" stroke-width="2" />
+            <template v-for="point in item.visible" :key="point.id ?? point.x">
+              <path v-if="outside(point.y)" :d="edgeMark(point)" :fill="item.color" class="mark" stroke-width="1.5" />
+              <circle v-else :cx="X(point.x)" :cy="Y(point.y)"
+                :r="point.id && point.id === selected ? 5.5 : 3.5" :fill="item.color" class="mark" stroke-width="2" />
+            </template>
           </template>
         </template>
       </g>
@@ -70,6 +74,7 @@ const props = defineProps({
   directLabels: {type: Boolean, default: true},
   integerX: {type: Boolean, default: false},   // x is an index: ticks only on whole numbers
   zoomable: {type: Boolean, default: true},
+  robustY: {type: Boolean, default: false},    // a fitted axis leaves out far outliers (drawn at the edge) so the bulk stays readable
 });
 const emit = defineEmits(['pick']);
 const box = ref(null), width = ref(600), tip = ref(null), zoom = ref(null), drag = ref(null);
@@ -104,9 +109,22 @@ function nice(lo, hi, count = 4) {
   for (let v = Math.ceil(lo / step) * step; v <= hi + step * 1e-9; v += step) ticks.push(Number(v.toPrecision(12)));
   return {lo: Math.min(lo, ticks[0]), hi: Math.max(hi, ticks.at(-1)), ticks};
 }
+/** Bounds beyond which a value is a far outlier: median ± 3 spreads, where the spread never collapses to 0
+ *  (most candidates may share one score). Step series (best so far) always stay inside. */
+function fences(values) {
+  if (values.length < 8) return null;
+  const v = [...values].sort((a, b) => a - b), q = f => v[Math.round(f * (v.length - 1))];
+  const spread = Math.max(q(.75) - q(.25), (q(.9) - q(.1)) / 2.56, Math.abs(q(.5)) * .01);
+  return spread > 0 ? [q(.5) - 3 * spread, q(.5) + 3 * spread] : null;
+}
 const yScale = computed(() => {
   if (props.yDomain && !props.fitY && !zoomed.value) return nice(props.yDomain[0], props.yDomain[1]);
-  const ys = all.value.map(p => p.y);
+  let ys = all.value.map(p => p.y);
+  const bounds = props.robustY && props.fitY ? fences(props.series.filter(item => !item.step).flatMap(item => item.points).filter(inRange).map(p => p.y)) : null;
+  if (bounds) {
+    const kept = props.series.flatMap(item => item.points.filter(inRange).filter(p => item.step || (p.y >= bounds[0] && p.y <= bounds[1])));
+    if (kept.length) ys = kept.map(p => p.y);
+  }
   if (!ys.length) return props.yDomain ? nice(props.yDomain[0], props.yDomain[1]) : nice(0, 1);
   // Fit the data with a margin, so a small change near the top (0.91 -> 0.94) is visible rather than flat.
   let lo = Math.min(...ys), hi = Math.max(...ys);
@@ -140,8 +158,15 @@ function X(x) {
 }
 function Y(y) {
   const {lo, hi} = yScale.value;
-  return M.value.t + (1 - (y - lo) / (hi - lo)) * (props.height - M.value.t - M.value.b);
+  const clamped = Math.min(hi, Math.max(lo, y));  // an outlier left out of a robust axis sits on its edge
+  return M.value.t + (1 - (clamped - lo) / (hi - lo)) * (props.height - M.value.t - M.value.b);
 }
+const outside = y => y > yScale.value.hi + 1e-12 || y < yScale.value.lo - 1e-12;
+function edgeMark(point) {
+  const x = X(point.x), y = Y(point.y), up = point.y > yScale.value.hi;
+  return up ? `M${x - 4.5} ${y + 6}L${x} ${y - 1}L${x + 4.5} ${y + 6}Z` : `M${x - 4.5} ${y - 6}L${x} ${y + 1}L${x + 4.5} ${y - 6}Z`;
+}
+const clipped = computed(() => props.robustY ? pickable.value.filter(p => outside(p.y)).length : 0);
 const unX = px => { const [lo, hi] = xRange.value; return lo + (px - M.value.l) / (width.value - M.value.l - M.value.r) * (hi - lo); };
 const linePath = points => points.map((p, i) => (i ? 'L' : 'M') + X(p.x).toFixed(1) + ' ' + Y(p.y).toFixed(1)).join('');
 const stepPath = points => points.map((p, i) => i ? `H${X(p.x).toFixed(1)}V${Y(p.y).toFixed(1)}` : `M${X(p.x).toFixed(1)} ${Y(p.y).toFixed(1)}`).join('')
@@ -217,6 +242,7 @@ const tipStyle = computed(() => {
 <style scoped>
 .chart { position: relative; min-width: 0; user-select: none; }
 svg { display: block; width: 100%; overflow: visible; touch-action: pan-y; cursor: crosshair; }
+.clip-note { color: var(--ink-3); }
 .legend { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 16px; font-size: 12px; color: var(--ink-2); margin-bottom: 8px; }
 .legend span { display: inline-flex; align-items: center; gap: 6px; }
 .legend i { width: 14px; height: 2px; border-radius: 1px; }

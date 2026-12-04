@@ -20,7 +20,7 @@
               <td class="r num">{{ Number.isFinite(version.round) ? version.round : '—' }}</td>
               <td>{{ parents(version) }}</td>
               <td class="r num">
-                <button v-for="ev in version.evals" :key="ev.id" type="button" class="link" @click.stop="emit('select', ev.id)">{{ metricText(view.primary.name, ev.value) }}<small> {{ splitName(ev.split) }}</small></button>
+                <button v-for="ev in version.evals" :key="ev.order" type="button" class="link" @click.stop="emit('select', ev.id)">{{ metricText(view.primary.name, ev.value) }}<small> {{ splitName(ev.split) }}</small></button>
                 <span v-if="!version.evals.length" class="faint">—</span>
               </td>
               <td><span v-for="action in version.actions" :key="action" :class="['pill', action === 'kept' ? 'tone-neutral' : 'tone-good']">{{ t(ACTIONS[action] || action) }}</span></td>

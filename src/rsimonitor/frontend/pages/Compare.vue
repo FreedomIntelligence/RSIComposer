@@ -28,10 +28,14 @@
       </div>
     </section>
     <section class="card">
-      <header><h2>{{ t('主指标走势') }}</h2><span class="note">{{ primaryNote }}</span></header>
+      <header><h2>{{ t('主指标走势') }}</h2><span class="note">{{ primaryNote }}</span><span class="space"></span>
+        <div class="seg" role="group" :aria-label="t('横轴')">
+          <button v-for="[key, name] in AXES" :key="key" type="button" :aria-pressed="axis === key" @click="axis = key">{{ t(name) }}</button>
+        </div>
+      </header>
       <div class="body">
-        <LineChart v-if="primarySeries.some(s => s.points.length)" :series="primarySeries" :height="260" :y-format="metricFormat(primaryName)"
-          integer-x :x-format="x => '#' + x" :x-title="x => t('第 {p0} 次评测', {p0: x})" :x-label="t('评测序号')" :label="t('主指标走势')" />
+        <LineChart v-if="primarySeries.some(s => s.points.length)" :key="axis" :series="primarySeries" :height="260" :y-format="metricFormat(primaryName)"
+          v-bind="axisProps" :label="t('主指标走势')" />
         <p v-else class="empty">{{ t('所选实验还没有可比较的评测') }}</p>
       </div>
     </section>
@@ -73,8 +77,31 @@ const primaryNote = computed(() => {
 });
 const score = (item, ev) => ev && Number.isFinite(ev.value) ? metricText(item.view.primary.name, ev.value) : '—';
 const label = item => item.view.snap.experiment_name || item.id;
+// The same scores against what they cost: evaluations, Controller decisions or wall-clock time.
+const AXES = [['index', '评测序号'], ['step', '决策步'], ['time', '运行时间']];
+const axis = ref('index');
+const axisProps = computed(() => ({
+  index: {integerX: true, xFormat: x => '#' + x, xTitle: x => t('第 {p0} 次评测', {p0: x}), xLabel: t('评测序号')},
+  step: {integerX: true, xFormat: x => String(x), xTitle: x => t('第 {p0} 个决策', {p0: x}), xLabel: t('评测时已用的决策步')},
+  time: {xFormat: x => duration(x), xTitle: x => duration(x), xLabel: t('评测时的运行时间')},
+})[axis.value]);
+/** How many Controller decisions had been made when an evaluation was taken: the one that called it, else by time. */
+function decisionStep(view, ev) {
+  const list = view.decisions.list;
+  const issued = ev.op ? list.findIndex(decision => (decision.call_ids || []).includes(ev.op.id)) : -1;
+  if (issued >= 0) return issued + 1;
+  const at = Date.parse(ev.timestamp);
+  return Number.isFinite(at) ? list.filter(decision => decision.at <= at).length : null;
+}
+function elapsedAt(view, ev) {
+  if (Number.isFinite(ev.elapsed_seconds)) return ev.elapsed_seconds;
+  const at = Date.parse(ev.timestamp);
+  return Number.isFinite(at) && view.start ? (at - view.start) / 1000 : null;
+}
 const primarySeries = computed(() => views.value.map(item => ({key: item.id, label: label(item), color: item.color,
-  points: item.view.evals.filter(ev => !ev.sealed && ev.split === item.split && Number.isFinite(ev.value)).map((ev, i) => ({x: i + 1, y: ev.value}))})));
+  points: item.view.evals.filter(ev => !ev.sealed && ev.split === item.split && Number.isFinite(ev.value))
+    .map((ev, i) => ({x: axis.value === 'step' ? decisionStep(item.view, ev) : axis.value === 'time' ? elapsedAt(item.view, ev) : i + 1, y: ev.value}))
+    .filter(p => Number.isFinite(p.x))})));
 const groupsOf = computed(() => views.value.map(item => metricGroups(item.view.snap)));
 const sharedMetrics = computed(() => {
   const [first, ...rest] = groupsOf.value;
