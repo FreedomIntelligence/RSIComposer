@@ -113,10 +113,11 @@ class PromptSearchController:
         reject_unknown_options(config, _DEFAULTS.keys() | {'mode'}, 'the DRSI search Controller config')
         if config.get('unlock', _DEFAULTS['unlock']) not in ('adaptive', 'fixed', 'always', 'scheduled'):
             raise ValueError('unlock must be adaptive, fixed, always or scheduled')
-        for key in ('rounds', 'patience', 'unlock_round'):
+        # With no rounds the search measures the starting solver and selects it.
+        for key, least in (('rounds', 0), ('patience', 1), ('unlock_round', 1)):
             value = config.get(key, _DEFAULTS[key])
-            if type(value) is not int or not 1 <= value <= _MAX_ROUNDS:
-                raise ValueError(f'{key} must be an integer from 1 to {_MAX_ROUNDS}')
+            if type(value) is not int or not least <= value <= _MAX_ROUNDS:
+                raise ValueError(f'{key} must be an integer from {least} to {_MAX_ROUNDS}')
         lab = config.get('lab', _DEFAULTS['lab'])
         if not isinstance(lab, str) or not re.fullmatch(r'[A-Za-z][A-Za-z0-9_-]*', lab):
             raise ValueError('Invalid DRSI Lab alias')

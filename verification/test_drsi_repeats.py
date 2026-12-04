@@ -106,6 +106,14 @@ class RepeatedMeasurementTest(unittest.TestCase):
         self.assertEqual(report['solver_instruction'], STEADY)
         self.assertEqual(len(evaluations), 4)
 
+    def test_no_rounds_measure_the_starting_instruction_and_select_it(self):
+        report, evaluations, prompts = run(self.directory(), rounds=0, trials=2, remeasure_incumbent=True)
+        self.assertEqual((report['phase'], report['rounds'], prompts), ('finished', [], []))
+        self.assertEqual((report['solver_instruction'], report['selection']['evaluation_call_id']),
+                         (SEED, report['baseline']['call_id']))
+        self.assertEqual((report['baseline'], report['baseline']['score']), (report['development'], 0.5))
+        self.assertEqual([(data['count'], data['attempt_scores']) for data in evaluations], [(6, [1, 0, 1, 0, 1, 0])])
+
     def test_trials_ask_every_item_several_times_in_one_evaluation(self):
         report, evaluations, prompts = run(self.directory(), trials=2, rounds=1, outcome_fields=['status'],
                                            evidence_fields=['item', 'status'], evidence_items=2)

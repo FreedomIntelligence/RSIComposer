@@ -83,7 +83,7 @@ With a sampling actor, one 60-problem evaluation of the same instruction varies 
 | `remeasure_incumbent` | Each round starts with another evaluation of the incumbent. Its score is the mean over all its evaluations, so a lucky first score moves toward the true one. Adds one evaluation and one decision step per round. |
 | `min_gain` | A candidate replaces the incumbent only if it exceeds the incumbent's score by more than this, in units of the primary metric (default 0). The second candidate of a round must still strictly beat the first. |
 
-A candidate proposed again reuses its earlier measurement. The Controller report gives `evaluations`, the number of evaluations a reported score averages. The selected candidate's score is still the best of many measurements; to report it, measure the selected instruction again in separate runs.
+A candidate proposed again reuses its earlier measurement. The Controller report gives `evaluations`, the number of evaluations a reported score averages. The selected candidate's score is still the best of many measurements; to report it, measure the selected instruction again in separate runs. A run with `rounds = 0` and that instruction as `initial_instruction` does this: it evaluates the starting instruction once with the same `trials`, selects it and asks for no proposal.
 
 ### Show the proposer what the Lab reported
 
