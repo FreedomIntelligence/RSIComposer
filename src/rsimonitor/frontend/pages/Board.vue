@@ -3,7 +3,7 @@
   <section class="card">
     <header>
       <h2>{{ t('执行泳道') }}</h2>
-      <Tip :text="(view.decisions.derived ? t('这个快照没有 Controller 决策记录，竖线按操作还原，不含 wait / finish 决策。') + ' ' : '') + t('竖线是 Controller 的决策（浅色表示没有给出理由），色块是操作：绿色是评测，蓝色是正在运行，红色是失败。')" />
+      <Tip :text="(view.decisions.derived ? t('这个快照没有 Controller 决策记录，竖线按操作还原，不含 wait / finish 决策。') + ' ' : '') + t('竖线是 Controller 的决策（浅色表示没有给出理由），色块是操作：绿色是评测，蓝色是正在运行，红色是失败。') + (view.snap.devices ? ' ' + t('最下面一行是本次运行所用 GPU 的平均利用率：按顺序时每列是该操作期间的平均值，按时间时是采样曲线。') : '')" />
       <span class="space"></span>
       <div class="seg" role="group" :aria-label="t('横轴')">
         <button type="button" :aria-pressed="mode === 'seq'" @click="mode = 'seq'">{{ t('按顺序') }}</button>

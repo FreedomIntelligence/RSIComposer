@@ -115,6 +115,27 @@ def public_settings(framework, config):
     return settings
 
 
+
+def add_gpu_sample(samples, sample):
+    """Append one reading. A full window merges neighbouring readings in pairs instead of dropping the oldest,
+    so the block keeps spanning the whole run: recent readings stay fine, earlier ones become coarser.
+    A merged reading sits at the mean time with mean utilization and power and the higher memory, so peaks survive."""
+    samples = [*samples, sample]
+    if len(samples) <= MAX_DEVICE_SAMPLES:
+        return samples
+
+    def mean(x, y):
+        return None if x is None or y is None else round((x + y) / 2, 3)
+
+    def peak(x, y):
+        return y if x is None else x if y is None else max(x, y)
+
+    merged = [[mean(a[0], b[0]), mean(a[1], b[1]), peak(a[2], b[2]), mean(a[3], b[3])]
+              for a, b in zip(samples[0:-1:2], samples[1::2])]
+    if len(samples) % 2:
+        merged.append(samples[-1])
+    return merged
+
 class RunSnapshot:
     def __init__(self, root, engine_id, objective, *, settings=None, simulated=None, parent_id=None, probes=(), metrics=None):
         self.root = Path(root).resolve()
@@ -750,9 +771,8 @@ class RunSnapshot:
         elapsed = round(monotonic() - self.clock, 3)
         known = {gpu['index']: gpu for gpu in self.data.get('devices', {}).get('gpus', ())}
         current = [{'index': gpu['index'], 'name': gpu['name'], 'memory_total_mib': gpu['memory_total_mib'],
-                    'samples': [*known.get(gpu['index'], {}).get('samples', ()),
-                                [elapsed, gpu['utilization_percent'], gpu['memory_used_mib'], gpu['power_w']]
-                                ][-MAX_DEVICE_SAMPLES:]}
+                    'samples': add_gpu_sample(known.get(gpu['index'], {}).get('samples', ()),
+                                              [elapsed, gpu['utilization_percent'], gpu['memory_used_mib'], gpu['power_w']])}
                    for gpu in gpus]
         indices = {gpu['index'] for gpu in current}
         rows = (current + [gpu for index, gpu in known.items() if index not in indices])[:MAX_DEVICES]

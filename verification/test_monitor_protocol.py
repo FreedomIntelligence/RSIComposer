@@ -2,6 +2,7 @@
 from copy import deepcopy
 from datetime import datetime
 from http.client import HTTPConnection
+import gzip
 import json
 import os
 from pathlib import Path
@@ -114,6 +115,20 @@ class GpuTelemetryTest(unittest.TestCase):
         self.assertEqual(chosen({}, {'pools': {'gpu': {'nodes': 1, 'gpus_per_node': 2}}}), ('resources', [0, 1]))
         self.assertIsNone(chosen({}, {}))
         self.assertIsNone(chosen({}, {'executor': 'ray', 'pools': {'gpu': {'bundles': [{'GPU': 1}]}}}))
+
+    def test_full_window_merges_instead_of_dropping(self):
+        from rsicomposer.runtime.orchestration.monitor_snapshot import MAX_DEVICE_SAMPLES, add_gpu_sample
+        samples = []
+        for i in range(3 * MAX_DEVICE_SAMPLES):
+            samples = add_gpu_sample(samples, [30.0 * i, 100 if i % 2 else 0, 1000 + i, 200.0])
+            self.assertLessEqual(len(samples), MAX_DEVICE_SAMPLES)
+        times = [row[0] for row in samples]
+        self.assertEqual(times, sorted(times))
+        self.assertLess(times[0], 0.02 * times[-1])  # the start of the run is still covered
+        self.assertEqual(samples[-1], [30.0 * (3 * MAX_DEVICE_SAMPLES - 1), 100, 1000 + 3 * MAX_DEVICE_SAMPLES - 1, 200.0])
+        self.assertEqual(samples[0][1], 50)  # alternating 0/100 averages out
+        self.assertEqual(max(row[2] for row in samples), 1000 + 3 * MAX_DEVICE_SAMPLES - 1)
+        self.assertEqual(add_gpu_sample([[0, 1, None, None]] * MAX_DEVICE_SAMPLES, [30, 2, None, None])[0], [0, 1, None, None])
 
     def test_interval_override(self):
         env = self.telemetry.INTERVAL_ENV
@@ -345,6 +360,22 @@ class MonitorProtocolTest(unittest.TestCase):
         self.assertEqual(payload['budget'], self.snapshot['budget'])
         status, _, body = get(f'/api/runs/{self.run_dir.name}', **{'If-None-Match': headers['ETag']})
         self.assertEqual((status, body), (304, b''))
+
+        # gzip is negotiated, carries its own validator, and decodes to the same snapshot.
+        status, zipped_headers, zipped = get(f'/api/runs/{self.run_dir.name}', **{'Accept-Encoding': 'gzip, deflate'})
+        self.assertEqual(status, 200)
+        self.assertEqual(zipped_headers['Content-Encoding'], 'gzip')
+        self.assertEqual(zipped_headers['Vary'], 'Accept-Encoding')
+        self.assertEqual(json.loads(gzip.decompress(zipped)), payload)
+        self.assertNotEqual(zipped_headers['ETag'], headers['ETag'])
+        status, _, body = get(f'/api/runs/{self.run_dir.name}', **{'Accept-Encoding': 'gzip', 'If-None-Match': zipped_headers['ETag']})
+        self.assertEqual((status, body), (304, b''))
+        status, plain_headers, _ = get(f'/api/runs/{self.run_dir.name}', **{'Accept-Encoding': 'gzip;q=0, identity'})
+        self.assertEqual(status, 200)
+        self.assertNotIn('Content-Encoding', plain_headers)
+        status, asset_headers, asset = get('/app/monitor.js', **{'Accept-Encoding': 'gzip'})
+        self.assertEqual((status, asset_headers['Content-Encoding']), (200, 'gzip'))
+        self.assertEqual(gzip.decompress(asset), (Path(__file__).resolve().parents[1] / 'src/rsimonitor/static/app/monitor.js').read_bytes())
 
         status, _, body = get(f'/api/runs/{self.run_dir.name}/events?category=decision')
         self.assertEqual(status, 200)

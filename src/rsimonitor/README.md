@@ -240,7 +240,9 @@ latest GPU readings.
 
 `devices` holds GPU telemetry of the run's own GPUs: `interval_seconds`, `source` and per GPU
 `index`, `name`, `memory_total_mib` and up to 240 `samples` of `[elapsed_seconds,
-utilization_percent, memory_used_mib, power_w]` on the run clock. The producer reads
+utilization_percent, memory_used_mib, power_w]` on the run clock. A full window merges
+neighbouring samples in pairs (mean time, utilization and power; higher memory), so the block
+always spans the whole run, finer for recent readings. The producer reads
 `nvidia-smi` every 30 seconds (`RSICOMPOSER_MONITOR_GPU_INTERVAL` changes it, `0` turns it off)
 for the GPUs in `CUDA_VISIBLE_DEVICES`, or in the run config's local resource pools when that
 is unset; it never samples other GPUs of a shared machine. A missing or failing `nvidia-smi`

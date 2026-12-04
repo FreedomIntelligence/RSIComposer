@@ -1,5 +1,8 @@
 /** English UI copy keyed by the Chinese source text. Checked by frontend/scripts/i18n_keys.py. */
 export const english = {
+  "GPU 平均 {p0}%": "GPU mean {p0}%",
+  "{p0} 张卡": "{p0} GPUs",
+  "利用率": "utilization",
   "Controller 的调用先经 Host 授权、记账和路由，再交给 Lab 执行。这里只显示公开参数。": "The Host authorizes, accounts and routes every Controller call before the Lab executes it. Only public arguments are shown.",
   "Controller 结束后由 Host 在封存集上运行，结果只进入报告，不参与选择。": "Run by the Host on the sealed split after the Controller finishes; the result goes to the report only and is never used for selection.",
   "Controller 结束后，Host 按 Lab 声明的终评计划运行封存集评测。结果只进入报告，不回到 Controller。": "After the Controller finished, the Host ran the sealed evaluation from the Lab's declared final-evaluation plan. The result goes to the report only, never back to the Controller.",
@@ -181,6 +184,7 @@ export const english = {
   "看板": "Board",
   "立即同步": "Sync now",
   "竖线是 Controller 的决策（浅色表示没有给出理由），色块是操作：绿色是评测，蓝色是正在运行，红色是失败。": "Ticks are Controller decisions (faint: no reason given); blocks are operations: green evaluations, blue running, red failed.",
+  "最下面一行是本次运行所用 GPU 的平均利用率：按顺序时每列是该操作期间的平均值，按时间时是采样曲线。": "The bottom row is the mean utilization of the run's GPUs: per operation in sequence view, the sampled trace in time view.",
   "第 {p0} 个观测": "Observation {p0}",
   "第 {p0} 次评测": "Evaluation {p0}",
   "第 {p0} 步": "Step {p0}",

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import contextmanager
+import gzip
 import hashlib
 import json
 import math
@@ -967,6 +968,24 @@ class RunStore:
             os.close(root_fd)
 
 
+GZIP_MIN_BYTES = 1024
+
+
+def accepts_gzip(header):
+    """Whether an Accept-Encoding header admits gzip (a q value of 0 refuses it)."""
+    for item in header.split(","):
+        coding, _, params = item.strip().partition(";")
+        if coding.strip().lower() in ("gzip", "*"):
+            q = params.strip().lower().replace(" ", "")
+            if q.startswith("q="):
+                try:
+                    return float(q[2:]) > 0
+                except ValueError:
+                    return False
+            return True
+    return False
+
+
 class MonitorServer(ThreadingHTTPServer):
     daemon_threads = True
 
@@ -987,12 +1006,23 @@ class MonitorHandler(BaseHTTPRequestHandler):
         if not isinstance(body, bytes):
             body = json.dumps(body, ensure_ascii=False, allow_nan=False).encode("utf-8")
             if status == 200:
-                etag = '"' + hashlib.sha256(body).hexdigest()[:32] + '"'
-                if self.headers.get("If-None-Match") == etag:
-                    status, body = 304, b""
+                etag = hashlib.sha256(body).hexdigest()[:32]
+        # Live snapshots reach megabytes and are polled every few seconds, often over an SSH tunnel.
+        compress = status == 200 and len(body) >= GZIP_MIN_BYTES and accepts_gzip(self.headers.get("Accept-Encoding", ""))
+        if etag is not None:
+            # Each encoding is its own representation, so it gets its own validator.
+            etag = '"' + etag + ('-gz"' if compress else '"')
+            if self.headers.get("If-None-Match") == etag:
+                status, body, compress = 304, b"", False
+        if compress:
+            body = gzip.compress(body, compresslevel=5, mtime=0)
         self.send_response(status)
         if etag is not None:
             self.send_header("ETag", etag)
+        if compress:
+            self.send_header("Content-Encoding", "gzip")
+        if status in (200, 304):
+            self.send_header("Vary", "Accept-Encoding")
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
