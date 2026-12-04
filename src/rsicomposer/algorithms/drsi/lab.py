@@ -3,8 +3,13 @@
 A candidate is the solver the runtime accepts. The config is a MathLab config whose
 split roles are dev, and optionally a sealed test split that the Host measures on
 the selected candidate after the Controller finishes.
+
+An evaluation can answer every problem `trials` times: its `scores` are then each
+problem's fraction of correct attempts, `attempt_scores` has one score per attempt,
+and feedback rows and read_feedback offsets are per attempt, a problem's attempts
+adjacent. Repeated attempts differ only when the actor samples (actor_temperature > 0).
 """
-from rsicomposer.api import MathLab
+from rsicomposer.api import LabToolError, MathLab
 
 from ..shared.math_search import MathSearchLab
 
@@ -31,3 +36,29 @@ class DRSIMathLab(MathSearchLab):
     @classmethod
     def math_config(cls, config):
         return config
+
+    def describe(self):
+        specs = super().describe()
+        specs[1].input_schema['properties'].update(trials={'type': 'integer', 'minimum': 1, 'maximum': 16})
+        return specs
+
+    def trials(self, request):
+        trials = request.get('trials', 1)
+        if type(trials) is not int or not 1 <= trials <= 16:
+            raise LabToolError('trials must be an integer from 1 to 16')
+        return trials
+
+    def problems(self, arguments):
+        # Each selected problem once per trial, trials adjacent.
+        trials = self.trials(arguments['request'])
+        return [problem for problem in super().problems(arguments) for _ in range(trials)]
+
+    def result_data(self, records, ref, arguments):
+        data = super().result_data(records, ref, arguments)
+        trials = self.trials(arguments['request'])
+        if trials == 1:
+            return data
+        attempts = data['scores']
+        return {**data, 'trials': trials, 'attempt_scores': attempts,
+                'scores': [sum(attempts[start:start + trials]) / trials for start in range(0, len(attempts), trials)],
+                'trace_refs': data['trace_refs'][:len(attempts) // trials]}

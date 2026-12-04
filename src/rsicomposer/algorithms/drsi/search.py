@@ -3,6 +3,13 @@
 The Controller drives any artifact-search/v1 Lab: it registers each new candidate,
 evaluates it on the whole split, and selects the winner by its candidate ID.
 
+A candidate's score is the mean over its evaluations. By default each candidate is
+evaluated once, with one answer per item, and replaces the incumbent on any strict
+gain. Three options make the comparison hold up when one evaluation is noisy: trials
+asks the Lab for that many answers per item in every evaluation, remeasure_incumbent
+evaluates the incumbent again at the start of each round so a lucky score does not
+stay as the bar, and min_gain is how far a candidate must exceed the incumbent.
+
 By default the proposer sees each measured candidate and its score. The Controller
 config names the Lab feedback fields it also reads, which the Lab must declare:
 outcome_fields are requested with every evaluation and counted over its items;
@@ -14,6 +21,7 @@ from rsicomposer.api import reject_unknown_options
 from copy import deepcopy
 from dataclasses import asdict
 import json
+import math
 from operator import gt, lt
 import re
 
@@ -28,13 +36,15 @@ _DEFAULTS = {'rounds': 3, 'unlock': 'adaptive', 'patience': 1, 'unlock_round': 2
              'max_output_tokens': 32768, 'lab': 'math', 'split': 'dev',
              'task_description': 'Follow the task requirements for each input.',
              'initial_instruction': 'Complete the task as instructed.',
-             'outcome_fields': [], 'evidence_fields': [], 'evidence_items': 4, 'evidence_chars': 1200}
+             'outcome_fields': [], 'evidence_fields': [], 'evidence_items': 4, 'evidence_chars': 1200,
+             'trials': 1, 'remeasure_incumbent': False, 'min_gain': 0.0}
 _ARMS = ('control', 'challenger')  # Control wins a tie between improving arms.
 _HISTORY_LIMIT = 8
 _MAX_ROUNDS = 20
 _MAX_EVIDENCE_ITEMS = 16
+_MAX_TRIALS = 16
 _STATE_FIELDS = ('phase', 'pending_call_id', 'registered_id', 'incumbent', 'mutation_rule', 'stalled_rounds',
-                 'evaluations', 'rounds', 'selection', 'item_results', 'evidence')
+                 'evaluations', 'rounds', 'selection', 'item_results', 'evidence', 'remeasured_round')
 
 
 def _text(proposal):
@@ -58,13 +68,13 @@ def _tally(values):
 def _development(record, include=()):
     if record is None:
         return None
-    keys = ('score', 'accuracy', 'count', 'call_id', 'candidate_id', 'simulated', *include)
+    keys = ('score', 'accuracy', 'count', 'call_id', 'candidate_id', 'simulated', 'evaluations', *include)
     return {key: record[key] for key in keys if key in record}
 
 
 class PromptSearchController:
     mode = 'prompt_search'
-    _version = 4
+    _version = 5
     _proposer = PromptProposer
     _candidate_keys = ('instruction',)
     _development_keys = ()  # Prompt search reports only the measurement here, not its instruction.
@@ -94,6 +104,7 @@ class PromptSearchController:
         self.item_results = {}
         # What the Lab reported for the incumbent's lowest-scoring items, read for the coming round.
         self.evidence = None
+        self.remeasured_round = 0  # The last round that began by evaluating the incumbent again.
 
     @classmethod
     def validate_config(cls, config):
@@ -125,10 +136,15 @@ class PromptSearchController:
             if (not isinstance(fields, list) or any(not isinstance(name, str) or not name.strip() for name in fields)
                     or len(set(fields)) != len(fields)):
                 raise ValueError(f'{key} must list distinct Lab feedback field names')
-        for key, limit in (('evidence_items', _MAX_EVIDENCE_ITEMS), ('evidence_chars', 20000)):
+        for key, limit in (('evidence_items', _MAX_EVIDENCE_ITEMS), ('evidence_chars', 20000), ('trials', _MAX_TRIALS)):
             value = config.get(key, _DEFAULTS[key])
             if type(value) is not int or not 1 <= value <= limit:
                 raise ValueError(f'{key} must be an integer from 1 to {limit}')
+        if type(config.get('remeasure_incumbent', False)) is not bool:
+            raise ValueError('remeasure_incumbent must be true or false')
+        gain = config.get('min_gain', 0.0)
+        if type(gain) not in (int, float) or not math.isfinite(gain) or gain < 0:
+            raise ValueError('min_gain must be a finite number of at least 0, in units of the primary metric')
 
     def required_operations(self):
         names = ('register', 'evaluate', 'select', *(('read_feedback',) if self.config['evidence_fields'] else ()))
@@ -155,7 +171,22 @@ class PromptSearchController:
         return {'instruction': _text(proposal)}
 
     def _measurement(self, identity):
-        return next((row for row in self.evaluations if self._identity(row) == identity), None)
+        """A candidate's measurement: its one evaluation, or the mean of all of them with the latest's identifiers."""
+        rows = [row for row in self.evaluations if self._identity(row) == identity]
+        if len(rows) < 2:
+            return rows[0] if rows else None
+        score = sum(row['score'] * row['count'] for row in rows) / sum(row['count'] for row in rows)
+        return {**rows[-1], 'score': score, **({'accuracy': score} if 'accuracy' in rows[-1] else {}),
+                'evaluations': len(rows)}
+
+    def _history(self):
+        """The latest measured candidates, one row each, the most recently evaluated last."""
+        latest = {}
+        for position, row in enumerate(self.evaluations):
+            latest[json.dumps(self._identity(row), sort_keys=True)] = position
+        rows = [self._measurement(self._identity(self.evaluations[position])) for position in sorted(latest.values())]
+        return [{key: row[key] for key in (*self._candidate_keys, 'score', 'count', 'simulated', 'evaluations',
+                                           'outcomes') if key in row} for row in rows[-_HISTORY_LIMIT:]]
 
     def _unlock(self, number):
         mode = self.config['unlock']
@@ -174,8 +205,7 @@ class PromptSearchController:
         number = len(self.rounds) + 1
         unlocked, reason = self._unlock(number)
         rule, incumbent = self.mutation_rule, self.incumbent
-        history = [{key: row[key] for key in (*self._candidate_keys, 'score', 'count', 'simulated', 'outcomes')
-                    if key in row} for row in self.evaluations[-_HISTORY_LIMIT:]]
+        history = self._history()
         # Without evidence fields the proposer is called exactly as before, on candidates and scores alone.
         evidence = {'evidence': deepcopy(self.evidence['rows'])} if self.config['evidence_fields'] else {}
         candidate = None
@@ -201,9 +231,12 @@ class PromptSearchController:
         current = self.rounds[-1]
         winner, best = 'incumbent', current['incumbent_before']
         better = gt if self.metric.direction == 'maximize' else lt
+        sign = 1 if self.metric.direction == 'maximize' else -1
         for name in _ARMS:
             arm = current[name]
-            if 'score' in arm and better(arm['score'], best['score']):
+            # An arm must exceed the incumbent by more than min_gain, and an arm that already did by any margin.
+            bar = best['score'] + (sign * self.config['min_gain'] if winner == 'incumbent' else 0)
+            if 'score' in arm and better(arm['score'], bar):
                 winner, best = name, arm
         improved = winner != 'incumbent'
         # A measured control is necessary to attribute improvement to the new rule.
@@ -238,22 +271,29 @@ class PromptSearchController:
                   'simulated': receipt.simulated}
         if self.metric.name == 'accuracy':
             result['accuracy'] = score
+        trials = self.config['trials']
+        if data.get('trials', 1) != trials:
+            raise ValueError(f'Expected {trials} answers per item in {receipt.call_id}')
+        # One score per answer: the Lab lists them apart from the per-item scores when it repeats items.
+        attempts = data.get('attempt_scores', scores)
+        if not isinstance(attempts, list) or len(attempts) != count * trials:
+            raise ValueError(f'Expected one score per answer in {receipt.call_id}')
         if fields := self.config['outcome_fields']:
             rows = data.get('feedback')
-            if not isinstance(rows, list) or len(rows) != count:
-                raise ValueError(f'Expected one feedback row per item in {receipt.call_id}')
+            if not isinstance(rows, list) or len(rows) != len(attempts):
+                raise ValueError(f'Expected one feedback row per answer in {receipt.call_id}')
             result['outcomes'] = {name: _tally(row[name] for row in rows) for name in fields}
         if self.config['evidence_fields']:
             traces = data.get('trace_refs')
             if not isinstance(traces, list) or len(traces) != count or any(ref != traces[0] for ref in traces):
                 raise ValueError('DRSI evidence needs one stored trace for the whole evaluation')
-            self.item_results[receipt.call_id] = {'scores': list(scores), 'trace': traces[0]}
+            self.item_results[receipt.call_id] = {'scores': list(attempts), 'trace': traces[0]}
         return result
 
     def _evidence_items(self, number):
-        """Offsets of the incumbent's lowest-scoring items to read for round `number`, a new group each round.
+        """Offsets of the incumbent's lowest-scoring answers to read for round `number`, a new group each round.
 
-        Items below the evaluation's best item score are the pool; when every item scored the same, all are.
+        Answers below its latest evaluation's best answer score are the pool; when all scored the same, all are.
         """
         scores = self.item_results[self._measurement(self.incumbent)['call_id']]['scores']
         best = max(scores)
@@ -286,6 +326,16 @@ class PromptSearchController:
                               'evaluation_call_id': winning['call_id'], **self._selected_fields(winning)}
             report_version_selection(winning['candidate_id'], step=len(self.rounds), event_id=call_id)
             self.phase = 'finished'
+        elif self.phase == 'incumbent':
+            # Another evaluation of the incumbent: its measurement becomes the mean over all of them.
+            row = self._measurement(self.incumbent)
+            self.registered_id = row['candidate_id']
+            score = self._score(receipt)
+            report_version_evaluation(score['candidate_id'], receipt.call_id)
+            self.evaluations.append({**self._fields(row), **score})
+            self.registered_id = None
+            self.remeasured_round = len(self.rounds) + 1
+            self.phase = 'round'
         elif self.phase == 'evidence':
             rows, indices = receipt.data.get('feedback'), self.evidence['indices']
             if not isinstance(rows, list) or len(rows) != len(indices):
@@ -332,10 +382,21 @@ class PromptSearchController:
         """Register a new candidate, then evaluate it on the whole development split."""
         if self.registered_id is None:
             return self._invoke('register', {'candidate': candidate}, f'Register {reason}')
+        return self._invoke('evaluate', self._evaluation(self.registered_id, **options),
+                            f'Measure {reason} on the full development split')
+
+    def _evaluation(self, candidate_id, **options):
+        """Arguments of one whole-split evaluation with this Controller's trials and outcome fields."""
+        if self.config['trials'] > 1:
+            options['trials'] = self.config['trials']
         if self.config['outcome_fields']:
             options['feedback'] = list(self.config['outcome_fields'])
-        return self._invoke('evaluate', {'candidate_id': self.registered_id, 'split': self.split, 'indices': None,
-                                         **options}, f'Measure {reason} on the full development split')
+        return {'candidate_id': candidate_id, 'split': self.split, 'indices': None, **options}
+
+    def _remeasure(self):
+        self.phase = 'incumbent'
+        return self._invoke('evaluate', self._evaluation(self._measurement(self.incumbent)['candidate_id']),
+                            'Evaluate the incumbent again before comparing new candidates with it')
 
     def decide(self, window):
         if self.pending_call_id is not None:
@@ -352,6 +413,8 @@ class PromptSearchController:
                 number = len(self.rounds) + 1
                 if number > self.config['rounds']:
                     self.phase = 'select'
+                elif self.config['remeasure_incumbent'] and self.remeasured_round != number:
+                    return self._remeasure()
                 elif self.config['evidence_fields'] and (self.evidence is None or self.evidence['round'] != number):
                     return self._read_evidence(number)
                 else:
@@ -405,10 +468,16 @@ class InferenceSearchController(PromptSearchController):
     """Compare full solver candidates using the same two-arm search and selection."""
 
     mode = 'inference_search'
-    _version = 5
+    _version = 6
     _proposer = InferenceProposer
     _candidate_keys = ('instruction', 'inference_settings')
     _development_keys = _candidate_keys
+
+    @classmethod
+    def validate_config(cls, config):
+        super().validate_config(config)
+        if config.get('trials', 1) != 1:
+            raise ValueError('inference_search makes one seeded actor call per item; trials must be 1')
 
     def _seed(self):
         return {'instruction': self.initial_instruction,

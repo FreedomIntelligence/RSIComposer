@@ -59,6 +59,12 @@ class InferenceSearchMathLab(DRSIMathLab):
     def make_runtime(self, config):
         return _InferenceRuntime(self.max_output_tokens)
 
+    def trials(self, request):
+        # The protocol seeds each problem once, so repeated attempts would be copies, not measurements.
+        if request.get('trials', 1) != 1:
+            raise LabToolError('The inference-settings protocol makes one seeded actor call per problem')
+        return 1
+
     def _canonical(self, candidate):
         try:
             self.runtime.accepts.check(candidate)

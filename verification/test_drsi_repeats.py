@@ -1,0 +1,139 @@
+"""DRSI prompt search against a noisy evaluation: repeated answers, a re-measured incumbent and a minimum gain.
+
+    PYTHONPATH=src python -m unittest verification.test_drsi_repeats
+"""
+from collections import Counter
+from contextlib import redirect_stderr, redirect_stdout
+from hashlib import sha256
+from io import StringIO
+import json
+from pathlib import Path
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+from rsicomposer.api import GenerationResponse
+from rsicomposer.backends.serving.chat_completions import MockModelBackend
+from rsicomposer.cli import main
+
+
+PROBLEMS = [('What is 3 plus 4?', 7), ('What is 6 minus 2?', 4), ('What is twice 6?', 12)]
+SEED = 'Answer the question.'
+STEADY = 'Answer the question and check it.'
+
+
+def write_manifest(directory):
+    data = ''.join(json.dumps({'id': f'dev-{i}', 'prompt': prompt, 'answer': answer}) + '\n'
+                   for i, (prompt, answer) in enumerate(PROBLEMS)).encode()
+    (directory / 'dev.jsonl').write_bytes(data)
+    path = directory / 'manifest.json'
+    path.write_text(json.dumps({'schema_version': 1, 'splits': {'dev': {
+        'file': 'dev.jsonl', 'count': len(PROBLEMS), 'sha256': sha256(data).hexdigest(),
+        'verifier': {'name': 'competition_integer', 'maximum': 999}}}}))
+    return path
+
+
+def lucky_seed():
+    """The seed answers each question correctly the first time it is asked and never again;
+    the steady instruction always solves the first two questions. Every proposal is the steady instruction."""
+    asked = Counter()
+
+    def reply(request):
+        if request.role != 'actor':
+            return GenerationResponse(json.dumps({'instruction': STEADY}), request.model, simulated=True)
+        question, answer = next(pair for pair in PROBLEMS if pair[0] in request.prompt)
+        steady = STEADY in request.prompt or STEADY in (request.system or '')
+        asked[steady, question] += 1
+        correct = question != PROBLEMS[2][0] if steady else asked[steady, question] == 1
+        return GenerationResponse(rf'\boxed{{{answer if correct else answer + 1}}}', request.model, simulated=True)
+    return reply
+
+
+def run(root, mode='prompt_search', **controller):
+    model = {'backend_id': 'fixture', 'model_id': 'fixture-model', 'revision': 'v1'}
+    config = root / 'launch.json'
+    config.write_text(json.dumps({
+        'objective': 'Search question-answering instructions', 'data_dir': str(root / 'run'),
+        'backends': {'fixture': {'kind': 'mock'}}, 'roles': {'actor': model, 'decision_maker': model},
+        'framework': {'method': {'name': 'drsi', 'config': {
+            'controller': {'mode': mode, 'rounds': 2, 'unlock': 'fixed', 'initial_instruction': SEED,
+                           'task_description': 'Answer arithmetic questions with an integer.', **controller},
+            'labs': {'math': {'manifest': str(write_manifest(root)), 'split_roles': {'dev': 'dev'}}}}}},
+    }), encoding='utf-8')
+    argv = ['rsicomposer', 'run', '--config', str(config), '--no-monitor']
+    with (patch.object(sys, 'argv', argv), redirect_stdout(StringIO()) as output,
+          patch.object(MockModelBackend, 'generate', side_effect=lucky_seed()) as transport):
+        main()
+    result = json.loads(output.getvalue())
+    receipts = [event['operation_result'] for event in result['events'] if event.get('operation_result')]
+    evaluations = [receipt['data'] for receipt in receipts if receipt['summary'] == 'Math evaluation completed']
+    prompts = [json.loads(args[0].prompt) for args, _ in transport.call_args_list if args[0].role != 'actor']
+    return result['controller_report'], evaluations, prompts
+
+
+class RepeatedMeasurementTest(unittest.TestCase):
+    def directory(self):
+        return Path(self.enterContext(TemporaryDirectory()))
+
+    def test_one_evaluation_keeps_a_lucky_incumbent(self):
+        report, evaluations, _ = run(self.directory())
+        self.assertEqual((report['solver_instruction'], report['development']['score']), (SEED, 1.0))
+        self.assertEqual([trial['winner'] for trial in report['rounds']], ['incumbent', 'incumbent'])
+        self.assertEqual(len(evaluations), 2)  # The seed and the steady instruction, once each.
+
+    def test_remeasuring_the_incumbent_lets_a_steadier_candidate_win(self):
+        report, evaluations, prompts = run(self.directory(), remeasure_incumbent=True)
+        first, second = report['rounds']
+        # Round one begins with a second evaluation of the seed: 3/3 then 0/3 is a mean of one half.
+        self.assertEqual((first['incumbent_before']['score'], first['incumbent_before']['evaluations']), (0.5, 2))
+        self.assertEqual((first['winner'], first['control']['score']), ('control', 2 / 3))
+        # Round two evaluates the new incumbent again, and the proposer is told how many evaluations a score averages.
+        self.assertEqual((second['incumbent_before']['score'], second['incumbent_before']['evaluations']), (2 / 3, 2))
+        self.assertEqual([(row['instruction'], row['score'], row.get('evaluations')) for row in
+                          prompts[-1]['development_history']], [(SEED, 0.5, 2), (STEADY, 2 / 3, 2)])
+        self.assertEqual((report['solver_instruction'], report['development']['evaluations']), (STEADY, 2))
+        self.assertEqual([data['quality_metrics']['correct'] for data in evaluations], [3, 0, 2, 2])
+
+    def test_a_minimum_gain_holds_the_change_until_the_evidence_is_clear(self):
+        report, evaluations, _ = run(self.directory(), remeasure_incumbent=True, min_gain=0.2)
+        first, second = report['rounds']
+        # 2/3 does not exceed 1/2 by more than 0.2; after a third evaluation the seed's mean is 1/3 and it does.
+        self.assertEqual((first['winner'], first['incumbent_before']['score']), ('incumbent', 0.5))
+        self.assertEqual((second['winner'], second['incumbent_before']['evaluations']), ('control', 3))
+        self.assertAlmostEqual(second['incumbent_before']['score'], 1 / 3)
+        self.assertEqual(second['control']['status'], 'reused')
+        self.assertEqual(report['solver_instruction'], STEADY)
+        self.assertEqual(len(evaluations), 4)
+
+    def test_trials_ask_every_item_several_times_in_one_evaluation(self):
+        report, evaluations, prompts = run(self.directory(), trials=2, rounds=1, outcome_fields=['status'],
+                                           evidence_fields=['item', 'status'], evidence_items=2)
+        baseline = evaluations[0]
+        # Each question twice, attempts adjacent: the seed gets its first answer right and its second wrong.
+        self.assertEqual((baseline['request']['trials'], baseline['trials'], baseline['count']), (2, 2, 6))
+        self.assertEqual((baseline['scores'], baseline['attempt_scores']), ([0.5, 0.5, 0.5], [1, 0, 1, 0, 1, 0]))
+        self.assertEqual([row['status'] for row in baseline['feedback']], ['correct', 'incorrect'] * 3)
+        self.assertEqual(len(baseline['trace_refs']), 3)
+        self.assertEqual((report['baseline']['score'], report['baseline']['count']), (0.5, 3))
+        self.assertEqual(prompts[0]['development_history'][0]['outcomes'], {'status': {'correct': 3, 'incorrect': 3}})
+        # Evidence is read per answer: the first two wrong answers, which belong to the first two questions.
+        self.assertEqual(report['rounds'][0]['evidence']['indices'], [1, 3])
+        self.assertEqual(prompts[0]['incumbent_evidence'], [{'score': 0, 'item': 'dev-0', 'status': 'incorrect'},
+                                                            {'score': 0, 'item': 'dev-1', 'status': 'incorrect'}])
+        # The steady instruction: two questions right both times, the third wrong both times.
+        self.assertEqual(evaluations[1]['scores'], [1.0, 1.0, 0.0])
+        self.assertEqual(report['solver_instruction'], STEADY)
+
+    def test_options_are_validated_before_the_run(self):
+        for options, message in (({'trials': 0}, 'trials must be an integer from 1 to 16'),
+                                 ({'min_gain': -0.1}, 'min_gain must be a finite number'),
+                                 ({'remeasure_incumbent': 'yes'}, 'remeasure_incumbent must be true or false'),
+                                 ({'mode': 'inference_search', 'trials': 2}, 'trials must be 1')):
+            with self.subTest(options=options), redirect_stderr(StringIO()) as errors, self.assertRaises(SystemExit):
+                run(self.directory(), **options)
+            self.assertIn(message, errors.getvalue())
+
+
+if __name__ == '__main__':
+    unittest.main()

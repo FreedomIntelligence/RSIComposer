@@ -73,6 +73,18 @@ PYTHONPATH=src python3.12 -m rsicomposer run \
 
 With three rounds the AIME preset allows up to 249 model calls including the final 30 sealed answers. Duplicate proposals can reduce actual cost. A new solver takes two Lab operations, `register` and `evaluate`; a repeated solver reuses its measurement and takes none. A search of R rounds needs at most 4R + 5 decision steps (17 for three rounds). The presets' `max_decision_steps` cover this. To compare unlock policies, use the same models, data, starting prompts, number of rounds and Host budget, and record actual call counts. The Controller report records development measurements, the selected solver, its rewrite rule and the round decisions. The Host accepts the selection only for a solver measured on the whole development split, and the sealed evaluation measures that solver. The sealed score is in the separate Host finish event. A durable run can continue with `rsicomposer resume --data-dir <its-run-directory> --no-monitor`.
 
+### Compare candidates when one evaluation is noisy
+
+With a sampling actor, one 60-problem evaluation of the same instruction varies by several problems from run to run, so a single higher score often is luck, and a lucky score then stays as the bar for every later candidate. Three Controller options address this. With none of them set the search behaves as described above.
+
+| Option | Effect |
+| --- | --- |
+| `trials` | Every evaluation asks the Lab for this many answers per problem (1 to 16, default 1). A problem's score is its fraction of correct answers and the candidate's score is the mean. Set `actor_temperature` above 0 so the answers differ, and raise `evaluation_concurrency` and the model-call budget by the same factor. Not available in `inference_search`, whose protocol seeds one answer per problem. |
+| `remeasure_incumbent` | Each round starts with another evaluation of the incumbent. Its score is the mean over all its evaluations, so a lucky first score moves toward the true one. Adds one evaluation and one decision step per round. |
+| `min_gain` | A candidate replaces the incumbent only if it exceeds the incumbent's score by more than this, in units of the primary metric (default 0). The second candidate of a round must still strictly beat the first. |
+
+A candidate proposed again reuses its earlier measurement. The Controller report gives `evaluations`, the number of evaluations a reported score averages. The selected candidate's score is still the best of many measurements; to report it, measure the selected instruction again in separate runs.
+
 ### Show the proposer what the Lab reported
 
 By default the proposer sees each measured instruction and its score. Two Controller options name the [feedback fields](../../../../docs/components.md#feedback-fields) of the Lab that it also reads. The Host hands the Controller these fields and no others, and the run stops at startup if the Lab does not declare one of them.
@@ -88,7 +100,7 @@ outcome_fields = ["status"]
 evidence_fields = ["input", "output", "status", "predicted"]
 ```
 
-The DRSI math Lab declares `item`, `status`, `predicted`, `output`, `output_tokens`, `seconds`, `input` and `reference`. Leave `reference` out unless the proposer may see the answers: on a development split that is also the reported score, an instruction can then memorize them. Reading evidence adds one Lab operation and one decision step per round. The round record in the Controller report lists which items the proposer was shown. The Self-Reflection Controllers below do not read feedback fields yet.
+With `trials` above 1 the fields are counted and read per answer. The DRSI math Lab declares `item`, `status`, `predicted`, `output`, `output_tokens`, `seconds`, `input` and `reference`. Leave `reference` out unless the proposer may see the answers: on a development split that is also the reported score, an instruction can then memorize them. Reading evidence adds one Lab operation and one decision step per round. The round record in the Controller report lists which items the proposer was shown. The Self-Reflection Controllers below do not read feedback fields yet.
 
 ## Self-Reflection on the rewrite rule
 

@@ -2,7 +2,8 @@
 
 The first line of the system message identifies the request in the host model
 ledger. The controller supplies completed development measurements in time order.
-When the Controller reads Lab feedback, a measurement also carries `outcomes`
+A measurement that averages several evaluations of one candidate says how many
+in `evaluations`. When the Controller reads Lab feedback, a measurement also carries `outcomes`
 (how many items reported each value of a field) and the request carries
 `incumbent_evidence` (what the Lab reported for items the incumbent scored lowest on).
 """
@@ -73,7 +74,7 @@ def _prompt(task_description, metric, rule, incumbent, history, *, actor_token_c
             raise ValueError('Expected a finite development score, item count and simulation status')
         rows.append({**_solver_excerpt(row, _HISTORY_EXCERPT, actor_token_ceiling),
                      'score': score, 'count': count, 'simulated': simulated,
-                     **({'outcomes': row['outcomes']} if 'outcomes' in row else {})})
+                     **{key: row[key] for key in ('evaluations', 'outcomes') if key in row}})
     incumbent = (_excerpt(incumbent, _MAX_TEXT) if actor_token_ceiling is None
                  else _solver_excerpt(incumbent, _MAX_TEXT, actor_token_ceiling))
     return json.dumps({'task_description': task_description, 'metric': {'name': metric.name, 'direction': metric.direction},
