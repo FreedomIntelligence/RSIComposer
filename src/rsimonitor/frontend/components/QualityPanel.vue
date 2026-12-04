@@ -15,7 +15,7 @@
       <LineChart v-if="series.length" :series="series" :height="240" :y-domain="ratio ? [0, 1] : null" :fit-y="fit" robust-y :y-format="yFormat"
         integer-x :x-format="x => '#' + x" :x-title="x => t('第 {p0} 次评测', {p0: x})" :x-label="t('评测序号')" :selected="selected"
         :ring-note="hasRings ? t('已选中 / 已采用版本的评测') : ''" :label="t('主指标随评测变化')" @pick="point => emit('select', point.id)" />
-      <p v-else class="empty">{{ t('还没有评测回执') }}</p>
+      <p v-else class="empty">{{ summary.sealed.length ? t('这个方法没有上报用于选择的评测，只有下方的封存集终评') : t('还没有评测回执') }}</p>
       <dl v-if="summary.first || summary.sealed.length" class="summary">
         <div v-if="summary.first"><dt>{{ t('首次') }}</dt><dd class="num">{{ yFormat(summary.first.value, true) }}<small>{{ tally(summary.first) }}</small></dd></div>
         <div v-if="summary.best"><dt>{{ t('最好') }}</dt><dd class="num">{{ yFormat(summary.best.value, true) }}<small>{{ tally(summary.best) }}</small></dd></div>
