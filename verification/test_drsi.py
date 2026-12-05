@@ -144,7 +144,7 @@ class PromptSearchTest(unittest.TestCase):
                 PromptSearchController.validate_config({**controller, 'patience': 20, 'unlock_round': 20})
                 for field in ('rounds', 'patience', 'unlock_round'):
                     with self.assertRaises(ValueError):
-                        PromptSearchController.validate_config({**controller, field: 21})
+                        PromptSearchController.validate_config({**controller, field: 101})
 
     def test_unlock_schedules_keep_the_measured_seed_when_model_proposals_are_invalid(self):
         with TemporaryDirectory() as tmp:

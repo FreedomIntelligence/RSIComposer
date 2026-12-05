@@ -37,10 +37,10 @@ _DEFAULTS = {'rounds': 3, 'unlock': 'adaptive', 'patience': 1, 'unlock_round': 2
              'task_description': 'Follow the task requirements for each input.',
              'initial_instruction': 'Complete the task as instructed.',
              'outcome_fields': [], 'evidence_fields': [], 'evidence_items': 4, 'evidence_chars': 1200,
-             'trials': 1, 'remeasure_incumbent': False, 'min_gain': 0.0}
+             'trials': 1, 'remeasure_incumbent': False, 'min_gain': 0.0, 'max_evaluations': 0}
 _ARMS = ('control', 'challenger')  # Control wins a tie between improving arms.
 _HISTORY_LIMIT = 8
-_MAX_ROUNDS = 20
+_MAX_ROUNDS = 100
 _MAX_EVIDENCE_ITEMS = 16
 _MAX_TRIALS = 16
 _STATE_FIELDS = ('phase', 'pending_call_id', 'registered_id', 'incumbent', 'mutation_rule', 'stalled_rounds',
@@ -74,7 +74,7 @@ def _development(record, include=()):
 
 class PromptSearchController:
     mode = 'prompt_search'
-    _version = 5
+    _version = 6
     _proposer = PromptProposer
     _candidate_keys = ('instruction',)
     _development_keys = ()  # Prompt search reports only the measurement here, not its instruction.
@@ -141,6 +141,9 @@ class PromptSearchController:
             value = config.get(key, _DEFAULTS[key])
             if type(value) is not int or not 1 <= value <= limit:
                 raise ValueError(f'{key} must be an integer from 1 to {limit}')
+        limit = config.get('max_evaluations', 0)
+        if type(limit) is not int or limit < 0:
+            raise ValueError('max_evaluations must be a nonnegative integer; 0 sets no limit')
         if type(config.get('remeasure_incumbent', False)) is not bool:
             raise ValueError('remeasure_incumbent must be true or false')
         gain = config.get('min_gain', 0.0)
@@ -412,7 +415,7 @@ class PromptSearchController:
                 return self._measure(self.initial_candidate, 'the starting DRSI solver', baseline=True)
             if self.phase == 'round':
                 number = len(self.rounds) + 1
-                if number > self.config['rounds']:
+                if number > self.config['rounds'] or not self._affordable(number):
                     self.phase = 'select'
                 elif self.config['remeasure_incumbent'] and self.remeasured_round != number:
                     return self._remeasure()
@@ -451,8 +454,18 @@ class PromptSearchController:
         for key in _STATE_FIELDS:
             setattr(self, key, state[key])
 
+    def _affordable(self, number):
+        """Whether the evaluations left cover round `number` when both its candidates are new."""
+        limit = self.config['max_evaluations']
+        remeasure = self.config['remeasure_incumbent'] and self.remeasured_round != number
+        return not limit or len(self.evaluations) + remeasure + len(_ARMS) <= limit
+
     def _reported_solver(self):
         return {'solver_instruction': self.incumbent}
+
+    def _reported_budget(self):
+        limit = self.config['max_evaluations']
+        return {'evaluation_budget': {'used': len(self.evaluations), 'limit': limit}} if limit else {}
 
     def report(self):
         baseline = self._measurement(self._identity(self.initial_candidate))
@@ -462,14 +475,14 @@ class PromptSearchController:
                          'baseline': _development(baseline, self._development_keys),
                          'development': _development(current, self._development_keys),
                          **self._reported_solver(), 'mutation_rule': self.mutation_rule,
-                         'rounds': self.rounds, 'selection': self.selection})
+                         'rounds': self.rounds, 'selection': self.selection, **self._reported_budget()})
 
 
 class InferenceSearchController(PromptSearchController):
     """Compare full solver candidates using the same two-arm search and selection."""
 
     mode = 'inference_search'
-    _version = 6
+    _version = 7
     _proposer = InferenceProposer
     _candidate_keys = ('instruction', 'inference_settings')
     _development_keys = _candidate_keys

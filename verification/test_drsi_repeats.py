@@ -114,6 +114,20 @@ class RepeatedMeasurementTest(unittest.TestCase):
         self.assertEqual((report['baseline'], report['baseline']['score']), (report['development'], 0.5))
         self.assertEqual([(data['count'], data['attempt_scores']) for data in evaluations], [(6, [1, 0, 1, 0, 1, 0])])
 
+    def test_an_evaluation_limit_ends_the_search_when_a_full_round_no_longer_fits(self):
+        # Every proposal is the steady instruction, so only round one evaluates a candidate; each round still
+        # evaluates the incumbent again. Seed, then rounds of 2, 1 and 1 evaluations; a fourth would need 3 of the 2 left.
+        report, evaluations, _ = run(self.directory(), rounds=10, remeasure_incumbent=True, max_evaluations=7)
+        self.assertEqual((len(report['rounds']), len(evaluations)), (3, 5))
+        self.assertEqual(report['evaluation_budget'], {'used': 5, 'limit': 7})
+        self.assertEqual((report['phase'], report['solver_instruction']), ('finished', STEADY))
+        unlimited, evaluations, _ = run(self.directory(), rounds=10, remeasure_incumbent=True)
+        self.assertEqual((len(unlimited['rounds']), len(evaluations)), (10, 12))
+        self.assertNotIn('evaluation_budget', unlimited)
+        # A limit below one full round leaves only the starting measurement.
+        report, evaluations, _ = run(self.directory(), rounds=10, max_evaluations=2)
+        self.assertEqual((report['rounds'], len(evaluations), report['solver_instruction']), ([], 1, SEED))
+
     def test_trials_ask_every_item_several_times_in_one_evaluation(self):
         report, evaluations, prompts = run(self.directory(), trials=2, rounds=1, outcome_fields=['status'],
                                            evidence_fields=['item', 'status'], evidence_items=2)
@@ -136,6 +150,8 @@ class RepeatedMeasurementTest(unittest.TestCase):
     def test_options_are_validated_before_the_run(self):
         for options, message in (({'trials': 0}, 'trials must be an integer from 1 to 16'),
                                  ({'min_gain': -0.1}, 'min_gain must be a finite number'),
+                                 ({'max_evaluations': -1}, 'max_evaluations must be a nonnegative integer'),
+                                 ({'rounds': 101}, 'rounds must be an integer from 0 to 100'),
                                  ({'remeasure_incumbent': 'yes'}, 'remeasure_incumbent must be true or false'),
                                  ({'mode': 'inference_search', 'trials': 2}, 'trials must be 1')):
             with self.subTest(options=options), redirect_stderr(StringIO()) as errors, self.assertRaises(SystemExit):
