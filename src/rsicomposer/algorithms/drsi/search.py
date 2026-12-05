@@ -10,6 +10,11 @@ asks the Lab for that many answers per item in every evaluation, remeasure_incum
 evaluates the incumbent again at the start of each round so a lucky score does not
 stay as the bar, and min_gain is how far a candidate must exceed the incumbent.
 
+A rewritten rule is adopted when its one solver beats the round's other solver and the
+incumbent. With rule_trial_rounds above 1 the rule instead proposes against the current
+rule for that many rounds and is adopted when the median of its solvers' gains over the
+current rule's exceeds rule_min_gain.
+
 By default the proposer sees each measured candidate and its score. The Controller
 config names the Lab feedback fields it also reads, which the Lab must declare:
 outcome_fields are requested with every evaluation and counted over its items;
@@ -24,6 +29,7 @@ import json
 import math
 from operator import gt, lt
 import re
+from statistics import median
 
 from rsicomposer.api import (Decision, ExecutionStatus, OperationCall, report_version,
                              report_version_evaluation, report_version_selection)
@@ -37,14 +43,16 @@ _DEFAULTS = {'rounds': 3, 'unlock': 'adaptive', 'patience': 1, 'unlock_round': 2
              'task_description': 'Follow the task requirements for each input.',
              'initial_instruction': 'Complete the task as instructed.',
              'outcome_fields': [], 'evidence_fields': [], 'evidence_items': 4, 'evidence_chars': 1200,
-             'trials': 1, 'remeasure_incumbent': False, 'min_gain': 0.0, 'max_evaluations': 0}
+             'trials': 1, 'remeasure_incumbent': False, 'min_gain': 0.0, 'max_evaluations': 0,
+             'rule_trial_rounds': 1, 'rule_min_gain': 0.0}
 _ARMS = ('control', 'challenger')  # Control wins a tie between improving arms.
 _HISTORY_LIMIT = 8
 _MAX_ROUNDS = 100
 _MAX_EVIDENCE_ITEMS = 16
 _MAX_TRIALS = 16
 _STATE_FIELDS = ('phase', 'pending_call_id', 'registered_id', 'incumbent', 'mutation_rule', 'stalled_rounds',
-                 'evaluations', 'rounds', 'selection', 'item_results', 'evidence', 'remeasured_round')
+                 'evaluations', 'rounds', 'selection', 'item_results', 'evidence', 'remeasured_round',
+                 'rule_trial')
 
 
 def _text(proposal):
@@ -74,7 +82,7 @@ def _development(record, include=()):
 
 class PromptSearchController:
     mode = 'prompt_search'
-    _version = 6
+    _version = 7
     _proposer = PromptProposer
     _candidate_keys = ('instruction',)
     _development_keys = ()  # Prompt search reports only the measurement here, not its instruction.
@@ -105,6 +113,9 @@ class PromptSearchController:
         # What the Lab reported for the incumbent's lowest-scoring items, read for the coming round.
         self.evidence = None
         self.remeasured_round = 0  # The last round that began by evaluating the incumbent again.
+        # A rewritten rule being compared with the current one over rule_trial_rounds rounds:
+        # its text, the rounds it has proposed in and how far its solver exceeded the current rule's in each.
+        self.rule_trial = None
 
     @classmethod
     def validate_config(cls, config):
@@ -114,7 +125,7 @@ class PromptSearchController:
         if config.get('unlock', _DEFAULTS['unlock']) not in ('adaptive', 'fixed', 'always', 'scheduled'):
             raise ValueError('unlock must be adaptive, fixed, always or scheduled')
         # With no rounds the search measures the starting solver and selects it.
-        for key, least in (('rounds', 0), ('patience', 1), ('unlock_round', 1)):
+        for key, least in (('rounds', 0), ('patience', 1), ('unlock_round', 1), ('rule_trial_rounds', 1)):
             value = config.get(key, _DEFAULTS[key])
             if type(value) is not int or not least <= value <= _MAX_ROUNDS:
                 raise ValueError(f'{key} must be an integer from {least} to {_MAX_ROUNDS}')
@@ -146,9 +157,10 @@ class PromptSearchController:
             raise ValueError('max_evaluations must be a nonnegative integer; 0 sets no limit')
         if type(config.get('remeasure_incumbent', False)) is not bool:
             raise ValueError('remeasure_incumbent must be true or false')
-        gain = config.get('min_gain', 0.0)
-        if type(gain) not in (int, float) or not math.isfinite(gain) or gain < 0:
-            raise ValueError('min_gain must be a finite number of at least 0, in units of the primary metric')
+        for key in ('min_gain', 'rule_min_gain'):
+            gain = config.get(key, 0.0)
+            if type(gain) not in (int, float) or not math.isfinite(gain) or gain < 0:
+                raise ValueError(f'{key} must be a finite number of at least 0, in units of the primary metric')
 
     def required_operations(self):
         names = ('register', 'evaluate', 'select', *(('read_feedback',) if self.config['evidence_fields'] else ()))
@@ -207,14 +219,22 @@ class PromptSearchController:
 
     def _start_round(self):
         number = len(self.rounds) + 1
-        unlocked, reason = self._unlock(number)
         rule, incumbent = self.mutation_rule, self.incumbent
         history = self._history()
         # Without evidence fields the proposer is called exactly as before, on candidates and scores alone.
         evidence = {'evidence': deepcopy(self.evidence['rows'])} if self.config['evidence_fields'] else {}
-        candidate = None
-        if unlocked:
-            candidate = _text(self.proposer.mutation_rule(rule, incumbent, deepcopy(history), **evidence))
+        length = self.config['rule_trial_rounds']
+        if self.rule_trial is not None:
+            # The rule on trial proposes the second solver again; no new rule is asked for until it is judged.
+            candidate = self.rule_trial['rule']
+            unlocked, reason = True, f'rule trial round {self.rule_trial["rounds"] + 1} of {length}'
+        else:
+            unlocked, reason = self._unlock(number)
+            candidate = None
+            if unlocked:
+                candidate = _text(self.proposer.mutation_rule(rule, incumbent, deepcopy(history), **evidence))
+            if length > 1 and candidate is not None and candidate != rule:
+                self.rule_trial = {'rule': candidate, 'rounds': 0, 'gains': []}
         control = self._proposal_fields(self.proposer.solver(rule, incumbent, deepcopy(history), **evidence))
         # An invalid rewrite still leaves a second solver attempt under the current rule.
         challenger_rule = candidate or rule
@@ -226,6 +246,7 @@ class PromptSearchController:
             'rule_before': rule, 'candidate_rule': candidate,
             'control': _arm(rule, control), 'challenger': _arm(challenger_rule, challenger),
             'winner': None, 'solver_improved': None, 'rule_adopted': None,
+            **({'rule_trial': {'round': self.rule_trial['rounds'] + 1, 'rounds': length}} if self.rule_trial else {}),
             # Which items of which evaluation the proposer was shown this round.
             **({'evidence': {key: deepcopy(self.evidence[key]) for key in ('call_id', 'indices')}} if evidence else {}),
         })
@@ -243,10 +264,13 @@ class PromptSearchController:
             if 'score' in arm and better(arm['score'], bar):
                 winner, best = name, arm
         improved = winner != 'incumbent'
-        # A measured control is necessary to attribute improvement to the new rule.
         candidate = current['candidate_rule']
-        adopted = (winner == 'challenger' and 'score' in current['control']
-                   and candidate is not None and candidate != self.mutation_rule)
+        if self.rule_trial is not None:
+            adopted = self._judge_rule(current, sign)
+        else:
+            # A measured control is necessary to attribute improvement to the new rule.
+            adopted = (winner == 'challenger' and 'score' in current['control']
+                       and candidate is not None and candidate != self.mutation_rule)
         if adopted:
             self.mutation_rule = candidate
         self.incumbent = self._identity(best)
@@ -254,6 +278,25 @@ class PromptSearchController:
         self.stalled_rounds = 0 if improved else self.stalled_rounds + 1
         current.update(winner=winner, solver_improved=improved, rule_adopted=adopted)
         self.phase = 'round'
+
+    def _judge_rule(self, current, sign):
+        """Record this round of the rule on trial; in its last round, say whether the rule is adopted.
+
+        Each round both rules propose from the same incumbent, and the gain is how far the trial rule's solver
+        exceeded the current rule's. The median over the trial decides, so one broken proposal on either
+        side does not: a round where either solver went unmeasured adds no gain."""
+        trial, record = self.rule_trial, current['rule_trial']
+        trial['rounds'] += 1
+        scores = [current[name].get('score') for name in _ARMS]
+        record['gain'] = None if None in scores else sign * (scores[1] - scores[0])
+        if record['gain'] is not None:
+            trial['gains'].append(record['gain'])
+        if trial['rounds'] < self.config['rule_trial_rounds']:
+            return False
+        self.rule_trial = None
+        record['gains'] = list(trial['gains'])
+        record['median_gain'] = median(trial['gains']) if trial['gains'] else None
+        return record['median_gain'] is not None and record['median_gain'] > self.config['rule_min_gain']
 
     def _advance_arm(self):
         if self.phase == 'control':
@@ -482,7 +525,7 @@ class InferenceSearchController(PromptSearchController):
     """Compare full solver candidates using the same two-arm search and selection."""
 
     mode = 'inference_search'
-    _version = 7
+    _version = 8
     _proposer = InferenceProposer
     _candidate_keys = ('instruction', 'inference_settings')
     _development_keys = _candidate_keys

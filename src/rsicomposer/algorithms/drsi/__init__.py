@@ -1,7 +1,7 @@
 """DRSI prompt search and its fixed-solver baseline under one method name."""
 
 VERSION = 'static-v1'  # Protocol identifier used by the original baseline report.
-METHOD_VERSION = '6'
+METHOD_VERSION = '7'
 AIME_TASK_DESCRIPTION = 'Solve competition mathematics problems and return the final integer in the required format.'
 INSTRUCTION = 'Solve the math problem and check your answer.'
 
@@ -27,9 +27,9 @@ def register(registry):
     from .lab import DRSIMathLab
     from .search import InferenceSearchController, PromptSearchController
 
-    registry.register_controller('drsi_prompt_search', PromptSearchController, version='5',
+    registry.register_controller('drsi_prompt_search', PromptSearchController, version='6',
                                  validate_config=PromptSearchController.validate_config)
-    registry.register_controller('drsi_inference_search', InferenceSearchController, version='5',
+    registry.register_controller('drsi_inference_search', InferenceSearchController, version='6',
                                  validate_config=InferenceSearchController.validate_config)
     register_reflection(registry)
 
