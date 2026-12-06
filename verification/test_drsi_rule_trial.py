@@ -92,7 +92,7 @@ class RuleTrialTest(unittest.TestCase):
         self.assertNotIn('rule_trial', report['rounds'][0])
 
     def test_a_trial_rejects_the_rule_whose_solvers_are_usually_worse(self):
-        report, rule_requests = run(self.directory(), current=[3, 4, 5], rewritten=[6, 1, 1], rounds=3,
+        report, rule_requests = run(self.directory(), current=[3, 4, 5], rewritten=[6, 1, 2], rounds=3,
                                     rule_trial_rounds=3)
         first, second, third = report['rounds']
         self.assertEqual([trial['rule_adopted'] for trial in report['rounds']], [False, False, False])
@@ -100,8 +100,8 @@ class RuleTrialTest(unittest.TestCase):
         self.assertEqual(rule_requests, 1)  # No other rule is asked for during the trial.
         self.assertEqual([(trial['rule_trial']['round'], trial['rule_trial']['rounds']) for trial in report['rounds']],
                          [(1, 3), (2, 3), (3, 3)])
-        self.assertGains([trial['rule_trial']['gain'] for trial in report['rounds']], [0.3, -0.3, -0.4])
-        self.assertGains(third['rule_trial']['gains'], [0.3, -0.3, -0.4])
+        self.assertGains([trial['rule_trial']['gain'] for trial in report['rounds']], [0.3, -0.3, -0.3])
+        self.assertGains(third['rule_trial']['gains'], [0.3, -0.3, -0.3])
         self.assertNotIn('gains', second['rule_trial'])
         self.assertAlmostEqual(third['rule_trial']['median_gain'], -0.3)
         # The solver search went on as usual: the trial rule's good solver became the incumbent in round one.
@@ -109,7 +109,7 @@ class RuleTrialTest(unittest.TestCase):
         self.assertEqual(report['mutation_rule'].startswith('Make one concrete change'), True)
 
     def test_a_trial_adopts_the_rule_despite_one_broken_solver_and_then_tries_the_next(self):
-        report, rule_requests = run(self.directory(), current=[3, 4, 5, 6, 6], rewritten=[5, 0, 7, 8, 8],
+        report, rule_requests = run(self.directory(), current=[3, 4, 5, 6, 7], rewritten=[5, 0, 7, 8, 9],
                                     rounds=5, rule_trial_rounds=3, rule_min_gain=0.1)
         trials = [trial.get('rule_trial') for trial in report['rounds']]
         # Gains 0.2, -0.4 and 0.2: the mean is zero, the median 0.2 exceeds 0.1.
@@ -124,12 +124,33 @@ class RuleTrialTest(unittest.TestCase):
         # The search ended in the second round of that trial, so the adopted rule stays.
         self.assertEqual((trials[4]['round'], report['mutation_rule']), (2, 'Rewritten rule 1.'))
 
-    def test_a_round_without_both_solvers_adds_no_gain(self):
+    def test_a_round_without_both_solvers_does_not_count(self):
+        report, _ = run(self.directory(), current=[3, None, 5], rewritten=[4, 9, 8], rounds=3, rule_trial_rounds=3)
+        last = report['rounds'][2]['rule_trial']
+        self.assertIsNone(report['rounds'][1]['rule_trial']['gain'])
+        self.assertGains(last['gains'], [0.1, 0.3])
+        # Two of three rounds counted, which is most of them.
+        self.assertEqual(report['rounds'][2]['rule_adopted'], True)
+
+    def test_a_trial_with_too_few_counted_rounds_rejects_the_rule(self):
         report, _ = run(self.directory(), current=[3, None, 5], rewritten=[4, 9, None], rounds=3, rule_trial_rounds=3)
         last = report['rounds'][2]['rule_trial']
         self.assertEqual([trial['rule_trial']['gain'] for trial in report['rounds'][1:]], [None, None])
         self.assertGains(last['gains'], [0.1])
-        self.assertEqual(report['rounds'][2]['rule_adopted'], True)
+        self.assertEqual(report['rounds'][2]['rule_adopted'], False)
+
+    def test_a_rule_that_repeats_measured_instructions_is_not_adopted_on_their_known_scores(self):
+        # Round one: the trial rule's solver wins and becomes the incumbent. Round two: the trial rule proposes
+        # that incumbent again. Round three: the current rule repeats its round-two solver.
+        report, _ = run(self.directory(), current=[3, 4, 4], rewritten=[6, 6, 7], rounds=3, rule_trial_rounds=3)
+        first, second, third = report['rounds']
+        self.assertEqual((first['winner'], second['challenger']['status'], third['control']['status']),
+                         ('challenger', 'reused', 'reused'))
+        # The repeats have scores, 0.6 against 0.4 and 0.7 against 0.4, and they add no gain.
+        self.assertEqual((second['rule_trial']['gain'], third['rule_trial']['gain']), (None, None))
+        self.assertGains(third['rule_trial']['gains'], [0.3])
+        self.assertEqual((third['rule_adopted'], report['mutation_rule'].startswith('Make one concrete change')),
+                         (False, True))
 
     def test_options_are_validated_before_the_run(self):
         for options, message in (({'rule_trial_rounds': 0}, 'rule_trial_rounds must be an integer from 1 to 100'),

@@ -12,8 +12,9 @@ stay as the bar, and min_gain is how far a candidate must exceed the incumbent.
 
 A rewritten rule is adopted when its one solver beats the round's other solver and the
 incumbent. With rule_trial_rounds above 1 the rule instead proposes against the current
-rule for that many rounds and is adopted when the median of its solvers' gains over the
-current rule's exceeds rule_min_gain.
+rule for that many rounds. A round counts when both rules proposed an instruction the
+search had not measured before, and the rule is adopted when most rounds counted and the
+median of its solvers' gains over the current rule's exceeds rule_min_gain.
 
 By default the proposer sees each measured candidate and its score. The Controller
 config names the Lab feedback fields it also reads, which the Lab must declare:
@@ -82,7 +83,7 @@ def _development(record, include=()):
 
 class PromptSearchController:
     mode = 'prompt_search'
-    _version = 7
+    _version = 8
     _proposer = PromptProposer
     _candidate_keys = ('instruction',)
     _development_keys = ()  # Prompt search reports only the measurement here, not its instruction.
@@ -113,8 +114,8 @@ class PromptSearchController:
         # What the Lab reported for the incumbent's lowest-scoring items, read for the coming round.
         self.evidence = None
         self.remeasured_round = 0  # The last round that began by evaluating the incumbent again.
-        # A rewritten rule being compared with the current one over rule_trial_rounds rounds:
-        # its text, the rounds it has proposed in and how far its solver exceeded the current rule's in each.
+        # A rewritten rule being compared with the current one over rule_trial_rounds rounds: its text, the
+        # rounds it has proposed in and how far its solver exceeded the current rule's in each round that counted.
         self.rule_trial = None
 
     @classmethod
@@ -282,21 +283,26 @@ class PromptSearchController:
     def _judge_rule(self, current, sign):
         """Record this round of the rule on trial; in its last round, say whether the rule is adopted.
 
-        Each round both rules propose from the same incumbent, and the gain is how far the trial rule's solver
-        exceeded the current rule's. The median over the trial decides, so one broken proposal on either
-        side does not: a round where either solver went unmeasured adds no gain."""
+        Each round both rules propose from the same incumbent. A round counts when both solvers are
+        instructions this search had not measured before, and its gain is how far the trial rule's solver
+        exceeded the current rule's. A proposal that repeats the incumbent or an earlier instruction says
+        nothing about what its rule writes next, and its known score would enter round after round. The rule
+        is adopted when most rounds of the trial counted and the median gain exceeds rule_min_gain; the
+        median keeps one broken proposal on either side from deciding."""
         trial, record = self.rule_trial, current['rule_trial']
         trial['rounds'] += 1
-        scores = [current[name].get('score') for name in _ARMS]
-        record['gain'] = None if None in scores else sign * (scores[1] - scores[0])
-        if record['gain'] is not None:
+        control, challenger = (current[name] for name in _ARMS)
+        counted = control['status'] == challenger['status'] == 'evaluated'
+        record['gain'] = sign * (challenger['score'] - control['score']) if counted else None
+        if counted:
             trial['gains'].append(record['gain'])
-        if trial['rounds'] < self.config['rule_trial_rounds']:
+        length = self.config['rule_trial_rounds']
+        if trial['rounds'] < length:
             return False
         self.rule_trial = None
         record['gains'] = list(trial['gains'])
         record['median_gain'] = median(trial['gains']) if trial['gains'] else None
-        return record['median_gain'] is not None and record['median_gain'] > self.config['rule_min_gain']
+        return 2 * len(trial['gains']) > length and record['median_gain'] > self.config['rule_min_gain']
 
     def _advance_arm(self):
         if self.phase == 'control':
@@ -525,7 +531,7 @@ class InferenceSearchController(PromptSearchController):
     """Compare full solver candidates using the same two-arm search and selection."""
 
     mode = 'inference_search'
-    _version = 8
+    _version = 9
     _proposer = InferenceProposer
     _candidate_keys = ('instruction', 'inference_settings')
     _development_keys = _candidate_keys
