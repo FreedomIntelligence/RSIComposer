@@ -313,9 +313,9 @@ class MonitorProtocolTest(unittest.TestCase):
         self.assertEqual(projected['devices'], devices)
         self.assertEqual(run_summary(projected)['devices'], [
             {'index': 1, 'name': 'NVIDIA H20Z', 'utilization_percent': 100, 'memory_used_mib': 128626,
-             'memory_total_mib': 143771},
+             'memory_total_mib': 143771, 'device_key': devices['gpus'][0]['device_key']},
             {'index': 4, 'name': 'NVIDIA H20Z', 'utilization_percent': 100, 'memory_used_mib': 128636,
-             'memory_total_mib': 143771}])
+             'memory_total_mib': 143771, 'device_key': devices['gpus'][1]['device_key']}])
         unpowered = {**snapshot, 'devices': device_block(NVIDIA_SMI_NO_POWER, (0,))}
         self.assertIsNone(project_snapshot(unpowered, self.run_dir.name)['devices']['gpus'][0]['samples'][0][3])
 

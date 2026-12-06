@@ -1,5 +1,14 @@
 /** English UI copy keyed by the Chinese source text. Checked by frontend/scripts/i18n_keys.py. */
 export const english = {
+  "{p0} 个子运行": "{p0} nested runs",
+  "{p0} 个运行中": "{p0} running",
+  "共享": "shared",
+  "子运行 {p0}": "Nested run {p0}",
+  "所属实验": "Parent run",
+  "打开{p0}": "Open {p0}",
+  "的子运行": "· nested run",
+  "这些卡同时被另外 {p0} 个实验使用": "These GPUs were also used by {p0} other runs",
+  "这些卡同时被另外 {p0} 个实验使用（例如共用一个推理服务），利用率是它们的总负载，不只属于本实验：{p1}。": "These GPUs were also used by {p0} other runs at the same time (for example a shared inference server), so utilization is their combined load, not this run's alone: {p1}.",
   "⋯ {p0} 行未改动，点开显示": "⋯ {p0} unchanged lines, click to show",
   "均值": "mean",
   "行": "lines",

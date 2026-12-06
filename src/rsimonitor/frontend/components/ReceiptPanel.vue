@@ -35,6 +35,7 @@
           <p v-else-if="op.feedback_summary" class="prose">{{ op.feedback_summary }}</p>
           <p v-else class="faint small">{{ op.live ? t('运行中，还没有回执') : t('回执没有摘要') }}</p>
           <p v-if="ev?.fact?.scorer" class="mono faint">scorer {{ ev.fact.scorer }}</p>
+          <button v-if="child" type="button" class="link open-child" @click="selectRun(child.run_id)">{{ t('打开{p0}', {p0: runName(store.runs, child)}) }} ›</button>
         </li>
       </ol>
       <section v-if="op.live && Number.isFinite(op.total_steps)" class="progress">
@@ -100,7 +101,7 @@ import Tip from './Tip.vue';
 import {t} from '../app/i18n.js';
 import {clock, duration, metricFormat, metricText} from '../app/format.js';
 import {deviceWindow, devicesOf, logText, operationWindow} from '../app/model.js';
-import {store} from '../app/store.js';
+import {runName, selectRun, store} from '../app/store.js';
 const props = defineProps({view: {type: Object, required: true}, selected: {type: String, default: ''}});
 const emit = defineEmits(['select']);
 const SHOWN = 12;
@@ -157,6 +158,9 @@ const events = computed(() => (Array.isArray(props.view.snap.observation_events)
   .filter(event => typeof event.kind === 'string' && !event.kind.startsWith('host.') && op.value?.call_id && event.call_id === op.value.call_id));
 const fieldsOf = event => Object.entries(event.fields || {}).filter(([, value]) => value !== null && typeof value !== 'object')
   .map(([key, value]) => [key, typeof value === 'number' ? metricText(key, value) : String(value)]);
+/** The nested run this operation started, when it published its own snapshot. */
+const child = computed(() => op.value && store.runs.find(run => run.parent_call_id === op.value.id
+  && run.run_id.startsWith(props.view.snap.run_id + '~')) || null);
 const elapsed = computed(() => op.value?.start ? duration(((op.value.end ?? (op.value.live ? store.now : null)) - op.value.start) / 1000) : '—');
 </script>
 <style scoped>
@@ -199,5 +203,6 @@ h3 { font-size: 12px; font-weight: 500; color: var(--ink-3); margin: 0 0 4px; }
 .progress h3 { grid-column: 1 / -1; }
 .small { font-size: 12px; }
 .link { color: var(--accent); font-size: 12px; }
+.open-child { display: block; margin-top: 6px; font-size: 13px; }
 @media (max-width: 1100px) { .receipt { position: static; max-height: none; } }
 </style>

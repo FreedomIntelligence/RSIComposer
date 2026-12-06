@@ -5,7 +5,8 @@ import {ago} from './format.js';
 import {ALERT_MS, IDLE_PERCENT} from './model.js';
 
 export const VIEWS = ['board', 'metrics', 'logs', 'compare'];
-const RUN_ID = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
+// A nested run is addressed as <parent>~<job>, one ~<job> per level (see rsimonitor.server.run_path).
+const RUN_ID = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}(~[0-9a-f]{32}){0,3}$/;
 const POLL_MS = 2500, TIMEOUT_MS = 8000, MAX_COMPARE = 6;
 
 export const store = reactive({
@@ -43,6 +44,19 @@ const valid = (value, id) => value?.schema_version === 1 && value.run_id === id;
 const LIVE = new Set(['running', 'starting', 'waiting']);
 const started = row => Date.parse(row.started_at) || 0;
 
+/** The run a nested run belongs to, or '' for a top-level run. */
+export const parentId = id => id.includes('~') ? id.slice(0, id.lastIndexOf('~')) : '';
+/** The nested runs directly under a run, in the order they started. */
+export function childrenOf(runs, id) {
+  return runs.filter(row => parentId(row.run_id) === id).sort((a, b) => started(a) - started(b) || a.run_id.localeCompare(b.run_id));
+}
+/** A nested run's objective is its method's generic one, so it is named by its place under its parent. */
+export function runName(runs, run) {
+  if (!run) return '';
+  const parent = parentId(run.run_id);
+  if (!parent) return run.experiment_name || run.run_id;
+  return t('子运行 {p0}', {p0: childrenOf(runs, parent).findIndex(row => row.run_id === run.run_id) + 1});
+}
 /** Live runs first, then the most recently started. */
 export function orderedRuns(runs) {
   return [...runs].sort((a, b) => (LIVE.has(b.status) - LIVE.has(a.status)) || started(b) - started(a) || a.run_id.localeCompare(b.run_id));
@@ -61,7 +75,7 @@ export async function refresh() {
     store.runs = list.runs.filter(row => row && RUN_ID.test(row.run_id));
     announce(store.runs);
     if (!store.runs.some(row => row.run_id === store.runId)) {
-      store.runId = orderedRuns(store.runs)[0]?.run_id || '';
+      store.runId = orderedRuns(store.runs.filter(row => !parentId(row.run_id)))[0]?.run_id || '';
       store.selectedId = '';
     }
     const id = store.runId;
@@ -104,6 +118,7 @@ function notify(run, kind, body) {
 function announce(runs) {
   const now = Date.now();
   for (const run of runs) {
+    if (parentId(run.run_id)) continue;  // nested runs end as part of their parent; one alert per experiment
     const before = lastStatus.get(run.run_id), live = LIVE.has(run.status);
     lastStatus.set(run.run_id, run.status);
     if (store.notify && before && LIVE.has(before) && !live) {

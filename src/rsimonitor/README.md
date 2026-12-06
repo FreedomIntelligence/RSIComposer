@@ -209,6 +209,15 @@ runs/
 
 The viewer reads immediate children; point it at the common parent rather than
 at an individual run. Unrelated directories without a snapshot are skipped.
+
+A nested run (a Self-Reflection or MetaRSI trial that a Lab starts through `NestedRun`)
+publishes its own snapshot when its parent is monitored, in the directory NestedRun gives it:
+`experiment-001/nested_runs/<job>/child/monitor.json`, where `<job>` is 32 hex digits derived
+from the call that started it. The viewer lists it under its parent as `experiment-001~<job>`
+(one `~<job>` per level, at most three) with `parent_run_id` set to the parent and
+`parent_call_id` to that call, so the board links the parent's operation to the child and back.
+The parent still reports what each child measured among its own evaluations. Links inside a run
+directory are never followed.
 Reported project metadata groups runs into projects. A run with an unsupported
 or invalid snapshot appears unavailable rather than being interpreted as a
 successful experiment.
@@ -246,7 +255,12 @@ always spans the whole run, finer for recent readings. The producer reads
 `nvidia-smi` every 30 seconds (`RSICOMPOSER_MONITOR_GPU_INTERVAL` changes it, `0` turns it off)
 for the GPUs in `CUDA_VISIBLE_DEVICES`, or in the run config's local resource pools when that
 is unset; it never samples other GPUs of a shared machine. A missing or failing `nvidia-smi`
-stops sampling with one warning in the run log; the run itself is unaffected.
+stops sampling with one warning in the run log; the run itself is unaffected. Each GPU row also
+carries `device_key`, the first 16 hex digits of the SHA-256 of the GPU UUID. When two runs
+report the same key while both were running (for example runs that call one inference server
+and so sample its GPUs), each `/api/runs` summary lists the other in `gpu_shared_with` and the
+board marks the utilization as shared: it is their combined load. A nested run is part of its
+parent and is not counted as a sharer.
 Viewing a run does not exercise the framework's checkpoint or restore protocol.
 Continuing a durable run in place preserves the history in its existing
 `monitor.json`. A portable execution snapshot does not bundle that public file.

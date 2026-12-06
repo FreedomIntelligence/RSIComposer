@@ -256,7 +256,7 @@ def nested_run(owner, component):
     return NestedRun(SimpleNamespace(data_dir=component.data_dir, resources=component.resources,
         executor=component.executor, artifacts=component.artifacts, budget=owner.budget,
         nested_manifest=services.manifest, prepare_nested_models=services.prepare_models,
-        host_config=services.host_config))
+        host_config=services.host_config, monitored=lambda: getattr(owner, 'monitor_publishing', False) is True))
 
 
 class LabContext(_ComponentContext):

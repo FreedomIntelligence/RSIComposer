@@ -16,6 +16,26 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlsplit
 
 RUN_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
+# A nested run lives in <parent>/nested_runs/<job>/child, where NestedRun names the job after the call that
+# started it; the Monitor addresses it as <parent>~<job>, one ~<job> per level.
+NESTED_JOB = re.compile(r"[0-9a-f]{32}\Z")
+MAX_NESTING = 3
+DEVICE_KEY = re.compile(r"[0-9a-f]{16}\Z")
+
+
+def run_path(run_id):
+    """Directory components of a run ID, or None when it names no run the Monitor serves."""
+    if not isinstance(run_id, str):
+        return None
+    head, *jobs = run_id.split("~")
+    if not RUN_ID.fullmatch(head) or len(jobs) > MAX_NESTING or not all(NESTED_JOB.fullmatch(job) for job in jobs):
+        return None
+    return [head, *(part for job in jobs for part in ("nested_runs", job, "child"))]
+
+
+def directory_name(run_id):
+    """The name a run's own snapshot records as its run_id: its directory, which is `child` when nested."""
+    return "child" if "~" in run_id else run_id
 SHA256 = re.compile(r"[A-Fa-f0-9]{64}\Z")
 CONTRACT = json.loads(Path(__file__).with_name('monitor_contract.json').read_text())
 MAX_BYTES = CONTRACT['max_bytes']
@@ -529,6 +549,8 @@ def devices_only(value):
                    if amount(elapsed) and amount(utilization, 100) and count(used) and (power is None or amount(power))]
         gpus.append({"index": gpu["index"], "name": gpu["name"], "memory_total_mib": gpu["memory_total_mib"],
                      "samples": samples})
+        if isinstance(gpu.get("device_key"), str) and DEVICE_KEY.fullmatch(gpu["device_key"]):
+            gpus[-1]["device_key"] = gpu["device_key"]
     if not gpus:
         return None
     result = {"gpus": gpus}
@@ -637,6 +659,7 @@ def run_summary(snapshot):
     # Latest reading per GPU; the history stays in the run snapshot.
     latest = [{"index": gpu["index"], "name": gpu["name"], "utilization_percent": gpu["samples"][-1][1],
                "memory_used_mib": gpu["samples"][-1][2], "memory_total_mib": gpu["memory_total_mib"]}
+              | ({"device_key": gpu["device_key"]} if "device_key" in gpu else {})
               for gpu in (snapshot.get("devices") or {}).get("gpus", ()) if gpu["samples"]]
     if latest:
         summary["devices"] = latest
@@ -663,7 +686,7 @@ def run_summary(snapshot):
 def project_snapshot(raw, run_id):
     if not isinstance(raw, dict) or type(raw.get("schema_version")) is not int or raw["schema_version"] != 1:
         raise SnapshotError(422, "Unsupported monitor schema; expected schema_version=1.")
-    if "engine_run_id" in raw and raw.get("run_id") != run_id:
+    if "engine_run_id" in raw and raw.get("run_id") != directory_name(run_id):
         raise SnapshotError(422, "Run snapshot ID does not match its directory.")
     result = pick(raw, ("objective", "status", "started_at", "updated_at", "engine_run_id"))
     if type(raw.get("simulated")) is bool:
@@ -671,11 +694,15 @@ def project_snapshot(raw, run_id):
     if metric_text(raw.get("primary_metric"), 100):
         result["primary_metric"] = raw["primary_metric"]
     result.update(board_fields(raw))
-    result.update(schema_version=1, run_id=run_id, experiment_name=experiment_name(raw, run_id))
+    result.update(schema_version=1, run_id=run_id, experiment_name=experiment_name(raw, directory_name(run_id)))
     if type(raw.get("weight_applied")) is bool:
         result["weight_applied"] = raw["weight_applied"]
     if isinstance(raw.get("parent_run_id"), str):
         result["parent_run_id"] = raw["parent_run_id"][:128]
+    if "~" in run_id:
+        result["parent_run_id"] = run_id.rsplit("~", 1)[0]  # the parent as the Monitor addresses it
+        if isinstance(raw.get("parent_call_id"), str) and EVENT_ID.fullmatch(raw["parent_call_id"]):
+            result["parent_call_id"] = raw["parent_call_id"]
     if isinstance(raw.get("source_run_ids"), list):
         result["source_run_ids"] = [v[:128] for v in raw["source_run_ids"][:100] if isinstance(v, str)]
     for key, projection in (("lifecycle", lifecycle_only), ("history_window", history_window_only)):
@@ -803,14 +830,22 @@ class RunStore:
 
     @contextmanager
     def _file(self, run_id, filename, root_fd=None):
-        if not RUN_ID.fullmatch(run_id):
+        components = run_path(run_id)
+        if components is None:
             raise SnapshotError(404, "Run not found.")
         owned = root_fd is None
         if owned:
             root_fd = self.open_root()
         directory_fd = file_fd = None
         try:
-            directory_fd = os.open(run_id, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root_fd)
+            for name in components:
+                parent_fd, directory_fd = directory_fd, None
+                try:
+                    directory_fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                                           dir_fd=root_fd if parent_fd is None else parent_fd)
+                finally:
+                    if parent_fd is not None:
+                        os.close(parent_fd)
             file_fd = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory_fd)
             info = os.fstat(file_fd)
             if not stat.S_ISREG(info.st_mode):
@@ -845,7 +880,7 @@ class RunStore:
     def events(self, run_id, cursor, category):
         raw = self._read_json(run_id, 'monitor.json')
         engine_id = raw.get('engine_run_id') if isinstance(raw, dict) else None
-        if not isinstance(engine_id, str) or not EVENT_ID.fullmatch(engine_id) or raw.get('run_id') != run_id:
+        if not isinstance(engine_id, str) or not EVENT_ID.fullmatch(engine_id) or raw.get('run_id') != directory_name(run_id):
             raise SnapshotError(404, 'Event journal not found.')
         events, next_cursor = [], None
         try:
@@ -925,17 +960,19 @@ class RunStore:
             raise
         try:
             rows = []
-            for name in sorted(os.listdir(root_fd)):
-                if not RUN_ID.fullmatch(name):
-                    continue
+            names = [name for name in sorted(os.listdir(root_fd)) if RUN_ID.fullmatch(name)]
+            while names:
+                name = names.pop(0)
+                path = "/".join(run_path(name))
                 try:
-                    info = os.stat(name, dir_fd=root_fd, follow_symlinks=False)
+                    info = os.stat(path, dir_fd=root_fd, follow_symlinks=False)
                 except OSError:
                     continue
                 if not stat.S_ISDIR(info.st_mode):
                     continue
+                names[:0] = self._nested(name, path, root_fd)
                 try:
-                    stamp = os.stat(f"{name}/monitor.json", dir_fd=root_fd, follow_symlinks=False)
+                    stamp = os.stat(f"{path}/monitor.json", dir_fd=root_fd, follow_symlinks=False)
                     identity = (stamp.st_mtime_ns, stamp.st_size, stamp.st_ino)
                 except OSError:
                     identity = None
@@ -947,7 +984,7 @@ class RunStore:
                     snapshot = self.read(name, root_fd)
                     row = pick(snapshot, ("schema_version", "run_id", "experiment_name", "objective", "status", "started_at", "updated_at", "engine_run_id", "simulated"))
                     row["project"] = snapshot["project"]
-                    for field in ("parent_run_id", "source_run_ids"):
+                    for field in ("parent_run_id", "parent_call_id", "source_run_ids"):
                         if field in snapshot:
                             row[field] = snapshot[field]
                     row["counts"] = {key: len(snapshot[key]) for key in ("decisions", "jobs", "candidates", "events")}
@@ -955,7 +992,7 @@ class RunStore:
                 except SnapshotError as error:
                     if error.status == 404:
                         continue  # Ignore unrelated directories and runs without a snapshot.
-                    row = {"run_id": name, "experiment_name": name, "status": "unavailable", "error": error.message,
+                    row = {"run_id": name, "experiment_name": directory_name(name), "status": "unavailable", "error": error.message,
                            "project": run_project({}, name)}
                     identity = None  # Retry unreadable or half-written snapshots on the next poll.
                 if identity is not None:
@@ -963,9 +1000,74 @@ class RunStore:
                 rows.append(row)
             for name in set(self._summaries) - {row["run_id"] for row in rows}:
                 del self._summaries[name]
-            return rows
+            return shared_gpus(rows)
         finally:
             os.close(root_fd)
+
+    @staticmethod
+    def _nested(run_id, path, root_fd):
+        """IDs of the nested runs directly under a run, in directory order; links are never followed."""
+        if run_id.count("~") >= MAX_NESTING:
+            return []
+        try:
+            info = os.stat(f"{path}/nested_runs", dir_fd=root_fd, follow_symlinks=False)
+            if not stat.S_ISDIR(info.st_mode):
+                return []
+            fd = os.open(f"{path}/nested_runs", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root_fd)
+            try:
+                jobs = sorted(os.listdir(fd))
+            finally:
+                os.close(fd)
+        except OSError:
+            return []
+        found = []
+        for job in jobs:
+            if not NESTED_JOB.fullmatch(job):
+                continue
+            try:
+                outer = os.stat(f"{path}/nested_runs/{job}", dir_fd=root_fd, follow_symlinks=False)
+                inner = os.stat(f"{path}/nested_runs/{job}/child", dir_fd=root_fd, follow_symlinks=False)
+            except OSError:
+                continue
+            if stat.S_ISDIR(outer.st_mode) and stat.S_ISDIR(inner.st_mode):
+                found.append(f"{run_id}~{job}")
+        return found
+
+
+def shared_gpus(rows):
+    """Mark runs that read the same physical GPU while both were running.
+
+    Runs that call one inference server all sample that server's GPUs, so each run's utilization is the
+    server's total load, not its own. A nested run inside its parent is part of the parent, not a sharer.
+    Each marked row is a copy; cached rows stay as read.
+    """
+    spans = []
+    for row in rows:
+        devices = (row.get("summary") or {}).get("devices") or ()
+        keys = {gpu["device_key"] for gpu in devices if isinstance(gpu, dict) and isinstance(gpu.get("device_key"), str)}
+        start, end = (parse_time(row.get(field)) for field in ("started_at", "updated_at"))
+        spans.append((keys, start, end) if keys and start is not None and end is not None else None)
+    shared = {}
+    for i, a in enumerate(spans):
+        for j in range(i + 1, len(spans)):
+            b = spans[j]
+            if a is None or b is None or not a[0] & b[0] or a[1] > b[2] or b[1] > a[2]:
+                continue
+            first, second = rows[i]["run_id"], rows[j]["run_id"]
+            if second.startswith(first + "~") or first.startswith(second + "~"):
+                continue
+            shared.setdefault(i, []).append(second)
+            shared.setdefault(j, []).append(first)
+    return [{**row, "summary": {**row["summary"], "gpu_shared_with": shared[i][:20]}} if i in shared else row
+            for i, row in enumerate(rows)]
+
+
+def parse_time(value):
+    from datetime import datetime
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp() if isinstance(value, str) else None
+    except ValueError:
+        return None
 
 
 GZIP_MIN_BYTES = 1024

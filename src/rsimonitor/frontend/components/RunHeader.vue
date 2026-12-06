@@ -1,8 +1,12 @@
 <template>
   <header class="head">
     <div class="titlebox">
+      <nav v-if="parent" class="crumb" :aria-label="t('所属实验')">
+        <button type="button" class="link" @click="selectRun(parent.run_id)">‹ {{ runName(store.runs, parent) }}</button>
+        <span class="faint">{{ t('的子运行') }}</span>
+      </nav>
       <div class="title-row">
-        <h1 :title="snap.objective || undefined">{{ snap.experiment_name || snap.run_id }}</h1>
+        <h1 :title="snap.objective || undefined">{{ title }}</h1>
         <StatusPill :status="snap.status" pill />
         <span v-if="snap.simulated === true" class="flag" :title="t('模拟数据：mock 模型，分数不代表真实效果')">{{ t('模拟数据') }}</span>
         <span v-if="snap.observation_status === 'degraded'" class="flag">{{ t('监控降级：部分观测没有记录') }}</span>
@@ -38,7 +42,7 @@
       <div v-if="view.budget.calls.limit" class="meter"><i :style="{width: share(view.budget.calls.attempted, view.budget.calls.limit)}"></i></div>
     </div>
     <div v-if="gpu" class="kpi">
-      <dt>{{ view.live ? t('GPU 利用率') : t('GPU 平均利用率') }}<Tip :text="t('每 {p0} 秒采样一次本实验使用的 {p1} 张卡。运行中显示最近一次采样，结束后显示整个实验的平均值。', {p0: devices.interval, p1: devices.gpus.length})" /></dt>
+      <dt>{{ view.live ? t('GPU 利用率') : t('GPU 平均利用率') }}<span v-if="sharedWith.length" class="shared">{{ t('共享') }}</span><Tip :text="t('每 {p0} 秒采样一次本实验使用的 {p1} 张卡。运行中显示最近一次采样，结束后显示整个实验的平均值。', {p0: devices.interval, p1: devices.gpus.length}) + (sharedWith.length ? ' ' + t('这些卡同时被另外 {p0} 个实验使用（例如共用一个推理服务），利用率是它们的总负载，不只属于本实验：{p1}。', {p0: sharedWith.length, p1: sharedWith.join('、')}) : '')" /></dt>
       <dd class="num">{{ Math.round(gpu.util) }}%<small> {{ t('显存 {p0} / {p1} GB', {p0: gb(gpu.usedMiB), p1: gb(gpu.totalMiB)}) }}</small></dd>
       <div class="meter"><i :style="{width: share(gpu.util, 100)}"></i></div>
     </div>
@@ -53,10 +57,16 @@ import Tip from './Tip.vue';
 import {t} from '../app/i18n.js';
 import {ago, dateTime, duration, metricText, splitName} from '../app/format.js';
 import {ALERT_MS, deviceWindow, devicesOf, failures, idleSeconds, latestReason, resultSummary, selectionSplit} from '../app/model.js';
-import {openOperation, setView, store} from '../app/store.js';
+import {openOperation, parentId, runName, selectRun, setView, store} from '../app/store.js';
 const props = defineProps({view: {type: Object, required: true}});
 const TABS = [['board', '看板'], ['metrics', '指标'], ['logs', '日志']];
 const snap = computed(() => props.view.snap);
+const row = computed(() => store.runs.find(run => run.run_id === snap.value.run_id));
+const parent = computed(() => store.runs.find(run => run.run_id === parentId(snap.value.run_id)) || null);
+const title = computed(() => parent.value ? runName(store.runs, row.value) : snap.value.experiment_name || snap.value.run_id);
+/** Other runs that read these GPUs while this one ran (from the run list, which sees every run). */
+const sharedWith = computed(() => (row.value?.summary?.gpu_shared_with || [])
+  .map(id => runName(store.runs, store.runs.find(run => run.run_id === id)) || id));
 const updated = computed(() => Date.parse(snap.value.updated_at));
 const stale = computed(() => props.view.live && store.now - updated.value > ALERT_MS);
 const sealedCount = computed(() => props.view.evals.filter(ev => ev.sealed).length);
@@ -101,13 +111,17 @@ const facts = computed(() => {
   }
   if (summary.sealed.length) parts.push(t('封存集 {p0}', {p0: summary.sealed.map(ev => metricText(view.primary.name, ev.value)).join(' / ')}));
   parts.push(snap.value.config?.method, snap.value.config?.model_id, t('开始于 {p0}', {p0: dateTime(snap.value.started_at)}));
-  if (snap.value.parent_run_id) parts.push(t('父实验 {p0}', {p0: snap.value.parent_run_id}));
+  if (parent.value) parts.push(snap.value.experiment_name);  // the objective the parent gave it
+  else if (snap.value.parent_run_id) parts.push(t('父实验 {p0}', {p0: snap.value.parent_run_id}));
   return parts.filter(Boolean).join(' · ');
 });
 </script>
 <style scoped>
 .head { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 12px 20px; }
 .titlebox { min-width: 0; flex: 1 1 420px; }
+.crumb { display: flex; gap: 6px; align-items: baseline; font-size: 13px; margin-bottom: 4px; }
+.crumb .link { color: var(--accent); }
+.shared { margin-left: 6px; padding: 0 6px; border-radius: 99px; font-size: 11px; background: var(--warn-soft); color: var(--warn); }
 .title-row { display: flex; flex-wrap: wrap; gap: 8px 10px; align-items: center; }
 h1 { font-size: 26px; font-weight: 600; letter-spacing: -.02em; overflow-wrap: anywhere; line-height: 1.2; }
 .headline { margin-top: 8px; font-size: 15px; color: var(--ink); max-width: 90ch; overflow-wrap: anywhere; }

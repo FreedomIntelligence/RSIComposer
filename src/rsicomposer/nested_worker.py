@@ -141,7 +141,13 @@ def main(path):
                           _initial_controller_version=version,
                           _delegated_models=bootstrap['delegated_models'],
                           _inherited_controller_history=decode(bootstrap['manifest']['inherited_history']))
-        result = app.run(wait_for_jobs=True)
+        if bootstrap.get('monitor') is True:
+            from rsicomposer.runtime.orchestration.monitor_snapshot import run_monitored
+            result = run_monitored(app, rounds=None, max_decision_steps=None,
+                                   framework=modules.registration.framework,
+                                   experiment_name=bootstrap['objective'], parent_call_id=bootstrap['parent_call_id'])
+        else:
+            result = app.run(wait_for_jobs=True)
         evidence = app.assembly.evidence_view(EvidenceScope())
         events, artifacts = _export_evidence(evidence, app.artifacts)
         output.update(status='succeeded', evidence=events, artifacts=artifacts,

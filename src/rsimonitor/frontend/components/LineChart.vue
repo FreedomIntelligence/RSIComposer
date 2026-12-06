@@ -128,8 +128,10 @@ const yScale = computed(() => {
   if (!ys.length) return props.yDomain ? nice(props.yDomain[0], props.yDomain[1]) : nice(0, 1);
   // Fit the data with a margin, so a small change near the top (0.91 -> 0.94) is visible rather than flat.
   let lo = Math.min(...ys), hi = Math.max(...ys);
-  // 20% of the data range above and below; a flat series gets a small band around its value.
-  const pad = (hi - lo) * .2 || Math.abs(hi) * .02 || .05;
+  // 20% of the data range above and below. A flat series (often a single point) gets a band of 5% of the
+  // natural domain (20% -> 15-25%), or 10% of its value, so its ticks are round numbers rather than 19.75 / 20.25.
+  const flat = props.yDomain ? (props.yDomain[1] - props.yDomain[0]) * .05 : Math.abs(hi) * .1;
+  const pad = (hi - lo) * .2 || flat || .05;
   lo -= pad; hi += pad;
   // Never leave the natural bounds: ratios stay in [0, 1]; counts, seconds and losses are never negative.
   const floor = props.yDomain ? props.yDomain[0] : Math.min(...ys) >= 0 ? 0 : -Infinity;

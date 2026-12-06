@@ -1,5 +1,6 @@
 """Publish the reported facts of one RSIComposer run in the Monitor snapshot protocol."""
 from datetime import datetime, timezone
+from hashlib import sha256
 import json
 import math
 import os
@@ -50,6 +51,15 @@ def numeric_fields(values):
             if isinstance(key, str) and re.fullmatch(r'[\w./-]{1,100}', key) and numeric(value)}
 
 
+def device_key(uuid):
+    """A stable, anonymous name for one physical GPU, so the Monitor can tell runs that read the same device."""
+    return sha256(uuid.encode()).hexdigest()[:16] if isinstance(uuid, str) and uuid.strip() else None
+
+
+def device_key_valid(value):
+    return isinstance(value, str) and re.fullmatch(r'[0-9a-f]{16}', value) is not None
+
+
 def device_history(value):
     """Well-formed GPU rows of an earlier snapshot's `devices` block, for a resumed run."""
     gpus = value.get('gpus') if isinstance(value, dict) else None
@@ -59,7 +69,8 @@ def device_history(value):
                 and gpu['index'] not in rows and isinstance(gpu.get('name'), str) and 0 < len(gpu['name']) <= 100
                 and type(gpu.get('memory_total_mib')) is int and gpu['memory_total_mib'] >= 0
                 and isinstance(gpu.get('samples'), list)):
-            rows[gpu['index']] = {key: gpu[key] for key in ('index', 'name', 'memory_total_mib')} | {'samples': [
+            rows[gpu['index']] = {key: gpu[key] for key in ('index', 'name', 'memory_total_mib', 'device_key')
+                                  if key in gpu and (key != 'device_key' or device_key_valid(gpu[key]))} | {'samples': [
                 list(sample) for sample in gpu['samples'][-MAX_DEVICE_SAMPLES:]
                 if isinstance(sample, list) and len(sample) == 4 and all(numeric(v) for v in sample[:3])
                 and (sample[3] is None or numeric(sample[3]))]}
@@ -778,6 +789,7 @@ class RunSnapshot:
         current = [{'index': gpu['index'], 'name': gpu['name'], 'memory_total_mib': gpu['memory_total_mib'],
                     'samples': add_gpu_sample(known.get(gpu['index'], {}).get('samples', ()),
                                               [elapsed, gpu['utilization_percent'], gpu['memory_used_mib'], gpu['power_w']])}
+                   | ({'device_key': key} if (key := device_key(gpu.get('uuid'))) else {})
                    for gpu in gpus]
         indices = {gpu['index'] for gpu in current}
         rows = (current + [gpu for index, gpu in known.items() if index not in indices])[:MAX_DEVICES]
@@ -796,7 +808,7 @@ class RunSnapshot:
 
 
 def run_monitored(app, *, rounds, max_decision_steps, framework=None, experiment_name=None,
-                  probe_paths=(), continue_history=False):
+                  probe_paths=(), continue_history=False, parent_call_id=None):
     config = app.config
     identity = getattr(getattr(getattr(app, 'assembly', None), 'lab_execution', None), 'profile_identity', None)
     try:
@@ -813,6 +825,8 @@ def run_monitored(app, *, rounds, max_decision_steps, framework=None, experiment
         publisher.continue_history()
     if isinstance(experiment_name, str) and experiment_name.strip():
         publisher.data['experiment_name'] = experiment_name.strip()[:200]
+    if isinstance(parent_call_id, str) and PUBLIC_ID.fullmatch(parent_call_id):
+        publisher.data['parent_call_id'] = parent_call_id  # the parent operation that started this nested run
     if max_decision_steps is not None:
         publisher.data['config']['max_decision_steps'] = max_decision_steps
     if rounds is not None:
@@ -821,12 +835,17 @@ def run_monitored(app, *, rounds, max_decision_steps, framework=None, experiment
     if metric_error:
         observations.degraded('Could not read Lab metric declarations: ' + metric_error)
     publisher._publish_deferred = True
+    assembly = getattr(app, 'assembly', None)
     with activate(observations, inbox=Path(config.data_dir) / 'log-inbox', background=True):
         sampler = GpuSampler(publisher, observations.lock, os.environ, getattr(config, 'resources', None))
         sampler.start()
+        if assembly is not None:
+            assembly.monitor_publishing = True  # nested runs started now publish their own snapshots
         try:
             return _run(app, publisher, observations, rounds, max_decision_steps, probe_paths)
         finally:
+            if assembly is not None:
+                assembly.monitor_publishing = False
             sampler.stop()
 
 

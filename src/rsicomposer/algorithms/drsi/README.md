@@ -133,7 +133,7 @@ python3.12 -m rsicomposer run \
 
 ## Watch a run in RSIMonitor
 
-The commands above pass `--no-monitor`. To follow a run on the board, omit that flag and put `--data-dir` directly under the directory the Monitor serves (`rsimonitor --runs-dir`); the Monitor reads only what a run publishes while it executes. Every DRSI mode reports each measured solver as a version: the baseline, then `Round N control` and `Round N challenger` in prompt search, or `Round N current rule` and `Round N revised rule` under Self-Reflection. Each version links to its development evaluation, and each round reports whether the incumbent was kept or replaced. The Self-Reflection trials are measured in nested runs; the parent's board shows those evaluations under the `reflect` operation that returned them.
+The commands above pass `--no-monitor`. To follow a run on the board, omit that flag and put `--data-dir` directly under the directory the Monitor serves (`rsimonitor --runs-dir`); the Monitor reads only what a run publishes while it executes. Every DRSI mode reports each measured solver as a version: the baseline, then `Round N control` and `Round N challenger` in prompt search, or `Round N current rule` and `Round N revised rule` under Self-Reflection. Each version links to its development evaluation, and each round reports whether the incumbent was kept or replaced. The Self-Reflection trials are measured in nested runs; the parent's board shows those evaluations under the `reflect` operation that returned them. Each trial also publishes its own snapshot and appears under the parent in the run list; the `reflect.start` receipt links to it.
 
 ## Use the prompt search on another task
 

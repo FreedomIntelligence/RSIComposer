@@ -246,6 +246,9 @@ class NestedRun:
                 'objective': objective, 'parent_call_id': call_id,
                 'budget_root': str(child_budget.root), 'budget': child_budget.limits,
                 'child_dir': str(directory / 'child'), 'run_id': ident,
+                # A child of a monitored parent publishes its own snapshot in its directory, so the
+                # Monitor can show the nested run beside the parent; it never reaches the parent's.
+                'monitor': getattr(self.context, 'monitored', lambda: False)() is True,
                 'delegated_models': delegated, 'output': str(directory / 'worker_result.json'),
                 'coordinator_visibility': {key: (os.environ.get(key) if
                     self.resources.owner.config.get('executor', 'local') == 'local' else None)
