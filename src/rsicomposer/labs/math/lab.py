@@ -225,7 +225,7 @@ class MathLab:
         """Input schema of evaluate: split and optional development task_ids, plus the candidate."""
         return {'type': 'object', 'properties': {
             'split': {'type': 'string', 'enum': list(self.datasets)},
-            'instruction': {'type': 'string', 'minLength': 1},
+            'instruction': {'type': 'string'},
             'task_ids': {'type': 'array', 'items': {'type': 'string'}, 'minItems': 1, 'uniqueItems': True}},
             'required': ['split', 'instruction'], 'additionalProperties': False}
 
@@ -302,13 +302,15 @@ class MathLab:
         """One actor answer under the runtime's own generation parameters.
 
         Default: `text` is an instruction, sent as the system text and followed by the verifier's
-        answer format, and the problem is the user prompt. With raw_prompt, `text` is the complete
+        answer format, and the problem is the user prompt; without an instruction (empty text) the
+        system text is the answer format alone. With raw_prompt, `text` is the complete
         user prompt (a method's own template) and `system` is its exact system text.
         """
         if raw_prompt:
             prompt, system_text = text, system
         else:
-            prompt, system_text = problem.prompt, text + '\n\n' + problem.verifier.answer_format
+            prompt = problem.prompt
+            system_text = (text + '\n\n' if text else '') + problem.verifier.answer_format
         request = GenerationRequest('actor', self.actor, prompt, system=system_text,
             temperature=temperature, top_p=top_p, seed=seed, enable_thinking=enable_thinking,
             max_output_tokens=max_output_tokens or problem.max_output_tokens or self.max_output_tokens)

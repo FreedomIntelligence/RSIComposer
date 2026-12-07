@@ -100,7 +100,8 @@ def _check_value(key, value, rule):
         raise DomainAgentRejected(f'{key} must be {kind}')
     if kind in ('integer', 'number') and (value < rule.get('minimum', value) or value > rule.get('maximum', value)):
         raise DomainAgentRejected(f"{key} must be between {rule.get('minimum')} and {rule.get('maximum')}")
-    if kind == 'string' and not rule.get('empty', False) and not value.strip():
+    # A rule with `empty` also takes the empty string; text of only whitespace is never accepted.
+    if kind == 'string' and not value.strip() and not (rule.get('empty', False) and value == ''):
         raise DomainAgentRejected(f'{key} must be nonempty text')
     if kind == 'string' and not rule.get('min_length', 0) <= len(value) <= rule.get('max_length', 1 << 30):
         raise DomainAgentRejected(f"{key} must be {rule.get('min_length', 0)}–{rule.get('max_length', 'unbounded')} characters")

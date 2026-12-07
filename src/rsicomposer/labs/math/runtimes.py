@@ -86,13 +86,16 @@ def concurrent_map(answer, problems, width):
 
 @dataclass(frozen=True)
 class InstructionRuntime:
-    """One actor call per problem. temperature and max_output_tokens belong to the protocol."""
+    """One actor call per problem. temperature and max_output_tokens belong to the protocol.
+
+    An empty instruction gives the actor none: it receives the problem and the benchmark's answer format."""
     temperature: float = 0.0
     max_output_tokens: int | None = None   # None: each benchmark's own budget (its source entry).
     name: str = 'instruction'
-    version: str = '2'
+    version: str = '3'
     model_access: str = 'lab-mediated'
-    accepts: DomainAgentSpec = DomainAgentSpec('instruction', {'instruction': {'type': 'string', 'required': True}}, 'data')
+    accepts: DomainAgentSpec = DomainAgentSpec(
+        'instruction', {'instruction': {'type': 'string', 'required': True, 'empty': True}}, 'data')
 
     evaluation_concurrency: int = field(default=1, kw_only=True)
 
@@ -110,8 +113,8 @@ class InstructionRuntime:
 
     def run(self, domain_agent, problems, run):
         instruction = domain_agent['instruction']
-        if not isinstance(instruction, str) or not instruction.strip():
-            raise LabToolError('instruction must be nonempty text')
+        if not isinstance(instruction, str) or (instruction and not instruction.strip()):
+            raise LabToolError('instruction must be empty or contain text')
 
         def answer(problem):
             return run.ask(problem, instruction, seed=None, temperature=self.temperature,

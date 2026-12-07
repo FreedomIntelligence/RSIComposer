@@ -84,6 +84,7 @@ def _development(record, include=()):
 class PromptSearchController:
     mode = 'prompt_search'
     _version = 8
+    _empty_start = True  # The instruction runtime answers a problem with no instruction.
     _proposer = PromptProposer
     _candidate_keys = ('instruction',)
     _development_keys = ()  # Prompt search reports only the measurement here, not its instruction.
@@ -138,8 +139,10 @@ class PromptSearchController:
             raise ValueError('split must name a development split of the Lab')
         for key in ('task_description', 'initial_instruction'):
             text = config.get(key, _DEFAULTS[key])
-            if not isinstance(text, str) or not text.strip() or len(text) > 2048:
-                raise ValueError(f'{key} must be nonempty text of at most 2048 characters')
+            # An empty initial_instruction starts the search from the actor with no instruction.
+            may_be_empty = key == 'initial_instruction' and cls._empty_start
+            if not isinstance(text, str) or len(text) > 2048 or not (text.strip() or (may_be_empty and text == '')):
+                raise ValueError(f'{key} must be {"" if may_be_empty else "nonempty "}text of at most 2048 characters')
             text.encode('utf-8')  # Reject unpaired surrogates before sending the text to a model.
         tokens = config.get('max_output_tokens', _DEFAULTS['max_output_tokens'])
         if type(tokens) is not int or tokens < 1:
@@ -532,6 +535,7 @@ class InferenceSearchController(PromptSearchController):
 
     mode = 'inference_search'
     _version = 9
+    _empty_start = False
     _proposer = InferenceProposer
     _candidate_keys = ('instruction', 'inference_settings')
     _development_keys = _candidate_keys
