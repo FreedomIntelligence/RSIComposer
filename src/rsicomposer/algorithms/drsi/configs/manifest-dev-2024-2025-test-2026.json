@@ -1,0 +1,28 @@
+{
+  "schema_version": 1,
+  "splits": {
+    "dev": [
+      {
+        "file": "aime2024.jsonl",
+        "sha256": "44756dae31cbe01ed1ab6dfa930fcf45d0030bccefa07bce94e7f136aec56fac",
+        "count": 30,
+        "benchmark": "aime2024",
+        "verifier": {"name": "competition_integer", "maximum": 999}
+      },
+      {
+        "file": "aime2025.jsonl",
+        "sha256": "f57b3891912e66e585970e04d8f87ce13acd1670c0cbadbbb1ac8552b5358d10",
+        "count": 30,
+        "benchmark": "aime2025",
+        "verifier": {"name": "competition_integer", "maximum": 999}
+      }
+    ],
+    "test": {
+      "file": "aime2026.jsonl",
+      "sha256": "d8a806e1382d3bc5e912de5c34835a5b89578a58fd98aeaefbd39aa49c9119c4",
+      "count": 30,
+      "benchmark": "aime2026",
+      "verifier": {"name": "competition_integer", "maximum": 999}
+    }
+  }
+}

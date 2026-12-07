@@ -10,6 +10,16 @@ python3.12 -m rsicomposer.algorithms.drsi.prepare_aime
 mkdir -p runs
 ```
 
+The step writes AIME 2024, 2025 and 2026, 30 questions each, and three manifests:
+
+| Manifest | Splits |
+| --- | --- |
+| `manifest-dev-2024-2025-test-2026.json` | `dev` is AIME 2024 and 2025 (60 questions), `test` is AIME 2026 (30 questions) |
+| `manifest-dev-2024-2025.json` | `dev` is AIME 2024 and 2025, no test split |
+| `manifest.json` | `dev` is AIME 2024, `test` is AIME 2025 |
+
+The 2026 statements and answers come from two pinned files, and the answers of each paper are checked against a hash of its key. Problem 10 of 2026 AIME II asks for the sum of all possible values of BC (850); another published edition of that problem asks for the greatest value (340).
+
 ## Fixed AIME baseline with a served actor
 
 The fixed baseline uses `Qwen/Qwen3.5-9B` on `http://127.0.0.1:8000/v1`. The Controller evaluates the 30 development questions, then the Host evaluates the 30 sealed questions. Each request allows up to 32,768 generated tokens. [Fixed-model preset](configs/aime_chat.toml)
@@ -47,6 +57,8 @@ In `result.json`, `controller_report.development` contains the development accur
 ## Prompt search
 
 For development on both years, run the AIME preparation step and use the [AIME 2024 and 2025 development preset](configs/aime_2024_2025_dev.toml). Each instruction is scored on all 60 questions. The Controller selects by total correct out of 60, and the Lab receipt also gives the two yearly scores out of 30.
+
+To search on AIME 2024 and 2025 and measure the result on questions the search never saw, give the Lab `manifest-dev-2024-2025-test-2026.json` with `split_roles = { dev = "dev", test = "sealed" }`. The Controller evaluates only `dev`. After it finishes, the Host measures the selected solver on the 30 AIME 2026 questions and records the totals in the `host_finish` event; the Controller and the proposer never receive them. The Lab option `test_trials` (1 to 16, default 1) is how many answers per question that final measurement takes; with a sampling actor one answer per question is too noisy to compare two solvers. Add `30 × test_trials` to the model-call budget. `test_trials` is not available in `inference_search`.
 
 For 20 consecutive rounds on all 60 development problems, use the [fixed-rule preset](configs/aime_2024_2025_fixed20.toml) or the [open-rule preset](configs/aime_2024_2025_open20.toml). Each round starts with the selected solver and rewrite rule from the preceding round. Both presets use the same Host budget.
 

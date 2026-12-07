@@ -59,6 +59,13 @@ class InferenceSearchMathLab(DRSIMathLab):
     def make_runtime(self, config):
         return _InferenceRuntime(self.max_output_tokens)
 
+    @staticmethod
+    def validate_config(config):
+        DRSIMathLab.validate_config(config)
+        if 'test_trials' in config:
+            raise ValueError('The inference-settings protocol makes one seeded actor call per problem; '
+                             'remove test_trials')
+
     def trials(self, request):
         # The protocol seeds each problem once, so repeated attempts would be copies, not measurements.
         if request.get('trials', 1) != 1:

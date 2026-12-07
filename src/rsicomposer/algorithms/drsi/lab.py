@@ -2,13 +2,16 @@
 
 A candidate is the solver the runtime accepts. The config is a MathLab config whose
 split roles are dev, and optionally a sealed test split that the Host measures on
-the selected candidate after the Controller finishes.
+the selected candidate after the Controller finishes. `test_trials` (1 to 16, default 1)
+is how many answers per problem that final measurement takes.
 
 An evaluation can answer every problem `trials` times: its `scores` are then each
 problem's fraction of correct attempts, `attempt_scores` has one score per attempt,
 and feedback rows and read_feedback offsets are per attempt, a problem's attempts
 adjacent. Repeated attempts differ only when the actor samples (actor_temperature > 0).
 """
+from dataclasses import replace
+
 from rsicomposer.api import LabToolError, MathLab
 
 from ..shared.math_search import MathSearchLab
@@ -25,17 +28,29 @@ class DRSIMathLab(MathSearchLab):
     def __init__(self, context, config):
         self.validate_config(config)
         self.sealed_split = 'test' if 'test' in config['split_roles'] else None
+        self.test_trials = config.get('test_trials', 1)
         super().__init__(context, config)
 
     @staticmethod
     def validate_config(config):
-        MathLab.validate_config(config)
+        MathLab.validate_config(DRSIMathLab.math_config(config))
         if config['split_roles'] not in ({'dev': 'dev'}, {'dev': 'dev', 'test': 'sealed'}):
             raise ValueError('DRSI expects dev=dev and optionally test=sealed')
+        trials = config.get('test_trials', 1)
+        if type(trials) is not int or not 1 <= trials <= 16:
+            raise ValueError('test_trials must be an integer from 1 to 16')
+        if 'test_trials' in config and 'test' not in config['split_roles']:
+            raise ValueError('test_trials requires the sealed test split')
 
     @classmethod
     def math_config(cls, config):
-        return config
+        return {key: value for key, value in config.items() if key != 'test_trials'}
+
+    def final_evaluations(self):
+        calls = super().final_evaluations()
+        if self.test_trials == 1:
+            return calls
+        return tuple(replace(call, arguments={**call.arguments, 'trials': self.test_trials}) for call in calls)
 
     def describe(self):
         specs = super().describe()
