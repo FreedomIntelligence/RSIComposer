@@ -1,7 +1,7 @@
 """DRSI prompt search and its fixed-solver baseline under one method name."""
 
 VERSION = 'static-v1'  # Protocol identifier used by the original baseline report.
-METHOD_VERSION = '9'
+METHOD_VERSION = '10'
 AIME_TASK_DESCRIPTION = 'Solve competition mathematics problems and return the final integer in the required format.'
 INSTRUCTION = 'Solve the math problem and check your answer.'
 
@@ -27,9 +27,16 @@ def register(registry):
     from .lab import DRSIMathLab
     from .search import InferenceSearchController, PromptSearchController
 
-    registry.register_controller('drsi_prompt_search', PromptSearchController, version='7',
+    def with_registry(controller):
+        # The search resolves its agent harness by name, plugins included, from this registry.
+        def build(context, config):
+            return controller(context, config, registry=registry)
+        build.validate_config = controller.validate_config
+        return build
+
+    registry.register_controller('drsi_prompt_search', with_registry(PromptSearchController), version='8',
                                  validate_config=PromptSearchController.validate_config)
-    registry.register_controller('drsi_inference_search', InferenceSearchController, version='7',
+    registry.register_controller('drsi_inference_search', with_registry(InferenceSearchController), version='8',
                                  validate_config=InferenceSearchController.validate_config)
     register_reflection(registry)
 
@@ -46,8 +53,8 @@ def register(registry):
                 # Older bundled math configs rely on the original AIME seed and task.
                 options = {'task_description': AIME_TASK_DESCRIPTION, 'initial_instruction': INSTRUCTION,
                            **config['controller']}
-                method = (bind(InferenceSearchController, InferenceSearchMathLab) if mode == 'inference_search'
-                          else bind(PromptSearchController, DRSIMathLab))
+                method = (bind(with_registry(InferenceSearchController), InferenceSearchMathLab)
+                          if mode == 'inference_search' else bind(with_registry(PromptSearchController), DRSIMathLab))
                 return method.factory({**config, 'controller': options})
             case {'controller': {'mode': 'static', **options}}:
                 return static.factory({**config, 'controller': options})

@@ -21,7 +21,15 @@ config names the Lab feedback fields it also reads, which the Lab must declare:
 outcome_fields are requested with every evaluation and counted over its items;
 evidence_fields are read before each round, with the Lab's read_feedback, for
 evidence_items of the incumbent's lowest-scoring items, a different group each
-round. Both reach the proposer as the Lab reported them.
+round (with evidence_per_problem, at most one answer of each problem); overview_fields
+are read before each round for every answer of the incumbent's latest evaluation and
+reach the proposer grouped by problem. All reach the proposer as the Lab reported them.
+
+How much of the history a proposal request carries (history_rows, history_chars), the
+longest text a proposal may be (max_candidate_chars), fixed guidelines added to every
+proposal request whatever the rule says (proposer_guidelines), and the agent harness
+the proposer runs on (harness, a selection resolved with resolve_agent_harness; none
+sends one direct model request per proposal) are options too.
 """
 from rsicomposer.api import reject_unknown_options
 from copy import deepcopy
@@ -45,9 +53,11 @@ _DEFAULTS = {'rounds': 3, 'unlock': 'adaptive', 'patience': 1, 'unlock_round': 2
              'initial_instruction': 'Complete the task as instructed.',
              'outcome_fields': [], 'evidence_fields': [], 'evidence_items': 4, 'evidence_chars': 1200,
              'trials': 1, 'remeasure_incumbent': False, 'min_gain': 0.0, 'max_evaluations': 0,
-             'rule_trial_rounds': 1, 'rule_min_gain': 0.0}
+             'rule_trial_rounds': 1, 'rule_min_gain': 0.0,
+             'history_rows': 8, 'history_chars': 512, 'max_candidate_chars': 2048, 'proposer_guidelines': '',
+             'overview_fields': [], 'overview_chars': 600, 'evidence_per_problem': False, 'harness': None}
 _ARMS = ('control', 'challenger')  # Control wins a tie between improving arms.
-_HISTORY_LIMIT = 8
+_MAX_HISTORY_ROWS = 200
 _MAX_ROUNDS = 100
 _MAX_EVIDENCE_ITEMS = 16
 _MAX_TRIALS = 16
@@ -83,21 +93,32 @@ def _development(record, include=()):
 
 class PromptSearchController:
     mode = 'prompt_search'
-    _version = 8
+    _version = 9
     _empty_start = True  # The instruction runtime answers a problem with no instruction.
     _proposer = PromptProposer
     _candidate_keys = ('instruction',)
     _development_keys = ()  # Prompt search reports only the measurement here, not its instruction.
 
-    def __init__(self, context, config):
+    def __init__(self, context, config, *, registry=None):
         self.validate_config(config)
         self.config = {**_DEFAULTS, **config}
         self.lab, self.split = self.config['lab'], self.config['split']
         self.task_description = self.config['task_description']
         self.initial_instruction = self.config['initial_instruction']
         self.metric = context.lab_catalog.primary_metric(self.lab)
+        harness = None
+        if self.config['harness'] is not None:
+            from rsicomposer.harnesses.agent import resolve_agent_harness
+            if registry is None:  # Constructed outside a registry: built-in agent harnesses only.
+                from rsicomposer.registry import Registry
+                registry = Registry()
+            harness = resolve_agent_harness(registry, context, self.config['harness'])
         self.proposer = self._proposer(context, task_description=self.task_description, metric=self.metric,
-                                       max_output_tokens=self.config['max_output_tokens'])
+                                       max_output_tokens=self.config['max_output_tokens'],
+                                       history_rows=self.config['history_rows'],
+                                       history_chars=self.config['history_chars'],
+                                       max_text=self.config['max_candidate_chars'],
+                                       guidelines=self.config['proposer_guidelines'], harness=harness)
         self.phase = 'baseline'
         self.pending_call_id = None
         self.registered_id = None  # Candidate ID of the registered, not yet evaluated, candidate.
@@ -147,15 +168,28 @@ class PromptSearchController:
         tokens = config.get('max_output_tokens', _DEFAULTS['max_output_tokens'])
         if type(tokens) is not int or tokens < 1:
             raise ValueError('max_output_tokens must be a positive integer')
-        for key in ('outcome_fields', 'evidence_fields'):
+        for key in ('outcome_fields', 'evidence_fields', 'overview_fields'):
             fields = config.get(key, _DEFAULTS[key])
             if (not isinstance(fields, list) or any(not isinstance(name, str) or not name.strip() for name in fields)
                     or len(set(fields)) != len(fields)):
                 raise ValueError(f'{key} must list distinct Lab feedback field names')
-        for key, limit in (('evidence_items', _MAX_EVIDENCE_ITEMS), ('evidence_chars', 20000), ('trials', _MAX_TRIALS)):
+        for key, limit in (('evidence_items', _MAX_EVIDENCE_ITEMS), ('evidence_chars', 20000), ('trials', _MAX_TRIALS),
+                           ('history_rows', _MAX_HISTORY_ROWS), ('history_chars', 2048), ('overview_chars', 20000)):
             value = config.get(key, _DEFAULTS[key])
             if type(value) is not int or not 1 <= value <= limit:
                 raise ValueError(f'{key} must be an integer from 1 to {limit}')
+        chars = config.get('max_candidate_chars', _DEFAULTS['max_candidate_chars'])
+        if type(chars) is not int or not 16 <= chars <= 2048:
+            raise ValueError('max_candidate_chars must be an integer from 16 to 2048')
+        guidelines = config.get('proposer_guidelines', '')
+        if not isinstance(guidelines, str) or len(guidelines) > 4000:
+            raise ValueError('proposer_guidelines must be text of at most 4000 characters')
+        guidelines.encode('utf-8')
+        if type(config.get('evidence_per_problem', False)) is not bool:
+            raise ValueError('evidence_per_problem must be true or false')
+        if config.get('harness') is not None:
+            from rsicomposer.harnesses.agent import validate_spec
+            validate_spec(config['harness'])
         limit = config.get('max_evaluations', 0)
         if type(limit) is not int or limit < 0:
             raise ValueError('max_evaluations must be a nonnegative integer; 0 sets no limit')
@@ -166,8 +200,11 @@ class PromptSearchController:
             if type(gain) not in (int, float) or not math.isfinite(gain) or gain < 0:
                 raise ValueError(f'{key} must be a finite number of at least 0, in units of the primary metric')
 
+    def _reads_feedback(self):
+        return bool(self.config['evidence_fields'] or self.config['overview_fields'])
+
     def required_operations(self):
-        names = ('register', 'evaluate', 'select', *(('read_feedback',) if self.config['evidence_fields'] else ()))
+        names = ('register', 'evaluate', 'select', *(('read_feedback',) if self._reads_feedback() else ()))
         return tuple(f'{self.lab}.{name}' for name in names)
 
     def required_profiles(self):
@@ -175,7 +212,8 @@ class PromptSearchController:
 
     def required_feedback(self):
         """The Lab feedback fields this Controller reads; the Host hands over no others."""
-        fields = tuple(dict.fromkeys((*self.config['outcome_fields'], *self.config['evidence_fields'])))
+        fields = tuple(dict.fromkeys((*self.config['outcome_fields'], *self.config['evidence_fields'],
+                                      *self.config['overview_fields'])))
         return {self.lab: fields} if fields else {}
 
     def _seed(self):
@@ -206,7 +244,7 @@ class PromptSearchController:
             latest[json.dumps(self._identity(row), sort_keys=True)] = position
         rows = [self._measurement(self._identity(self.evaluations[position])) for position in sorted(latest.values())]
         return [{key: row[key] for key in (*self._candidate_keys, 'score', 'count', 'simulated', 'evaluations',
-                                           'outcomes') if key in row} for row in rows[-_HISTORY_LIMIT:]]
+                                           'outcomes') if key in row} for row in rows[-self.config['history_rows']:]]
 
     def _unlock(self, number):
         mode = self.config['unlock']
@@ -227,6 +265,8 @@ class PromptSearchController:
         history = self._history()
         # Without evidence fields the proposer is called exactly as before, on candidates and scores alone.
         evidence = {'evidence': deepcopy(self.evidence['rows'])} if self.config['evidence_fields'] else {}
+        if self.config['overview_fields']:
+            evidence['overview'] = deepcopy(self.evidence['overview'])
         length = self.config['rule_trial_rounds']
         if self.rule_trial is not None:
             # The rule on trial proposes the second solver again; no new rule is asked for until it is judged.
@@ -339,7 +379,7 @@ class PromptSearchController:
             if not isinstance(rows, list) or len(rows) != len(attempts):
                 raise ValueError(f'Expected one feedback row per answer in {receipt.call_id}')
             result['outcomes'] = {name: _tally(row[name] for row in rows) for name in fields}
-        if self.config['evidence_fields']:
+        if self._reads_feedback():
             traces = data.get('trace_refs')
             if not isinstance(traces, list) or len(traces) != count or any(ref != traces[0] for ref in traces):
                 raise ValueError('DRSI evidence needs one stored trace for the whole evaluation')
@@ -355,19 +395,47 @@ class PromptSearchController:
         best = max(scores)
         pool = sorted((index for index, score in enumerate(scores) if score < best),
                       key=lambda index: (scores[index], index)) or list(range(len(scores)))
+        if self.config['evidence_per_problem']:
+            # A problem's attempts are adjacent offsets; keep each problem's lowest-scoring one.
+            trials, seen = self.config['trials'], set()
+            pool = [index for index in pool if not (index // trials in seen or seen.add(index // trials))]
         size = min(self.config['evidence_items'], len(pool))
         start = (number - 1) * size
         return [pool[(start + step) % len(pool)] for step in range(size)]
 
     def _read_evidence(self, number):
+        """Start the round's feedback reads: the low-scoring items, then the overview of every answer."""
         measured = self._measurement(self.incumbent)
-        indices = self._evidence_items(number)
-        self.evidence = {'round': number, 'call_id': measured['call_id'], 'indices': indices, 'rows': []}
+        indices = self._evidence_items(number) if self.config['evidence_fields'] else []
+        self.evidence = {'round': number, 'call_id': measured['call_id'], 'indices': indices, 'rows': [],
+                         'overview': None}
+        if not self.config['evidence_fields']:
+            return self._read_overview()
         self.phase = 'evidence'
         return self._invoke('read_feedback', {
             'split': self.split, 'evaluation': self.item_results[measured['call_id']]['trace'], 'indices': indices,
             'feedback': list(self.config['evidence_fields']), 'max_chars': self.config['evidence_chars']},
             f'Read what the Lab reported for {len(indices)} low-scoring items of the incumbent')
+
+    def _read_overview(self):
+        call_id = self.evidence['call_id']
+        results = self.item_results[call_id]
+        self.phase = 'overview'
+        return self._invoke('read_feedback', {
+            'split': self.split, 'evaluation': results['trace'], 'indices': list(range(len(results['scores']))),
+            'feedback': list(self.config['overview_fields']), 'max_chars': self.config['overview_chars']},
+            f'Read what the Lab reported for every answer of the incumbent\'s latest evaluation')
+
+    def _overview(self, rows, scores):
+        """Every problem's attempts: fields shared by all of them once, then each attempt's score and the rest."""
+        trials, problems = self.config['trials'], []
+        for start in range(0, len(rows), trials):
+            group = [{'score': score, **row} for score, row in zip(scores[start:start + trials], rows[start:start + trials])]
+            shared = {name: group[0][name] for name in self.config['overview_fields']
+                      if all(attempt[name] == group[0][name] for attempt in group)}
+            problems.append({**shared, 'attempts': [{key: value for key, value in attempt.items() if key not in shared}
+                                                    for attempt in group]})
+        return problems
 
     def _consume(self, window):
         call_id = self.pending_call_id
@@ -398,6 +466,12 @@ class PromptSearchController:
                 raise ValueError(f'Expected one feedback row per requested item in {call_id}')
             scores = self.item_results[self.evidence['call_id']]['scores']
             self.evidence['rows'] = [{'score': scores[index], **row} for index, row in zip(indices, rows)]
+            self.phase = 'round'
+        elif self.phase == 'overview':
+            rows, scores = receipt.data.get('feedback'), self.item_results[self.evidence['call_id']]['scores']
+            if not isinstance(rows, list) or len(rows) != len(scores) or len(rows) % self.config['trials']:
+                raise ValueError(f'Expected one feedback row per answer in {call_id}')
+            self.evidence['overview'] = self._overview(rows, scores)
             self.phase = 'round'
         elif self.registered_id is None:
             key = receipt.data.get('candidate_id')
@@ -471,8 +545,10 @@ class PromptSearchController:
                     self.phase = 'select'
                 elif self.config['remeasure_incumbent'] and self.remeasured_round != number:
                     return self._remeasure()
-                elif self.config['evidence_fields'] and (self.evidence is None or self.evidence['round'] != number):
+                elif self._reads_feedback() and (self.evidence is None or self.evidence['round'] != number):
                     return self._read_evidence(number)
+                elif self.config['overview_fields'] and self.evidence['overview'] is None:
+                    return self._read_overview()
                 else:
                     self._start_round()
             elif self.phase in _ARMS:
@@ -534,7 +610,7 @@ class InferenceSearchController(PromptSearchController):
     """Compare full solver candidates using the same two-arm search and selection."""
 
     mode = 'inference_search'
-    _version = 9
+    _version = 10
     _empty_start = False
     _proposer = InferenceProposer
     _candidate_keys = ('instruction', 'inference_settings')

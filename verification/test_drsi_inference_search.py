@@ -225,7 +225,7 @@ class InferenceSearchTest(unittest.TestCase):
         self.replies = iter([{'instruction': INSTRUCTION}] * 2)
         policy.decide(DecisionInput('', feedbacks=(receipt,)))
         state = policy.state()
-        self.assertEqual((state['version'], state['incumbent']), (8, INSTRUCTION))
+        self.assertEqual((state['version'], state['incumbent']), (9, INSTRUCTION))
         self.assertNotIn('inference_settings', json.dumps(state))
         resumed = PromptSearchController(self.context, options)
         resumed.restore(json.loads(json.dumps(state, sort_keys=True)))

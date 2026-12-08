@@ -112,7 +112,8 @@ By default the proposer sees each measured instruction and its score. Two Contro
 | Option | What the Controller does with the fields |
 | --- | --- |
 | `outcome_fields` | Requests them with every evaluation and counts their values over the items. Each measurement in the proposer's history carries the counts, for example how many answers were `truncated`. |
-| `evidence_fields` | Before each round, reads them with `read_feedback` for `evidence_items` (default 4) of the incumbent's lowest-scoring items, a different group each round. The proposer receives the rows as the Lab reported them, with text cut to `evidence_chars` characters (default 1200). |
+| `evidence_fields` | Before each round, reads them with `read_feedback` for `evidence_items` (default 4) of the incumbent's lowest-scoring items, a different group each round. The proposer receives the rows as the Lab reported them, with text cut to `evidence_chars` characters (default 1200). With `evidence_per_problem = true` the items come from different problems: each problem's lowest-scoring answer, instead of several answers to one problem. |
+| `overview_fields` | Before each round, reads them for every answer of the incumbent's latest evaluation, with text cut to `overview_chars` (default 600). The proposer receives `incumbent_overview`, one entry per problem: the fields all its answers share once, then each answer's score and remaining fields. |
 
 ```toml
 [framework.method.config.controller]
@@ -120,7 +121,33 @@ outcome_fields = ["status"]
 evidence_fields = ["input", "output", "status", "predicted"]
 ```
 
-With `trials` above 1 the fields are counted and read per answer. The DRSI math Lab declares `item`, `status`, `predicted`, `output`, `output_tokens`, `seconds`, `input` and `reference`. Leave `reference` out unless the proposer may see the answers: on a development split that is also the reported score, an instruction can then memorize them. Reading evidence adds one Lab operation and one decision step per round. The round record in the Controller report lists which items the proposer was shown. The Self-Reflection Controllers below do not read feedback fields yet.
+### Give the proposer the full context
+
+Four more options decide how much the proposer sees and what it may write:
+
+| Option | Default | What it does |
+| --- | --- | --- |
+| `history_rows` | 8 | Measured candidates in each request, the most recently evaluated last (at most 200) |
+| `history_chars` | 512 | Characters of each earlier instruction shown (at most 2048) |
+| `max_candidate_chars` | 2048 | Longest instruction or rule a proposal may be (16 to 2048); a longer one is an invalid proposal |
+| `proposer_guidelines` | `""` | Text added to every solver and rule request as fixed guidelines. A rewritten rule cannot remove them, so they keep Self-Reflection from writing, for example, rules about specific development problems |
+
+`harness` selects the [agent harness](../../../../docs/components.md#agent-harnesses) the proposer runs on, for example `{name = "native"}` or `{name = "dsh"}`. Each proposal is then the one turn of a fresh session on the `decision_maker` model, so the two arms of a round stay independent samples; without `harness` each proposal is one direct model request. The model calls are accounted by the Host either way.
+
+```toml
+[framework.method.config.controller]
+overview_fields = ["input", "status", "predicted"]
+evidence_fields = ["output", "status", "predicted"]
+evidence_per_problem = true
+history_rows = 200
+history_chars = 2048
+max_candidate_chars = 800
+proposer_guidelines = "Write strategies that help on problems you have not seen. Never refer to a specific problem, its numbers or a method that only fits it."
+```
+
+On AIME 2024 and 2025 (60 problems, three answers each) such a request measured 17,000 Qwen3.5 tokens with 10 candidates in the history and 26,000 with 36, so serve the decision model with a context window that holds the request plus `max_output_tokens` (32,768 by default).
+
+With `trials` above 1 the fields are counted and read per answer. The DRSI math Lab declares `item`, `status`, `predicted`, `output`, `output_tokens`, `seconds`, `input` and `reference`. Leave `reference` out unless the proposer may see the answers: on a development split that is also the reported score, an instruction can then memorize them. Reading evidence, and reading the overview, each add one Lab operation and one decision step per round. The round record in the Controller report lists which items the proposer was shown. The Self-Reflection Controllers below do not read feedback fields yet.
 
 ## Self-Reflection on the rewrite rule
 
