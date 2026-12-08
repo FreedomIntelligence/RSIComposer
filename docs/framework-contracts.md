@@ -246,6 +246,14 @@ The built-in `ResearcherRunPolicy` runs that plan on
 normal final completion. A resumable research round or a hard stop does not
 start it. Host reports can retain sealed aggregates; Controller feedback,
 Memory, archives, and learning references do not include them.
+With the run option `monitor_sealed`, a grouped Lab's optional
+`monitor_evaluations(candidate_id)` returns the same kind of sealed evaluation
+plan for one version that became the incumbent during the run. The Host runs it
+between Controller steps under the Lab's state boundary, with call IDs derived
+from each request, and journals the receipt without changing the profile history
+(no `once_per` key, no measured candidate, no selection), so the final plan is
+checked and run as without it. Its `host_monitor` event goes to the run monitor
+only, never to experience or Controller feedback.
 
 ## Own background work through settlement
 

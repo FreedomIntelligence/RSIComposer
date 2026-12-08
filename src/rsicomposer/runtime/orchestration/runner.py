@@ -1,5 +1,6 @@
 """Bounded transport between public loop endpoints; no policy or backend decisions."""
 
+from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import asdict, dataclass, replace
 from time import monotonic, sleep
@@ -10,8 +11,8 @@ from rsicomposer.loops.contracts.lifecycle import ExecutionStatus
 from rsicomposer.loops.contracts.coordination import DecisionEndpoint, LoopStepResult
 from rsicomposer.loops.contracts.jobs import JobRef
 from rsicomposer.runtime.state.recovery import durable_mutation
-from rsicomposer.runtime.observation import (report_decision_budget, report_host_model_calls, report_step,
-                                             trigger_probe)
+from rsicomposer.runtime.observation import (observe_incumbents, report_decision_budget, report_host_model_calls,
+                                             report_step, trigger_probe)
 from rsicomposer.runtime.orchestration.run_policy import (RunPolicy, ResearcherRunPolicy, TimeRunPolicy, GoalRunPolicy,
                          RunContext, RunDecision, ExperimentOutcome, MetricGoal, positive)
 
@@ -72,6 +73,8 @@ class Runner:
         if execution_shutdown is not None and not callable(execution_shutdown):
             raise TypeError('execution_shutdown must be callable')
         self._finish_execution = finish_execution
+        self._monitor_execution = None
+        self._monitor_incumbent = None
         self._finishing_complete = False
         self._execution_shutdown = execution_shutdown
         self._execution_shutdown_complete = False
@@ -94,6 +97,29 @@ class Runner:
         self.decision_making = decision_making
         self._clock = clock
         self._observers = []
+
+    def monitor_sealed(self, execution):
+        """Measure each new incumbent on the sealed split between steps, for the run monitor only."""
+        step, incumbent = (getattr(execution, name, None) for name in ('monitor_step', 'monitor_incumbent'))
+        if not callable(step) or not callable(incumbent):
+            raise ValueError('monitor_sealed requires Labs composed through LabGroup or the Registry')
+        self._monitor_execution, self._monitor_incumbent = step, incumbent
+
+    def _monitor_step(self, objective):
+        """One sealed monitor measurement as a Host step that uses no decision, or None."""
+        if self._monitor_execution is None:
+            return None
+        recovery = getattr(self, 'recovery', None)
+
+        def before_execute(in_flight):
+            self._guard_boundary(objective)
+            if recovery is not None:
+                read = getattr(self.decision_making, 'in_flight_operations', None)
+                recovery.commit_in_flight([*(read() if callable(read) else ()), *in_flight])
+                self._guard_boundary(objective)
+
+        event = self._monitor_execution(before_execute)
+        return RunnerStep('progressed', event) if event is not None else None
 
     def _guard_run(self, objective):
         if self._run_started is None:
@@ -275,7 +301,9 @@ class Runner:
         return detach
 
     def step(self, objective: str) -> RunnerStep:
-        result = self._step(objective)
+        listen = self._monitor_incumbent
+        with observe_incumbents(listen) if listen is not None else nullcontext():
+            result = self._step(objective)
         for observer in tuple(self._observers):
             try:
                 observer.on_step(deepcopy(result))
@@ -297,6 +325,13 @@ class Runner:
         if self._stop_before_finish(decision):
             self._begin_stop(decision)
             return self._stop_step(objective)
+        if not self._should_finish(decision):
+            try:
+                monitored = self._monitor_step(objective)
+            except _RunStopping:
+                return self._stop_step(objective)
+            if monitored is not None:
+                return monitored
         if self._decision_step_budget is not None and self._decision_step_budget['remaining'] == 0:
             self._update_run_hints(context)
             return self._settle_admitted_step(objective)
@@ -391,6 +426,10 @@ class Runner:
             if boundary is not None:
                 return replace(boundary, decision_steps=boundary.decision_steps + steps)
             guard()
+            # Incumbents queued in the Controller's last steps are measured before the final plan starts.
+            monitored = self._monitor_step(objective)
+            if monitored is not None:
+                return replace(monitored, decision_steps=steps)
             event = self._finish_execution(before_execute) if self._finish_execution is not None else None
         except _RunStopping:
             return self._stop_step(objective, original)

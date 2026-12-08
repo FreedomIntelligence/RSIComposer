@@ -664,7 +664,7 @@ def run_summary(snapshot):
     if latest:
         summary["devices"] = latest
     sealed = {row.get("call_id") or row.get("decision_id") for row in snapshot.get("decisions", ())
-              if isinstance(row, dict) and row.get("phase") == "host_finish"}
+              if isinstance(row, dict) and row.get("phase") in ("host_finish", "host_monitor")}
     facts = [event.get("fields") or {} for event in snapshot.get("observation_events", ())
              if isinstance(event, dict) and event.get("kind") == "host.evaluated"]
     declared = next((fields["primary_metric"] for fields in facts if isinstance(fields.get("primary_metric"), str)), None)

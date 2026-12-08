@@ -117,7 +117,7 @@ class HostExecutionStateAdapter:
 
 class LabGroupState:
     """Every Lab of a method, keyed by its alias."""
-    state_id = 'rsicomposer-method-labs/v26'
+    state_id = 'rsicomposer-method-labs/v27'
 
     def __init__(self, group):
         self.group = group

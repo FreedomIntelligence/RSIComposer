@@ -1,7 +1,7 @@
 """DRSI prompt search and its fixed-solver baseline under one method name."""
 
 VERSION = 'static-v1'  # Protocol identifier used by the original baseline report.
-METHOD_VERSION = '11'
+METHOD_VERSION = '12'
 AIME_TASK_DESCRIPTION = 'Solve competition mathematics problems and return the final integer in the required format.'
 INSTRUCTION = 'Solve the math problem and check your answer.'
 
@@ -23,6 +23,7 @@ def register_reflection(registry):
 def register(registry):
     from rsicomposer.api import MethodDefinition
     from .controller import StaticController
+    from .replay import ReplayController
     from .inference_lab import InferenceSearchMathLab
     from .lab import DRSIMathLab
     from .search import InferenceSearchController, PromptSearchController
@@ -46,6 +47,7 @@ def register(registry):
             validate_controller=controller.validate_config, validate_labs={'math': lab.validate_config})
 
     static = bind(StaticController, DRSIMathLab)
+    replay = bind(ReplayController, DRSIMathLab)
 
     def build(config):
         match config:
@@ -58,8 +60,10 @@ def register(registry):
                 return method.factory({**config, 'controller': options})
             case {'controller': {'mode': 'static', **options}}:
                 return static.factory({**config, 'controller': options})
+            case {'controller': {'mode': 'replay'}}:
+                return replay.factory(config)
             case {'controller': {'mode': _}}:
-                raise ValueError('DRSI mode must be static, prompt_search or inference_search')
+                raise ValueError('DRSI mode must be static, prompt_search, inference_search or replay')
         return static.factory(config)
 
     registry.register_method('drsi', MethodDefinition(build, METHOD_VERSION))

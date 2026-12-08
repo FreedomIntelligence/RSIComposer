@@ -295,7 +295,8 @@ class PromptSearchTest(unittest.TestCase):
                                          (2, 'challenger', second['challenger']))}})
         chosen = second['challenger']['candidate_id']
         self.assertEqual([(row['version_id'], row['step'], row['action']) for row in monitor['version_selections']],
-                         [(seed['candidate_id'], 1, 'kept'), (chosen, 2, 'applied'), (chosen, 2, 'selected')])
+                         [(seed['candidate_id'], 0, 'kept'), (seed['candidate_id'], 1, 'kept'),
+                          (chosen, 2, 'applied'), (chosen, 2, 'selected')])
 
 
 if __name__ == '__main__':

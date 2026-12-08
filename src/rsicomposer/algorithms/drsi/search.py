@@ -517,6 +517,8 @@ class PromptSearchController:
             self.evaluations.append({**self._fields(expected), **score})
             self.registered_id = None
             if self.phase == 'baseline':
+                # The measured starting solver is the first incumbent (an observation, not an adoption).
+                report_version_selection(score['candidate_id'], step=0, action='kept')
                 self.phase = 'round'
             else:
                 expected.update(score, status='evaluated')

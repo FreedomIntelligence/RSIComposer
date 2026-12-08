@@ -13,7 +13,7 @@ JOURNAL = 'monitor-events.jsonl'
 CORE_PROBES = (
     ObservationProbe('host.evaluated', 'quality', (('benchmark', 'id'), ('split', 'id'),
         ('model', 'id'), ('scorer', 'ref'), ('protocol', 'ref'), ('direction', 'id'), ('primary_metric', 'id'),
-        ('metrics', 'metrics')), 'series'),
+        ('metrics', 'metrics'), ('monitor', 'bool')), 'series'),
     ObservationProbe('host.operation', 'execution', (('operation', 'id'), ('status', 'id'),
         ('metrics', 'metrics')), 'table'),
     ObservationProbe('host.measurement', 'execution', (('step', 'number'), ('metrics', 'metrics'),

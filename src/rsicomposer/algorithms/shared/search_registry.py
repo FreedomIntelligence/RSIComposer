@@ -128,7 +128,15 @@ class SearchRegistry:
             if baseline is None:
                 raise ValueError('Final measurement requires a measured baseline')
             finals.insert(0, ('test_initial', baseline))
-        return tuple(OperationCall('evaluate', {
-            'candidate_id': key, 'split': self.sealed_split, 'indices': None,
-            'request_id': f'host-final-{label}', 'round': -1, 'label': label})
-            for label, key in finals)
+        return tuple(self._sealed_evaluation(key, f'host-final-{label}', label) for label, key in finals)
+
+    @_registry_locked
+    def monitor_evaluations(self, candidate_id):
+        """The Host's sealed measurement of a registered candidate that became the incumbent during the run."""
+        if self.sealed_split is None or candidate_id not in self.candidate_registry:
+            return ()
+        return (self._sealed_evaluation(candidate_id, 'host-monitor', 'monitor'),)
+
+    def _sealed_evaluation(self, key, request_id, label):
+        return OperationCall('evaluate', {'candidate_id': key, 'split': self.sealed_split, 'indices': None,
+                                          'request_id': request_id, 'round': -1, 'label': label})

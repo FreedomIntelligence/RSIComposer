@@ -26,9 +26,12 @@ class ExperienceRecord:
             raise ValueError("Feedback record identity is required")
 
 
+HOST_SEALED_PHASES = ('host_finish', 'host_monitor')
+
+
 def is_host_final_payload(payload):
-    """Recognize the Host final phase and its reserved durable identities."""
-    return isinstance(payload, dict) and (payload.get('phase') == 'host_finish' or any(
+    """Recognize the Host's sealed phases (final and monitor evaluations) and their reserved identities."""
+    return isinstance(payload, dict) and (payload.get('phase') in HOST_SEALED_PHASES or any(
         isinstance(payload.get(key), str) and payload[key].startswith('sealed-')
         for key in ('record_id', 'event_id')))
 
@@ -39,5 +42,5 @@ def is_host_final_record(record):
 
 
 def is_host_final_event(event):
-    return (event.event_id.startswith('sealed-') or event.kind == 'host_finish'
+    return (event.event_id.startswith('sealed-') or event.kind in HOST_SEALED_PHASES
             or is_host_final_payload(event.identity) or is_host_final_payload(event.output))

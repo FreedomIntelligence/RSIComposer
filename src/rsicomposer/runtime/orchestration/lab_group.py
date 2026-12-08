@@ -75,6 +75,8 @@ class LabGroup:
         self._artifact_access = artifact_access
         self._final_calls = None
         self._final_index = 0
+        # Sealed measurements of incumbents during the run, published to the monitor only.
+        self._monitor = {'seen': [], 'pending': [], 'calls': None, 'index': 0}
         self._applied_receipts = set()
         self._receipts = Path(receipts) if receipts is not None else None
         self._memory_receipts = {} if receipts is None else None
@@ -284,7 +286,7 @@ class LabGroup:
                 states[alias] = deepcopy(state)
             return states
 
-    def _execute_call(self, call, *, finishing, retry, after_sequence):
+    def _execute_call(self, call, *, finishing, retry, after_sequence, monitor=False):
         started = perf_counter()
         if call.name not in self._operations:
             raise ValueError(f'Unknown Lab operation: {call.name}')
@@ -318,8 +320,12 @@ class LabGroup:
                 if not retry:
                     return saved['outcome']
             try:
-                binding.check(local_call, finishing=finishing)
-                keys = tuple((alias, key) for key in binding.once_keys(local_call))
+                # A monitor measurement leaves the binding's history alone: it reserves
+                # no once_per key and records nothing the final evaluation checks.
+                keys = ()
+                if not monitor:
+                    binding.check(local_call, finishing=finishing)
+                    keys = tuple((alias, key) for key in binding.once_keys(local_call))
                 if any(key in self._reserved_once for key in keys):
                     raise ValueError('Operation conflicts with an in-flight once_per request')
             except ValueError as error:
@@ -351,7 +357,7 @@ class LabGroup:
                 if isinstance(outcome, OperationResult):
                     outcome = _bind_receipt(local_call, outcome)
                 return self._commit_outcome(call, local_call, binding, outcome,
-                                            perf_counter() - started, finishing=finishing)
+                                            perf_counter() - started, finishing=finishing, observe=not monitor)
         finally:
             with self._lock:
                 self._active_calls.discard(call.call_id)
@@ -374,13 +380,14 @@ class LabGroup:
         self._receipt_sequences[alias] = max(sequence, self._receipt_sequences.get(alias, 0))
         self._applied_receipts.add(row['call_id'])
 
-    def _commit_outcome(self, call, local, binding, outcome, elapsed, **metadata):
+    def _commit_outcome(self, call, local, binding, outcome, elapsed, *, observe=True, **metadata):
         # Publish the profile transition (including JobRef reservations) and
         # its receipt together. A failed terminal write must not release a key.
         outcome, result = binding.settle_result(local, outcome, self._artifacts)
         previous = binding.state()
         try:
-            binding.observe(local, outcome)
+            if observe:
+                binding.observe(local, outcome)
             self._store(call, result, elapsed, **metadata)
         except BaseException:
             binding.restore(previous)
@@ -573,10 +580,11 @@ class LabGroup:
     def profile_state(self):
         with self._lock:
             return {'bindings': {alias: binding.state() for alias, binding in self._bindings.items()},
-                    'final_calls': deepcopy(self._final_calls), 'final_index': self._final_index}
+                    'final_calls': deepcopy(self._final_calls), 'final_index': self._final_index,
+                    'monitor': deepcopy(self._monitor)}
 
     def restore_profile_state(self, state):
-        if (not isinstance(state, dict) or set(state) != {'bindings', 'final_calls', 'final_index'}
+        if (not isinstance(state, dict) or set(state) != {'bindings', 'final_calls', 'final_index', 'monitor'}
                 or not isinstance(state['bindings'], dict) or set(state['bindings']) != set(self._bindings)):
             raise ValueError('Invalid Lab profile state')
         calls, index = state['final_calls'], state['final_index']
@@ -585,6 +593,16 @@ class LabGroup:
             raise ValueError('Invalid host final evaluation plan')
         if type(index) is not int or not 0 <= index <= len(calls or ()):
             raise ValueError('Invalid final evaluation cursor')
+        monitor = state['monitor']
+        if (not isinstance(monitor, dict) or set(monitor) != {'seen', 'pending', 'calls', 'index'}
+                or any(not isinstance(monitor[key], list) or any(not isinstance(v, str) for v in monitor[key])
+                       for key in ('seen', 'pending'))
+                or not set(monitor['pending']) <= set(monitor['seen'])
+                or (monitor['calls'] is not None and (not monitor['pending'] or not isinstance(monitor['calls'], tuple)
+                    or not monitor['calls'] or any(not isinstance(call, OperationCall) or call.name not in self._operations
+                                                   for call in monitor['calls'])))
+                or type(monitor['index']) is not int or not 0 <= monitor['index'] < len(monitor['calls'] or (None,))):
+            raise ValueError('Invalid host monitor evaluation state')
         with self._lock:
             before = {alias: binding.state() for alias, binding in self._bindings.items()}
             try:
@@ -597,6 +615,7 @@ class LabGroup:
                     binding.restore(before[alias])
                 raise
             self._final_calls, self._final_index = deepcopy(calls), index
+            self._monitor = deepcopy(monitor)
 
     def _check_final_plan(self, calls, *, restored_index=None):
         ids = {call.call_id for call in calls}
@@ -656,6 +675,85 @@ class LabGroup:
                     'phase': 'host_finish', 'operation': asdict(call), 'receipt': result.payload()}))
         self._final_index += 1
         return {'phase': 'host_finish', 'operation': asdict(call), 'receipt': result.payload()}
+
+    def monitor_incumbent(self, version_id, action):
+        """Queue a sealed monitor measurement of each version that becomes the incumbent.
+
+        The first reported version is the starting incumbent whatever its action;
+        later ones count when applied or selected. A version is queued once.
+        """
+        if not isinstance(version_id, str) or not version_id or action not in ('applied', 'kept', 'selected'):
+            return
+        with self._lock:
+            monitor = self._monitor
+            if self._final_calls is None and version_id not in monitor['seen'] and (
+                    action != 'kept' or not monitor['seen']):
+                monitor['seen'].append(version_id)
+                monitor['pending'].append(version_id)
+
+    def _monitor_plan(self, version_id):
+        """The Labs' sealed measurements of this version, with call IDs derived from each request."""
+        calls = []
+        for alias, lab in self._labs.items():
+            plan_for = optional_method(lab, 'monitor_evaluations')
+            if plan_for is None:
+                continue
+            with self._state_boundary(alias, wait=False) as available:
+                if not available:
+                    return None  # Plan once the Lab's running operation has finished.
+                plan = plan_for(version_id)
+            if not isinstance(plan, tuple) or any(not isinstance(call, OperationCall) for call in plan):
+                raise TypeError('monitor_evaluations() must return an OperationCall tuple')
+            for call in plan:
+                name = f'{alias}.{call.name}'
+                digest = sha256(json.dumps([name, call.arguments], sort_keys=True).encode()).hexdigest()
+                qualified = OperationCall(name, deepcopy(call.arguments), call_id='host-monitor-' + digest[:40])
+                # Only a declared evaluation of a sealed split, exactly as the final evaluation.
+                self._bindings[alias].check(call, finishing=True, history=False)
+                calls.append(qualified)
+        return tuple(calls)
+
+    def monitor_step(self, before_execute=None):
+        """One host-only sealed measurement of a queued incumbent, or None.
+
+        The receipt is journaled like any Lab receipt but leaves the profile history
+        alone, and nothing of it reaches experience or the Controller: the event is
+        for the run monitor. None also when the Lab is busy; the step is offered again.
+        """
+        with self._lock:
+            monitor = self._monitor
+            if self._final_calls is not None:
+                return None  # The final evaluation measures the selection instead.
+            while monitor['calls'] is None and monitor['pending']:
+                plan = self._monitor_plan(monitor['pending'][0])
+                if plan is None:
+                    return None
+                if plan:
+                    monitor['calls'], monitor['index'] = plan, 0
+                else:
+                    monitor['pending'].pop(0)  # No Lab measures this version.
+            if monitor['calls'] is None:
+                return None
+            version_id, call = monitor['pending'][0], monitor['calls'][monitor['index']]
+        alias = call.name.rpartition('.')[0]
+        with self._invocation(call) as available:
+            if not available:
+                return None
+            with self._state_boundary(alias, wait=False) as ready:
+                if not ready:
+                    return None
+                if before_execute is not None:
+                    before_execute([{'owner': 'host_monitor', 'decision_id': call.call_id,
+                                     'operation': deepcopy(call), 'status': 'running'}])
+                result = self._execute_call(call, finishing=True, retry=False, after_sequence=None, monitor=True)
+        if not isinstance(result, OperationResult):
+            raise TypeError('Host monitor evaluations must return terminal receipts')
+        with self._lock:
+            monitor['index'] += 1
+            if monitor['index'] == len(monitor['calls']):
+                monitor['pending'].pop(0)
+                monitor['calls'], monitor['index'] = None, 0
+        return {'phase': 'host_monitor', 'operation': asdict(call), 'receipt': result.payload(), 'version_id': version_id}
 
     def receipt_state(self):
         """Receipt effects already included in the current Lab states."""

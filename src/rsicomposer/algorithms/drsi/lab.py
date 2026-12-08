@@ -2,8 +2,9 @@
 
 A candidate is the solver the runtime accepts. The config is a MathLab config whose
 split roles are dev, and optionally a sealed test split that the Host measures on
-the selected candidate after the Controller finishes. `test_trials` (1 to 16, default 1)
-is how many answers per problem that final measurement takes.
+the selected candidate after the Controller finishes, and with the run's
+`monitor_sealed` on each new incumbent during the run. `test_trials` (1 to 16,
+default 1) is how many answers per problem those measurements take.
 
 An evaluation can answer every problem `trials` times: its `scores` are then each
 problem's fraction of correct attempts, `attempt_scores` has one score per attempt,
@@ -47,7 +48,12 @@ class DRSIMathLab(MathSearchLab):
         return {key: value for key, value in config.items() if key != 'test_trials'}
 
     def final_evaluations(self):
-        calls = super().final_evaluations()
+        return self._test_trials(super().final_evaluations())
+
+    def monitor_evaluations(self, candidate_id):
+        return self._test_trials(super().monitor_evaluations(candidate_id))
+
+    def _test_trials(self, calls):
         if self.test_trials == 1:
             return calls
         return tuple(replace(call, arguments={**call.arguments, 'trials': self.test_trials}) for call in calls)

@@ -9,6 +9,7 @@ import sys
 from rsicomposer.components import config_json
 from rsicomposer.loops.contracts.controller_version import ControllerVersion, EvidenceScope
 from rsicomposer.loops.decision_making.action_space.access import restore_action_permissions
+from rsicomposer.runtime.evidence.records import HOST_SEALED_PHASES
 from rsicomposer.runtime.storage.codec import decode, encode
 from rsicomposer.runtime.storage.files import atomic_write, json_bytes
 from rsicomposer.selection import RegistrySelection
@@ -97,7 +98,7 @@ def _export_evidence(view, store):
         request = event.request if isinstance(event.request, dict) else {}
         arguments = request.get('arguments', {})
         output = event.output if isinstance(event.output, dict) else {}
-        if (event.event_id.startswith('sealed-') or output.get('phase') == 'host_finish'
+        if (event.event_id.startswith('sealed-') or output.get('phase') in HOST_SEALED_PHASES
                 or isinstance(arguments, dict) and arguments.get('split') == 'sealed'):
             continue
         events.append(event)

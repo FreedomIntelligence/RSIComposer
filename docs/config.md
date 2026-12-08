@@ -46,6 +46,7 @@ This example runs the method template, so it needs
 | `backends` | no | Model endpoints, keyed by an ID that `roles` refers to. |
 | `roles` | no | Which model fills each role: `actor` (the model a Lab uses) or `decision_maker` (the model a model-driven Controller uses). |
 | `budget` | no | Run-wide limits: `seconds`, `model_calls`, `gpu_seconds`. The host stops the run when one is reached. |
+| `monitor_sealed` | no | `true` makes the host measure each new incumbent on the Lab's sealed split during the run and publish the result to RSIMonitor only. Default: `false`. See [below](#monitor_sealed). |
 | `resources` | no | GPU and CPU pools and their placement by role, for local or Ray execution. See `rest_em/configs/gsm8k-8gpu.json` for an example. |
 | `execution` | no | Process sandbox for Controller tools: `mock` (default) or `local_process` (trusted local processes, not OS isolation). |
 | `rounds` | no | Host rounds to run. Default: 1. Same as `--rounds`. |
@@ -149,6 +150,23 @@ other backend; what a `revision` means is up to the serving Lab. Calls fail
 until a mounted Lab serves the backend, and a nested run gets its own from its
 own Lab rather than the parent's. See
 [framework contracts](framework-contracts.md#assemble-components-without-starting-work).
+
+### `monitor_sealed`
+
+With `"monitor_sealed": true`, every version a Controller reports as the new
+incumbent (`report_version_selection`: the first version it reports, then each
+`applied` or `selected` version not measured yet) is measured on the sealed split
+of every Lab that implements `monitor_evaluations(candidate_id)`. The Labs on the
+shared artifact-search registry (DRSI, OPRO, GEPA, FunSearch) implement it. The
+host runs one such measurement between Controller steps while the Lab is idle,
+journals its receipt, and publishes it as a `host_monitor` event and a
+`host.evaluated` fact with the sealed split (for example `test`), the version as
+its subject and `monitor: true`. The Controller, its Memory and experience never
+receive it, and the final sealed evaluation after finish is unchanged. The
+measurements are model calls: they count toward `budget.model_calls`, so raise
+that limit by about one sealed evaluation per expected incumbent, and a Lab with
+its own call cap (such as `max_model_calls`) counts them there too. A durable run
+keeps the queue and the measured versions across `rsicomposer resume`.
 
 ### `framework`
 

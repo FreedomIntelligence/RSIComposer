@@ -77,12 +77,15 @@ def device_history(value):
     return list(rows.values())[:MAX_DEVICES]
 
 
+HOST_SEALED_PHASES = ('host_finish', 'host_monitor')
+
+
 def attribute(row):
-    """Who executed an operation row: a Lab, or the Host (its capabilities and sealed final evaluations)."""
+    """Who executed an operation row: a Lab, or the Host (its capabilities and sealed evaluations)."""
     name = row.get('operation')
     name = name if isinstance(name, str) else ''
     alias = name.split('.', 1)[0] if '.' in name else None
-    if row.get('phase') == 'host_finish':
+    if row.get('phase') in HOST_SEALED_PHASES:
         row['actor'] = 'host'
     elif name.startswith('host.'):
         row['actor'], alias = 'host', None
@@ -581,8 +584,11 @@ class RunSnapshot:
         except (OSError, ValueError, RecursionError):
             pass
 
-    def _evaluated(self, ident, row, data, scores, *, call_id, sealed=False, operation=None):
-        """Record one scored receipt as an evaluation of the stage in ``row``, once per ident."""
+    def _evaluated(self, ident, row, data, scores, *, call_id, sealed=False, operation=None, version=None):
+        """Record one scored receipt as an evaluation of the stage in ``row``, once per ident.
+
+        ``version`` names the incumbent a Host monitor measurement measured.
+        """
         if not scores or ident in self.seen_evaluations:
             return False
         self.seen_evaluations.add(ident)
@@ -594,8 +600,9 @@ class RunSnapshot:
         operation = operation if isinstance(operation, str) else row['operation']
         metric = self.lab_metrics.get(operation.split('.', 1)[0], {})
         metric = metric if isinstance(metric, dict) else {}
-        subject = None if sealed else data.get('candidate_id') or model or request.get('candidate_id')
+        subject = version if sealed else data.get('candidate_id') or model or request.get('candidate_id')
         subject = subject if token(subject) else ident
+        monitor = {'monitor': True} if version is not None else {}
         benchmark = data.get('benchmark') or request.get('benchmark')
         benchmark = benchmark if token(benchmark) else None
         protocols = data.get('benchmarks')
@@ -621,12 +628,14 @@ class RunSnapshot:
                            links={'evaluates': [subject]}, fields={'benchmark': name, 'split': split,
                                'model': model, 'metrics': values, 'protocol': protocols.get(name),
                                'scorer': metric.get('scorer') if primary else None,
-                               'direction': metric.get('direction') if primary else None, 'primary_metric': primary})
+                               'direction': metric.get('direction') if primary else None, 'primary_metric': primary,
+                               **monitor})
         self.data['evaluations'].append({'evaluation_id': ident, **coordinates,
             'split': {'validation': 'dev', 'development': 'dev'}.get(split, split), 'benchmark': benchmark,
             'model': model if isinstance(model, str) and PUBLIC_ID.fullmatch(model) else row.get('model'),
             'label': row.get('label'), 'round': row.get('round'), 'timestamp': now(),
-            'elapsed_seconds': round(monotonic() - self.clock, 3), 'metrics': scores})
+            'elapsed_seconds': round(monotonic() - self.clock, 3), 'metrics': scores,
+            **({'version_id': subject, **monitor} if monitor else {})})
         return True
 
     def record(self, event):
@@ -638,8 +647,11 @@ class RunSnapshot:
         directive = event.get('directive') or {}
         receipt = event.get('operation_result') or event.get('feedback')
         progress = event.get('progress') or {}
-        sealed = event.get('phase') == 'host_finish'
+        phase = event.get('phase')
+        sealed = phase in HOST_SEALED_PHASES
         operation = event.get('operation') if sealed else None
+        # A Host monitor measurement of an incumbent during the run; the final evaluation names none.
+        version = event.get('version_id') if phase == 'host_monitor' and token(event.get('version_id')) else None
         if sealed:
             receipt = event.get('receipt')
             if not isinstance(operation, dict) or not isinstance(receipt, dict):
@@ -664,7 +676,7 @@ class RunSnapshot:
                        or event.get('kind') or 'operation', (operation or {}).get('arguments'), call_id=call_id)
         row = self.stages[ident]
         if sealed:
-            row['phase'] = 'host_finish'
+            row['phase'] = phase
             attribute(row)
         coordinates = self.coordinates(row)
         self.current_id = ident
@@ -708,7 +720,8 @@ class RunSnapshot:
                         self._evaluated(nested['call_id'], row, nested, numeric_fields(nested.get('quality_metrics')),
                                         call_id=call_id, operation=nested.get('operation'))
             if (status == 'completed'
-                    and self._evaluated(ident, row, data, grouped['quality_metrics'], call_id=call_id, sealed=sealed)
+                    and self._evaluated(ident, row, data, grouped['quality_metrics'], call_id=call_id, sealed=sealed,
+                                        version=version)
                     and not sealed):
                 self.evaluation_samples(data.get('evidence'), **coordinates)
             if receipt.get('simulated') is True:

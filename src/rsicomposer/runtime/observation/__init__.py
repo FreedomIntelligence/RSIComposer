@@ -20,6 +20,7 @@ import warnings
 _active = ContextVar('rsicomposer_observation', default=None)
 _operation = ContextVar('rsicomposer_observed_operation', default=None)
 _suppressed = ContextVar('rsicomposer_observations_suppressed', default=False)
+_incumbents = ContextVar('rsicomposer_incumbent_listener', default=None)
 _NAME = re.compile(r'[\w./-]{1,100}\Z')
 
 
@@ -359,6 +360,16 @@ def _reporter() -> RunReporter | None:
 
 
 @contextmanager
+def observe_incumbents(listener):
+    """Let the Host hear every version_selection report, monitored or not. Host use only."""
+    token = _incumbents.set(listener)
+    try:
+        yield
+    finally:
+        _incumbents.reset(token)
+
+
+@contextmanager
 def observe_operation(call_id):
     token = _operation.set(call_id)
     try:
@@ -461,6 +472,9 @@ def report_version_evaluation(version_id, evaluation_id):
 
 def report_version_selection(version_id, *, step, scope='run', event_id=None, action='selected'):
     """Observe a real incumbent update or final selection. This does not adopt a version."""
+    listener = _incumbents.get()
+    if listener is not None:
+        listener(version_id, action)
     reporter = _reporter()
     if reporter is not None:
         reporter.version_selection(version_id, step, scope=scope, event_id=event_id, action=action)

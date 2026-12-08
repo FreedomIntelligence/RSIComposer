@@ -42,6 +42,8 @@ class ApplicationConfig:
     max_decision_steps: int | None = None
     resources: dict = field(default_factory=dict)
     budget: dict = field(default_factory=dict)
+    # Host-only sealed measurements of each new incumbent during the run, for the run monitor.
+    monitor_sealed: bool = False
 
     def __post_init__(self):
         if not isinstance(self.objective, str) or not self.objective.strip():
@@ -55,6 +57,8 @@ class ApplicationConfig:
         if self.max_decision_steps is not None and (
                 type(self.max_decision_steps) is not int or self.max_decision_steps < 1):
             raise ValueError('max_decision_steps must be a positive integer or None')
+        if type(self.monitor_sealed) is not bool:
+            raise ValueError('monitor_sealed must be true or false')
         if set(self.roles) - {'decision_maker', 'actor'}:
             raise ValueError('Unknown model role; use decision_maker or actor')
         from rsicomposer.runtime.execution.resources import validate_resources
@@ -115,6 +119,8 @@ class ApplicationConfig:
         raw = asdict(self)
         raw['data_dir'] = str(self.data_dir)
         raw['mode'] = 'local'
+        if not raw['monitor_sealed']:
+            raw.pop('monitor_sealed')  # Saved only when on; off is the default.
         for backend in raw['backends'].values():
             backend.pop('backend_id')
             if backend['engine_version'] is None:
@@ -258,6 +264,8 @@ class Application:
                 self.assembly.add_owned_cleanup(self.sandbox.close_all)
             self.runner = modules.build(self.assembly, run_policy=run_policy,
                                         cleanup_timeout_seconds=cleanup_timeout_seconds)
+            if config.monitor_sealed:
+                self.runner.monitor_sealed(self.assembly.lab_execution)
             profile_identity = optional_method(self.assembly.lab_execution, 'profile_identity')
             declared = profile_identity() if profile_identity is not None else {}
             if declared:

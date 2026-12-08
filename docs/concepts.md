@@ -84,7 +84,9 @@ Reflexion's hidden tests and PromptPG's test cohort are scored this way. A
 method that declares only `dev` splits, such as SEAL or TTRL, reports
 development measurements and no sealed score. The Host runs that plan on normal final
 completion, not between research restarts. Even
-aggregate final scores are Host-only, so they cannot affect selection.
+aggregate final scores are Host-only, so they cannot affect selection. The run
+option `monitor_sealed` also measures each new incumbent on the sealed split
+during the run, for the run monitor only ([run configuration](config.md#monitor_sealed)).
 
 ## Research and exploration roles
 

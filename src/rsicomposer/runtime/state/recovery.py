@@ -84,6 +84,8 @@ _RUN_FIELDS = ('_research_round', '_researcher_finished', '_restart_context', '_
                '_terminal_step', '_outcomes', '_quiescing', '_decision_finished',
                '_execution_shutdown_error', '_execution_shutdown_complete', '_finishing_complete')
 _RUN_TIMERS = ('_run_started', '_restart_at', '_stop_started')
+# Host-owned sealed evaluations: no Controller task owns them, the Host replays them from the Lab journal.
+_HOST_OWNERS = ('host_finish', 'host_monitor')
 
 
 def capture_runner(runner):
@@ -281,7 +283,7 @@ class DurableRecovery:
         resolutions, unsafe = [], []
         for item in in_flight:
             call = item['operation']
-            host_finish = item.get('owner') == 'host_finish'
+            host_finish = item.get('owner') in _HOST_OWNERS
             current = restored.get(call.call_id) if restored is not None and not host_finish else None
             job = item.get('job')
             resolution = None
@@ -309,7 +311,7 @@ class DurableRecovery:
                                  'checkpoint_generation': self.generation,
                                  'checkpoint_in_flight_evidence': self._in_flight_evidence(in_flight)}
             return
-        calls = tuple(item['operation'] for item in in_flight if item.get('owner') != 'host_finish')
+        calls = tuple(item['operation'] for item in in_flight if item.get('owner') not in _HOST_OWNERS)
         if calls:
             apply = optional_method(self.app.assembly.lab_execution, 'restore_journaled_calls')
             if apply is not None:

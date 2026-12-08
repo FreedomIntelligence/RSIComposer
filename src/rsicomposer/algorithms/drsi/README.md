@@ -58,7 +58,7 @@ In `result.json`, `controller_report.development` contains the development accur
 
 For development on both years, run the AIME preparation step and use the [AIME 2024 and 2025 development preset](configs/aime_2024_2025_dev.toml). Each instruction is scored on all 60 questions. The Controller selects by total correct out of 60, and the Lab receipt also gives the two yearly scores out of 30.
 
-To search on AIME 2024 and 2025 and measure the result on questions the search never saw, give the Lab `manifest-dev-2024-2025-test-2026.json` with `split_roles = { dev = "dev", test = "sealed" }`. The Controller evaluates only `dev`. After it finishes, the Host measures the selected solver on the 30 AIME 2026 questions and records the totals in the `host_finish` event; the Controller and the proposer never receive them. The Lab option `test_trials` (1 to 16, default 1) is how many answers per question that final measurement takes; with a sampling actor one answer per question is too noisy to compare two solvers. Add `30 × test_trials` to the model-call budget. `test_trials` is not available in `inference_search`.
+To search on AIME 2024 and 2025 and measure the result on questions the search never saw, give the Lab `manifest-dev-2024-2025-test-2026.json` with `split_roles = { dev = "dev", test = "sealed" }`. The Controller evaluates only `dev`. After it finishes, the Host measures the selected solver on the 30 AIME 2026 questions and records the totals in the `host_finish` event; the Controller and the proposer never receive them. The Lab option `test_trials` (1 to 16, default 1) is how many answers per question that final measurement takes; with a sampling actor one answer per question is too noisy to compare two solvers. Add `30 × test_trials` to the model-call budget. `test_trials` is not available in `inference_search`. With `monitor_sealed = true` in the run config the Host also measures each new incumbent on the test split while the search runs and shows it in RSIMonitor only; add `30 × test_trials` model calls per expected incumbent. DRSI reports the starting solver as an incumbent only when the first round keeps it.
 
 `initial_instruction = ""` starts a prompt search from the actor with no instruction: the system text is the benchmark's answer format alone and the question is the user message. With `rounds = 0` this measures the model as it is. `inference_search` needs a nonempty starting instruction.
 
@@ -173,6 +173,17 @@ RUN_DIR=$(mktemp -d runs/drsi-aime-reflection10.XXXXXX)
 python3.12 -m rsicomposer run \
   --config src/rsicomposer/algorithms/drsi/configs/aime_reflection10.toml \
   --data-dir "$RUN_DIR" --durable --no-monitor
+```
+
+## Measure a finished search's incumbents on the test split
+
+Mode `replay` takes a list of instructions and makes each the incumbent in turn: it registers it, evaluates it once on the development split and reports it as the incumbent, then selects the last one. It proposes nothing. Run it with `monitor_sealed = true` (see [run config](../../../../docs/config.md)) and the Host measures each instruction on the sealed split as it becomes the incumbent, so the board shows how a finished search's incumbents score on the test split, in their original order. A development split of a few problems keeps its own evaluations cheap.
+
+```toml
+[framework.method.config.controller]
+mode = "replay"
+instructions = ["", "First applied instruction", "Second applied instruction"]
+labels = ["start", "round 2", "round 9"]
 ```
 
 ## Watch a run in RSIMonitor
