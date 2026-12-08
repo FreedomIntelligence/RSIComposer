@@ -229,22 +229,24 @@ synchronously or as a background job.
 
 A method resolves components with
 `registry.resolve_component(kind, name, context, config)`. The kinds are
-`backend`, `harness`, and `memory`. Public [Labs](#labs) have their own catalog.
+`agent_harness`, `runtime`, `backend`, and `memory`. Public [Labs](#labs) have their own catalog.
 
 | Kind | Name | Purpose |
 | --- | --- | --- |
+| `agent_harness` | `native` | Default [agent harness](#agent-harnesses): an in-process session that sends the whole history with each turn and summarizes older turns when it grows past `compact_tokens` |
+| `agent_harness` | `dsh` | A [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) session with DSH's own compaction (`.[dsh]`); its shell and file tools are off |
+| `runtime` | `python_step` | Runs a domain agent program, `step(problem, history)`, in an isolated Python process. Used by harness-search Labs. `harness` is its older kind name and still resolves. |
 | `backend` | `chat_pool` | Pool of Chat Completions clients for batched generation |
 | `backend` | `lora` | LoRA training engine |
 | `backend` | `trl_sft` | Single-device TRL SFT and PEFT LoRA; currently selectable by ReST^EM |
 | `backend` | `verl_sft` | Single-GPU veRL FSDP2 SFT with PEFT LoRA export; selectable by ReST^EM |
-| `harness` | `python_step` | Runs a domain agent program, `step(problem, history)`, in an isolated Python process. Used by harness-search Labs. This is the domain agent's harness, not the Controller's `ControllerHarness`. |
 | `memory` | `agent_memory` | Default Controller Memory: notes written and retrieved by the decision model |
 
 Other implementations are importable from `rsicomposer.api` without registration:
 
 | Part | Classes |
 | --- | --- |
-| Policies | `ModelDecisionPolicy` (a model chooses the actions), `dsh_decision_factory` (a Controller built on DeepSeek Harness SDK, `.[dsh]`) |
+| Policies | `ModelDecisionPolicy` (a model chooses the actions), `agent_decision_factory` (the same policy on a session of any agent harness), `dsh_decision_factory` (an older DSH Controller that calls its own provider directly, `.[dsh]`) |
 | Memory | `LangMemMemory` (`.[langmem]`) |
 | Model serving | `VLLMBackend`, `SGLangBackend`, `ChatPool` |
 | Weight training | `LoRAEngine`, `ParallelLoRAEngine` |
@@ -253,6 +255,59 @@ Choose a [model serving binding](config.md#backendsid) in the run config
 to send inference requests to a local server or to an endpoint that speaks
 OpenAI Chat Completions or Anthropic Messages. For training, the method selects
 a registered backend: see [ReST^EM's SFT options](../src/rsicomposer/algorithms/rest_em/README.md#select-a-trainer).
+
+### Agent harnesses
+
+Three things in the framework are called a harness, at three layers:
+
+| | Decides | Lives in |
+| --- | --- | --- |
+| `ControllerHarness` | what the Controller's decision model sees and which Controller-local tools it may call | the Controller |
+| agent harness | how a model-backed agent runs: its session, context compaction and its own tools | any component that runs an agent |
+| a domain agent's harness, such as a `step` program | how the agent under study does the task | the domain agent, run by a Lab [runtime](#rsi-policy-and-domain-agent) |
+
+An agent harness is selected in a component's configuration and resolved with
+`resolve_agent_harness(registry, context, spec)`:
+
+```json
+{"name": "dsh", "config": {"context_window": 131072, "max_output_tokens": 8192}, "trust": []}
+```
+
+It opens sessions on the model the host gives it, `context.models.agent_model(role)`:
+`generate()` for in-process harnesses and `endpoint()` (an OpenAI-compatible
+address on the host's model gateway, streaming included) for a harness that runs
+in another process. Either way the call uses the role's route, admission and
+ledger, and is attributed to the decision or call in progress; outside one, the
+endpoint refuses. A session's `state()` is JSON that the opening component keeps
+in its own checkpoint, and `open(..., state=...)` resumes it.
+
+| Option | `native` | `dsh` | Meaning |
+| --- | --- | --- | --- |
+| `context_window` | 131072 | 131072 | Tokens the model accepts |
+| `max_output_tokens` | 8192 | 8192 | Reply limit per call |
+| `compact_tokens` | 3/4 of the window left after the reply | same | Compact the history before a request would exceed this |
+| `summary_tokens` | 4096 | 4096 | Length limit of the summary that replaces older turns |
+| `keep_turns` | 2 | | Most recent turns kept verbatim |
+| `retain_tokens` | | `compact_tokens` / 3 | Recent history DSH keeps verbatim |
+| `temperature` | provider default | | Sampling temperature |
+
+An agent harness declares `tool_trust`: `none` (text only), `sandboxed` (tools
+confined by an isolation provider) or `host` (tools that can reach the host, such
+as reading any file, sealed splits included). The selection's `trust` list must
+name any level above `none`; both built-ins are `none`.
+
+To plug in another harness, register a factory `(context, config)` whose object
+has `tool_trust` and `open(model, *, system, session_id, state=None)` returning a
+session with `run(message) -> AgentTurn`, `state()` and `close()`:
+
+```python
+def register(registry):
+    registry.register_component('agent_harness', 'my_harness', MyHarness, version='1')
+```
+
+`agent_decision_factory(registry, spec)` runs the model decision policy on a
+session of the selected harness: each decision sends only what changed since the
+previous turn, and the session is part of the Controller checkpoint.
 
 ### State in a component graph
 

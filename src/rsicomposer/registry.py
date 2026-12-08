@@ -84,8 +84,13 @@ class Registry:
             raise ValueError(unknown_name('Lab', name, self._labs)) from None
 
     def register_component(self, kind, name, factory, *, version, validate_config=None):
-        """Register a Harness, Memory or backend by role for use inside a method."""
-        if kind not in ('harness', 'memory', 'backend'):
+        """Register a reusable component by kind for use inside a method.
+
+        agent_harness: how a model-backed agent runs (harnesses.agent); runtime: how a
+        Lab runs a domain agent program; memory; backend. `harness` is the older name
+        of `runtime` and still resolves.
+        """
+        if kind not in ('agent_harness', 'runtime', 'harness', 'memory', 'backend'):
             raise ValueError(f'Unknown component role: {kind}')
         catalog = self._components.get(kind, {})
         self._register(catalog, name, factory, version, validate_config)

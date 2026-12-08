@@ -1,0 +1,11 @@
+# DeepSeek Harness sdk-minimal patch for an RSIComposer agent harness session.
+# The session is text only: a harness with tool_trust "none" must not inherit
+# sdk-minimal's native shell and file tools, which can read any file on the host.
+- id: persistent-bash
+  disabled: true
+- id: persistent-pwsh
+  disabled: true
+- id: tool-fs
+  disabled: true
+- id: tool-working-directory
+  disabled: true

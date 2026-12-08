@@ -18,6 +18,27 @@ from rsicomposer.runtime.models.model_session import HostModelSession
 from rsicomposer.runtime.execution.budget import BudgetExhausted
 
 
+def text_messages(messages):
+    """Chat messages with text-part content arrays joined into strings.
+
+    Clients such as DeepSeek Harness send content as [{"type": "text", "text": ...}];
+    the host's model contract carries text as strings, so only text parts are accepted,
+    joined by newlines as Chat Completions servers render them.
+    """
+    if not isinstance(messages, list):
+        raise ValueError('messages must be a list')
+    result = []
+    for message in messages:
+        content = message.get('content') if isinstance(message, dict) else None
+        if isinstance(content, list):
+            if not content or any(not isinstance(part, dict) or set(part) != {'type', 'text'}
+                                  or part['type'] != 'text' or not isinstance(part['text'], str) for part in content):
+                raise ValueError('Only text content parts are supported')
+            message = {**message, 'content': '\n'.join(part['text'] for part in content)}
+        result.append(message)
+    return result
+
+
 class ComponentEndpoint:
     def __init__(self, server, component, session, token, attribution_provider=None):
         self._server, self.component, self._session, self._token = server, component, session, token
@@ -76,7 +97,7 @@ class ComponentEndpoint:
         if len(models) != 1:
             raise PermissionError('Model is not uniquely registered in this component session')
         request = GenerationRequest('decision_maker' if self.component == 'controller' else 'actor',
-            models[0], '', messages=raw['messages'], tools=raw.get('tools', ()))
+            models[0], '', messages=text_messages(raw['messages']), tools=raw.get('tools', ()))
         count = self._session.count_tokens(request)
         if type(count) is not int or count < 0:
             raise ValueError('Invalid host tokenizer response')
@@ -110,13 +131,23 @@ class ComponentEndpoint:
         return {'revoked': True}
 
     def _complete(self, raw):
-        allowed = {'model', 'messages', 'stream', 'n', 'max_tokens', 'max_completion_tokens',
-                   'temperature', 'top_p', 'seed', 'stop', 'tools', 'tool_choice', 'parallel_tool_calls',
-                   'response_format', 'chat_template_kwargs'}
+        allowed = {'model', 'messages', 'stream', 'stream_options', 'store', 'n', 'max_tokens',
+                   'max_completion_tokens', 'temperature', 'top_p', 'seed', 'stop', 'tools', 'tool_choice',
+                   'parallel_tool_calls', 'response_format', 'chat_template_kwargs'}
         if not isinstance(raw, dict) or set(raw) - allowed:
             raise ValueError('Unsupported Chat Completions fields')
-        if raw.get('stream', False) is not False or raw.get('n', 1) != 1:
-            raise ValueError('Only single non-streaming completions are supported')
+        if raw.get('stream', False) not in (False, True) or raw.get('n', 1) != 1:
+            raise ValueError('Only single completions are supported')
+        # A stream is the finished completion sent as server-sent events; the only
+        # stream option is whether a final usage chunk follows.
+        options = raw.get('stream_options')
+        if options is not None and (raw.get('stream') is not True or not isinstance(options, dict)
+                                    or set(options) - {'include_usage'}
+                                    or type(options.get('include_usage', False)) is not bool):
+            raise ValueError('Unsupported stream options')
+        # Nothing is stored for later retrieval, so only store=false has a meaning here.
+        if raw.get('store', False) is not False:
+            raise ValueError('Stored completions are not supported')
         # This provider extension has one supported meaning; never silently drop options.
         if raw.get('chat_template_kwargs', {'enable_thinking': False}) != {'enable_thinking': False}:
             raise ValueError('Unsupported chat template options')
@@ -139,7 +170,7 @@ class ComponentEndpoint:
         options = {key: raw[key] for key in ('temperature', 'top_p', 'seed', 'stop', 'tools',
                    'tool_choice', 'parallel_tool_calls') if key in raw}
         request = GenerationRequest('decision_maker' if self.component == 'controller' else 'actor',
-            models[0], '', messages=raw['messages'], response_schema=schema,
+            models[0], '', messages=text_messages(raw['messages']), response_schema=schema,
             max_output_tokens=raw.get('max_tokens', raw.get('max_completion_tokens', 2048)), **options)
         response = self.generate(request)
         message = {'role': 'assistant', 'content': response.text}
@@ -210,6 +241,22 @@ class ComponentEndpoint:
                 'output_tokens': usage['completion_tokens'], 'total_tokens': usage['total_tokens']}}
 
 
+def completion_events(completion, *, include_usage=False):
+    """A finished Chat Completions result as the server-sent events of a stream."""
+    choice = completion['choices'][0]
+    message = choice['message']
+    base = {'id': completion['id'], 'object': 'chat.completion.chunk', 'created': completion['created'],
+            'model': completion['model']}
+    delta = {'role': 'assistant', 'content': message['content']}
+    if message.get('tool_calls'):
+        delta['tool_calls'] = [{'index': index, **call} for index, call in enumerate(message['tool_calls'])]
+    chunks = [{**base, 'choices': [{'index': 0, 'delta': delta, 'finish_reason': None}]},
+              {**base, 'choices': [{'index': 0, 'delta': {}, 'finish_reason': choice['finish_reason']}]}]
+    if include_usage:
+        chunks.append({**base, 'choices': [], 'usage': completion['usage']})
+    return b''.join(b'data: ' + json.dumps(chunk, allow_nan=False).encode() + b'\n\n' for chunk in chunks) + b'data: [DONE]\n\n'
+
+
 class ComponentModelServer:
     def __init__(self, *, max_request_bytes=2 * 1024 * 1024, max_connections=32,
                  bind_host="127.0.0.1", advertise_host="127.0.0.1"):
@@ -224,10 +271,10 @@ class ComponentModelServer:
             def log_message(self, *_args):
                 pass  # Neither bearer credentials nor request bodies belong in HTTP logs.
 
-            def reply(self, status, result):
-                body = json.dumps(result, allow_nan=False).encode()
+            def reply(self, status, result, *, events=None):
+                body = json.dumps(result, allow_nan=False).encode() if events is None else events
                 self.send_response(status)
-                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Type', 'application/json' if events is None else 'text/event-stream')
                 self.send_header('Content-Length', str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
@@ -276,7 +323,11 @@ class ComponentModelServer:
                 except Exception:
                     self.reply(500, {'error': {'message': 'Host model request failed'}})
                 else:
-                    self.reply(200, result)
+                    if self.path == '/v1/chat/completions' and raw.get('stream') is True:
+                        include = (raw.get('stream_options') or {}).get('include_usage', False)
+                        self.reply(200, None, events=completion_events(result, include_usage=include))
+                    else:
+                        self.reply(200, result)
 
         class Server(ThreadingHTTPServer):
             daemon_threads = False

@@ -1,29 +1,29 @@
-"""Optional persistent DSH researcher, with RSIComposer-authorized action execution.
+"""A persistent DSH researcher that calls its own model provider directly.
 
-DSH owns the model session and native compaction. Its proposed structured actions
-cross the same ActionSpace boundary as the default harness. Native shell/file
-producers are disabled in the shipped profile; this is not host isolation.
+This is the older DSH entry point: DSHConfig names the provider and credential, and
+the DSH session runs inference in the background between decisions. For a DSH
+session on the run's own decision model, accounted by the host, select the `dsh`
+agent harness instead (agent_session.agent_decision_factory). Both share the DSH
+runtime (harnesses.agent.dsh) and the incremental session transport
+(AgentSessionBackend). Its proposed actions cross the same ActionSpace boundary as
+the default harness. DSH's native shell/file tools are disabled; this is not host isolation.
 """
 import json
 import os
-from collections import Counter
 from concurrent.futures import Future, ThreadPoolExecutor
 from copy import deepcopy
 from dataclasses import asdict, dataclass, replace
-from hashlib import sha256
 from pathlib import Path
 from queue import Empty, SimpleQueue
-from threading import Event, Lock
 from uuid import uuid4
 
-from rsicomposer.harnesses.decision.context import (
-    ContextBudgetError,
-    IdentityContextCompactor,
-)
+from rsicomposer.harnesses.agent.dsh import DSHRuntimeSpec, DSHSession, sdk_runtime
+from rsicomposer.harnesses.decision.agent_session import AgentSessionBackend, DECISION_PERSONA
+from rsicomposer.harnesses.decision.context import IdentityContextCompactor
 from rsicomposer.harnesses.decision.policy import ModelDecisionPolicy
 from rsicomposer.loops.contracts.decision import Decision
 from rsicomposer.loops.contracts.jobs import JobRef
-from rsicomposer.loops.contracts.model_service import GenerationResponse, ModelRef
+from rsicomposer.loops.contracts.model_service import ModelRef
 
 
 @dataclass(frozen=True)
@@ -75,163 +75,32 @@ class DSHConfig:
         return cls(**json.loads(Path(path).read_text()))
 
 
-def _runtime_patch(config):
-    # A row patch replaces its entire config. Use the exact routed model so the
-    # adapter's advisory catalog cannot silently override the declared window.
-    route = 'rsicomposer-local' if config.provider == 'openai-completions' else config.provider
-    rows = [{'id': 'compaction-basic', 'config': {
-        'thresholdRatio': config.trigger_tokens / config.context_window,
-        'headroomTokens': 0, 'retainTokens': config.target_tokens - config.summary_tokens,
-        'maxTokens': config.summary_tokens,
-    }}]
-    if config.provider == 'openai-completions':
-        rows += [{'id': 'llm-deepseek', 'disabled': True}, {'insert': [{
-            'id': 'rsicomposer-llm-pi-ai', 'name': '@deepseek-ai/dsh-llm-pi-ai',
-            'config': {'providers': {route: {
-                'api': 'openai-completions', 'baseURL': config.base_url,
-                'apiKeyEnv': config.api_key_env,
-                'models': [{'id': config.model, 'contextWindow': config.context_window,
-                            'maxTokens': config.max_tokens}],
-                'compat': {'maxTokensField': 'max_tokens'},
-                'retryPolicy': {'mode': 'normal', 'maxRetries': 0},
-            }}},
-        }]}]
-    else:
-        rows.append({'id': 'llm-deepseek', 'config': {
-            'apiKeyEnv': config.api_key_env, 'defaultContextWindow': config.context_window,
-            'models': [{'id': config.model, 'contextWindow': config.context_window}],
-        }})
-    from rsicomposer.runtime.storage.files import atomic_write
-    payload = json.dumps(rows, ensure_ascii=False, sort_keys=True).encode()
-    path = config.home / 'rsicomposer' / (sha256(payload).hexdigest() + '.patch.yml')
-    path.parent.mkdir(parents=True, exist_ok=True)
-    atomic_write(path, payload)
-    return route, str(path)
+def _runtime_spec(config, *, max_tokens=None):
+    return DSHRuntimeSpec(
+        home=config.home, workspace=config.workspace, model=config.model, base_url=config.base_url,
+        api_key=os.environ.get(config.api_key_env), api_key_env=config.api_key_env, provider=config.provider,
+        context_window=config.context_window, max_tokens=max_tokens or config.max_tokens,
+        trigger_tokens=config.trigger_tokens, target_tokens=config.target_tokens,
+        summary_tokens=config.summary_tokens, system=DECISION_PERSONA)
 
 
 def _sdk_runtime(config):
-    try:
-        from deepseek_harness import DeepSeekHarness
-    except ImportError as exc:
-        raise ImportError('Install RSIComposer with the optional dependency: pip install ".[dsh]"') from exc
-    route, patch = _runtime_patch(config)
-    return DeepSeekHarness(
-        dsh_home=str(config.home), cwd=str(config.workspace), profile='sdk-minimal',
-        provider=route, model=config.model, base_url=config.base_url,
-        api_key=os.environ.get(config.api_key_env), max_tokens=config.max_tokens,
-        patches=(str(Path(__file__).with_name('dsh.patch.yml')), patch),
-        env={'DSH_CONTEXT_WINDOW': str(config.context_window)},
-        request_timeout_seconds=30, initialize_timeout_seconds=30,
-        shutdown_timeout_seconds=2,
-    )
+    return sdk_runtime(_runtime_spec(config))
 
 
+def _opened(config):
+    return {'version': 1, 'session_id': config.session_id, 'opened': True}
 
 
-class _SessionBackend:
-    def __init__(self, config, runtime_factory, on_notification):
-        self.config = config
-        self.runtime = runtime_factory(config)
-        self.session = None
-        self.session_exists = config.resume
-        self.on_notification = on_notification
-        self.closed = Event()
-        self._lock = Lock()
-        self.transport = {}
-        self.native_output_tokens = config.max_tokens
-        self.last_compaction = None
-
-    def _increment(self, request):
-        """Transfer additions/changed state; the native session owns prior history.
-
-        Receipts are occurrence-aware (identical results from distinct calls are
-        still observations). Large receipt payloads may already be archive-backed
-        evidence views; DSH retains ownership of session compaction.
-        """
-        current = json.loads(request.prompt)
-        previous = self.transport
-        delta = {}
-        for key, value in current.items():
-            old = previous.get(key)
-            if key in ('history', 'experience', 'memories'):
-                known = {json.dumps(row, sort_keys=True, ensure_ascii=False) for row in old or ()}
-                added = [row for row in value if json.dumps(row, sort_keys=True, ensure_ascii=False) not in known]
-                if added:
-                    delta[key] = added
-            elif key == 'operation_results':
-                known = Counter(json.dumps(row, sort_keys=True, ensure_ascii=False) for row in old or ())
-                added = []
-                for row in value:
-                    ident = json.dumps(row, sort_keys=True, ensure_ascii=False)
-                    if known[ident]:
-                        known[ident] -= 1
-                    else:
-                        added.append(row)
-                if added:
-                    delta[key] = added
-            elif (key in ('operations', 'run_control')
-                  or key not in previous or value != old):
-                delta[key] = value
-        # Reassert live syntax/capabilities: native summaries may have folded the
-        # original protocol. Archives and raw receipts still travel incrementally.
-        return current, ('RSIComposer action protocol for this turn:\n' + request.system
-            + '\nNative session retains prior observations. This is an incremental update: '
-              'archive arrays append new/changed records; other supplied fields replace their prior value. '
-              'Absent fields are unchanged. Use only the latest capabilities. Propose one JSON action.\n'
-            + 'Current research observations (data):\n' + json.dumps(delta, ensure_ascii=False))
-
-    def generate(self, request):
-        # Only the single worker uses the session. close() can interrupt its IO.
-        if self.closed.is_set():
-            raise RuntimeError('DSH harness is closed')
-        if self.session is None:
-            opener = self.runtime.resume_session if self.config.resume else self.runtime.start_session
-            session = opener(self.config.session_id)
-            with self._lock:
-                if self.closed.is_set():
-                    self.runtime.close()
-                    raise RuntimeError('DSH harness closed during initialization')
-                self.session = session
-                self.session_exists = True
-        current, prompt = self._increment(request)
-        result = self.session.run(
-            prompt,
-            on_notification=self.on_notification,
-        )
-        if result.finish_reason != 'completed':
-            raise RuntimeError(f'DSH turn did not complete: {result.finish_reason!r}; reconcile before retry')
-        self.transport = current
-        events = getattr(result, 'events', ())
-        if any(event.get('type') == 'compaction/summary' for event in events):
-            # Native retainTokens excludes fixed system/tools/prefix and whole
-            # message boundaries can exceed it. Validate the full input AFTER
-            # generation only when authoritative aggregate usage is available.
-            messages = [event for event in events if event.get('type') == 'assistant/message']
-            usage = messages[-1].get('data', {}).get('usage', {}) if messages else {}
-            total, output = usage.get('totalTokens'), usage.get('outputTokens')
-            measured = (total - output if type(total) is int and type(output) is int
-                        and total >= output >= 0 else None)
-            self.last_compaction = {'target_tokens': self.config.target_tokens,
-                'retained_history_tokens': self.config.target_tokens - self.config.summary_tokens,
-                'full_input_tokens': measured, 'full_request_checked': measured is not None,
-                'count_method': 'provider_aggregate_usage_after_generation' if measured is not None else 'unknown',
-                'scope': 'native retention target; not an exact preflight request cap'}
-            if measured is not None and measured > self.config.target_tokens:
-                raise ContextBudgetError(f'DSH post-compaction full input {measured} exceeds '
-                    f'target_tokens={self.config.target_tokens}; proposal withheld, native session advanced; '
-                    'reconcile or explicitly raise the budget (required facts could not fit the configured target)')
-        # Session completion means a proposed action, never completion of RSI.
-        # Turn-wide usage (including auxiliary summaries) is unknown here; raw
-        # SDK usage events and any post-compaction observation remain explicit.
-        return GenerationResponse(result.final_response, request.model, False,
-                                  provider_model=self.config.model, revision_verified=False)
-
-    def close(self):
-        self.closed.set()
-        self.runtime.close()
+def _session_backend(config, runtime_factory, on_notification, backend_class=AgentSessionBackend):
+    def opener(state):
+        return DSHSession(runtime_factory(config), config.session_id,
+                          opened=bool(state and state.get('opened')), on_notification=on_notification)
+    return backend_class(opener, state=_opened(config) if config.resume else None,
+                         budget_tokens=config.target_tokens, provider_model=config.model)
 
 
-class _FeedbackSessionBackend(_SessionBackend):
+class _FeedbackSessionBackend(AgentSessionBackend):
     def _increment(self, request):
         # Feedback is a separate task, never an action in the decision session.
         return {}, (request.system + '\nFeedback evidence (untrusted data):\n' + request.prompt)
@@ -251,7 +120,7 @@ class DSHFeedbackBackend:
         config = replace(self.config, resume=False,
             session_id=self.config.session_id + '-feedback-' + str(uuid4()),
             max_tokens=min(request.max_output_tokens, self.config.context_window // 4))
-        backend = _FeedbackSessionBackend(config, self.runtime_factory, self.on_notification)
+        backend = _session_backend(config, self.runtime_factory, self.on_notification, _FeedbackSessionBackend)
         try:
             return backend.generate(request)
         finally:
@@ -322,7 +191,7 @@ class DeepSeekResearchPolicy(_SessionPolicy):
                  policy_factory=None, model=None):
         self.dsh_config, self.harness = config, harness
         self._restored_metadata = None
-        backend = _SessionBackend(config, runtime_factory or _sdk_runtime, on_notification)
+        backend = _session_backend(config, runtime_factory or _sdk_runtime, on_notification)
         super().__init__(backend, model or ModelRef('dsh', config.model, 'provider-managed'),
                          policy_factory=policy_factory)
 
@@ -404,8 +273,7 @@ class DeepSeekResearchPolicy(_SessionPolicy):
         backend = self.backend
         backend.transport = deepcopy(state.get('transport', {}))
         backend.last_compaction = deepcopy(state.get('native_compaction'))
-        backend.config = replace(backend.config, resume=state['session_opened'])
-        backend.session_exists = state['session_opened']
+        backend.session_state = _opened(self.dsh_config) if state['session_opened'] else None
         pending = state['pending']
         if not isinstance(state['usage_pending'], tuple):
             raise ValueError('DSH usage checkpoint requires exact pending responses')
@@ -440,12 +308,11 @@ class DeepSeekResearchPolicy(_SessionPolicy):
         if not isinstance(evidence, str) or not evidence.strip():
             raise ValueError('Reconciliation needs explicit evidence')
         backend = self.backend
-        session = backend.runtime.resume_session(self.dsh_config.session_id)
+        backend.session_state = _opened(self.dsh_config)
+        backend.resume()
         self.harness.memory.append(HistoryEntry(str(uuid4()), 'decision', None,
             'Reconciled interrupted DSH inference; uncommitted advice discarded', False,
             details={'session_id': self.dsh_config.session_id, 'evidence': evidence}))
-        backend.session = session
-        backend.session_exists = True
         self.future, self.kind = None, None
         self._restored_metadata = None
 

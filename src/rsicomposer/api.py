@@ -60,6 +60,11 @@ _EXPORTS = {
     # Explicit composition, memory and state integration ports.
     'NullHarness': ('rsicomposer.loops.contracts.harness', 'NullHarness'),
     'ControllerHarness': ('rsicomposer.loops.contracts.harness', 'ControllerHarness'),
+    'AgentHarness': ('rsicomposer.loops.contracts.agent_harness', 'AgentHarness'),
+    'AgentModel': ('rsicomposer.loops.contracts.agent_harness', 'AgentModel'),
+    'AgentSession': ('rsicomposer.loops.contracts.agent_harness', 'AgentSession'),
+    'AgentTurn': ('rsicomposer.loops.contracts.agent_harness', 'AgentTurn'),
+    'resolve_agent_harness': ('rsicomposer.harnesses.agent', 'resolve_agent_harness'),
     'ResearchPolicyAdapter': ('rsicomposer.harnesses.decision.public_policy', 'ResearchPolicyAdapter'),
     'DecisionResearchMetadata': ('rsicomposer.host.ledger', 'DecisionResearchMetadata'),
     'ResearchControllerHarness': ('rsicomposer.harnesses.decision.engine', 'ResearchControllerHarness'),
@@ -203,6 +208,7 @@ _EXPORTS = {
     # Optional harnesses.
     'BasicContextCompactor': ('rsicomposer.harnesses.decision.context', 'BasicContextCompactor'),
     'DSHConfig': ('rsicomposer.harnesses.decision.dsh', 'DSHConfig'),
+    'agent_decision_factory': ('rsicomposer.harnesses.decision.agent_session', 'agent_decision_factory'),
     'DecisionPrompts': ('rsicomposer.harnesses.decision.policy.prompts', 'DecisionPrompts'),
     'HarnessExecutionError': ('rsicomposer.harnesses.python_step', 'HarnessExecutionError'),
     'ModelDecisionPolicy': ('rsicomposer.harnesses.decision.policy', 'ModelDecisionPolicy'),
@@ -326,9 +332,17 @@ if _TYPE_CHECKING:
     )
     from rsicomposer.components import config_json as config_json
     from rsicomposer.harnesses.decision.context import BasicContextCompactor as BasicContextCompactor
+    from rsicomposer.harnesses.agent import resolve_agent_harness as resolve_agent_harness
+    from rsicomposer.harnesses.decision.agent_session import agent_decision_factory as agent_decision_factory
     from rsicomposer.harnesses.decision.dsh import (
         DSHConfig as DSHConfig,
         dsh_decision_factory as dsh_decision_factory,
+    )
+    from rsicomposer.loops.contracts.agent_harness import (
+        AgentHarness as AgentHarness,
+        AgentModel as AgentModel,
+        AgentSession as AgentSession,
+        AgentTurn as AgentTurn,
     )
     from rsicomposer.harnesses.decision.policy import ModelDecisionPolicy as ModelDecisionPolicy
     from rsicomposer.harnesses.decision.policy.prompts import DecisionPrompts as DecisionPrompts

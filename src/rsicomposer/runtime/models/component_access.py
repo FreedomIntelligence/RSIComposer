@@ -45,6 +45,24 @@ class _EndpointView:
         return self._component._environment(self._endpoint)
 
 
+class _AgentModel:
+    """A component's role model as an agent harness sees it (see loops.contracts.agent_harness)."""
+    def __init__(self, component, role, model):
+        self._component, self.role, self.ref = component, role, model
+
+    def generate(self, request):
+        if request.model != self.ref:
+            raise PermissionError('An agent harness may use only the model it was given')
+        return self._component.generate(request)
+
+    def endpoint(self):
+        # The capability outlives one decision, so it carries no scope of its own:
+        # each request is attributed to the component's active scope when it arrives.
+        environment = self._component._agent_endpoint(self.ref).environment()
+        return {'base_url': environment['OPENAI_BASE_URL'], 'api_key': environment['OPENAI_API_KEY'],
+                'model': self.ref.model_id}
+
+
 class ComponentModels:
     """A component's host model capabilities and explicitly configured model routes."""
     def __init__(self, owner, name):
@@ -113,7 +131,9 @@ class ComponentModels:
             return self._accounts[key]
 
     def generate(self, request):
-        attribution = self.direct_attribution()
+        return self._route(request, self.direct_attribution())
+
+    def _route(self, request, attribution):
         delegated = request.model.backend_id in (getattr(self.owner.context, '_delegated_models', None) or {}).get('backends', {})
         session = self.owner.context.model_session
         if session is not None:
@@ -124,16 +144,50 @@ class ComponentModels:
             for backend in session.backends.values():
                 backend.host_budget = getattr(self.owner.context, 'budget', None)
             return session.generate(request, attribution=attribution)
-        backend = self.owner.context.backends[request.model.backend_id]
-        if isinstance(backend, AccountedModelBackend):
-            if delegated:
-                return backend.generate(request, attribution=attribution, budget=None)
-            backend.host_budget = getattr(self.owner.context, 'budget', None)
-            return backend.generate(request, attribution=attribution)
-        account = self._account('backend:' + request.model.backend_id, backend, max_concurrent=self.max_concurrent)
+        backend = self._role_backend(request.model)
         if delegated:
-            return account.generate(request, attribution=attribution, budget=None)
-        return account.generate(request, attribution=attribution)
+            return backend.generate(request, attribution=attribution, budget=None)
+        backend.host_budget = getattr(self.owner.context, 'budget', None)
+        return backend.generate(request, attribution=attribution)
+
+    def _role_backend(self, model):
+        """The accounted backend that serves a declared model outside a host model session."""
+        backend = self.owner.context.backends[model.backend_id]
+        if isinstance(backend, AccountedModelBackend):
+            return backend
+        return self._account('backend:' + model.backend_id, backend, max_concurrent=self.max_concurrent)
+
+    def agent_model(self, role='decision_maker'):
+        """The AgentModel an agent harness uses for this component's declared role model.
+
+        generate() and endpoint() route exactly like the component's own calls:
+        the same backend, admission and ledger, attributed to the active scope.
+        """
+        model = self.owner.context.roles.get(role) if isinstance(role, str) else None
+        if not isinstance(model, ModelRef):
+            raise ValueError(f'No declared {role!r} model for an agent harness')
+        return _AgentModel(self, role, model)
+
+    def _agent_endpoint(self, model):
+        with self._lock:
+            key = 'agent:' + json.dumps(asdict(model), sort_keys=True)
+            endpoint = self._endpoints.get(key)
+            if endpoint is None:
+                session = self.owner.context.model_session
+                backend = (session.backends[model.backend_id] if session is not None
+                           else self._role_backend(model))
+                component = self
+
+                class RoleSession(HostModelSession):
+                    def generate(self, request, *, attribution=None):
+                        if request.model != model:
+                            raise PermissionError('Model is not registered in this host session')
+                        return component._route(request, attribution)
+
+                endpoint = self.owner.server.issue(self.name, RoleSession({model.backend_id: backend}, [model]),
+                                                   attribution_provider=self.attribution)
+                self._endpoints[key] = endpoint
+            return endpoint
 
     def metered_backend(self, transport, *, name, **limits):
         component = self

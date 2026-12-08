@@ -40,6 +40,7 @@ requires an external action, such as a decision at a paused job checkpoint.
 | **Controller** | Decides what to try next and which domain agent to adopt. It has an RSI policy and may also have a Harness and Memory. | `ControllerDefinition` |
 | **RSI policy** | The researcher: the decision logic that proposes and revises domain agents. It can be plain Python or a model that chooses actions. Called Policy in code. | `DecisionPolicy.decide(DecisionInput) -> Decision` |
 | **Harness** | The Controller's own: builds the RSI policy's input window and provides Controller-local tools. Without one, the default Harness is used. Not the harness of a domain agent. | `ControllerHarness` |
+| **Agent harness** | How a model-backed agent runs: its session, context compaction and any tools of its own. It reaches its model only through the host, so every call is accounted. A component selects one by name (`native` by default, or `dsh` for DeepSeek Harness); the Harness above still decides what the agent sees and may do. | `AgentHarness`, `resolve_agent_harness` |
 | **Memory** | Builds text context from past evidence for model-driven Policies. | `ControllerMemory.context(query) -> str` |
 | **Lab** | An environment that runs operations against its own data, models, and scorer, and returns receipts. | `describe()`, `execute(call)` |
 | **Domain agent** | What a Lab measures: the thing that does the domain task and is under study, such as an instruction, a configuration, a `step` program, a Harbor agent source tree or a checkpoint. The RSI policy submits and revises it; the Lab pins it by content hash and runs it. The Lab may derive a new candidate by applying an operator the RSI policy chose, but never decides what to try or which one to adopt. Any harness it has belongs to it, not to the Controller. | `DomainAgent`, `DomainAgentSpec` |
@@ -52,7 +53,7 @@ requires an external action, such as a decision at a paused job checkpoint.
 | **Method** | A Controller bound to its own Labs and registered under one name. Most built-in algorithms are methods. | `MethodDefinition`, `registry.register_method` |
 | **Registry** | The catalog of methods, Controllers, Labs, and components that a run config can select by name. | `rsicomposer catalog` |
 | **Plugin** | Your own Python file or package with a `register(registry)` function, loaded with `--plugin`. | `Registry.load_plugin` |
-| **Component** | A reusable part, such as a model backend, Memory, or Harness, that a method resolves by name. | `registry.register_component` |
+| **Component** | A reusable part, such as a model backend, Memory, an agent harness or a Lab runtime, that a method resolves by name. | `registry.register_component` |
 
 ## Split roles
 
