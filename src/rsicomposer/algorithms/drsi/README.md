@@ -132,7 +132,7 @@ Four more options decide how much the proposer sees and what it may write:
 | `max_candidate_chars` | 2048 | Longest instruction or rule a proposal may be (16 to 2048); a longer one is an invalid proposal |
 | `proposer_guidelines` | `""` | Text added to every solver and rule request as fixed guidelines. A rewritten rule cannot remove them, so they keep Self-Reflection from writing, for example, rules about specific development problems |
 
-`harness` selects the [agent harness](../../../../docs/components.md#agent-harnesses) the proposer runs on, for example `{name = "native"}` or `{name = "dsh"}`. Each proposal is then the one turn of a fresh session on the `decision_maker` model, so the two arms of a round stay independent samples; without `harness` each proposal is one direct model request. The model calls are accounted by the Host either way.
+`harness` selects the [agent harness](../../../../docs/components.md#agent-harnesses) the proposer runs on, for example `{name = "native"}` or `{name = "dsh"}`. Each proposal is then the one turn of a fresh session on the `decision_maker` model, so the two arms of a round stay independent samples; without `harness` each proposal is one direct model request at temperature 0.7 with `max_output_tokens` as its reply limit. On a harness the sampling and reply limit are the harness's own options instead, so set them to match, for example `{name = "native", config = {temperature = 0.7, max_output_tokens = 32768}}`. The model calls are accounted by the Host either way.
 
 ```toml
 [framework.method.config.controller]
