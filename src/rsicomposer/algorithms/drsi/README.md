@@ -123,7 +123,7 @@ evidence_fields = ["input", "output", "status", "predicted"]
 
 ### Give the proposer the full context
 
-Four more options decide how much the proposer sees and what it may write:
+More options decide how much the proposer sees and what it may write:
 
 | Option | Default | What it does |
 | --- | --- | --- |
@@ -131,6 +131,9 @@ Four more options decide how much the proposer sees and what it may write:
 | `history_chars` | 512 | Characters of each earlier instruction shown (at most 2048) |
 | `max_candidate_chars` | 2048 | Longest instruction or rule a proposal may be (16 to 2048); a longer one is an invalid proposal |
 | `proposer_guidelines` | `""` | Text added to every solver and rule request as fixed guidelines. A rewritten rule cannot remove them, so they keep Self-Reflection from writing, for example, rules about specific development problems |
+| `rule_feedback` | `true` | Whether rule requests also carry the Lab feedback (`incumbent_evidence`, `incumbent_overview`); solver requests always do. Per-problem feedback tends to pull a rule toward solving or patching those problems |
+| `rule_guidelines` | `""` | Fixed guidelines added to rule requests only, after `proposer_guidelines`; for example what a rule is, so a rewritten rule does not become a solver instruction or a one-time edit |
+| `rule_history` | `false` | Rule requests carry `rule_history`: every rewritten rule judged so far, the rule it was compared with, its solvers' gains (or both arms' scores without a trial) and whether it was adopted |
 
 `harness` selects the [agent harness](../../../../docs/components.md#agent-harnesses) the proposer runs on, for example `{name = "native"}` or `{name = "dsh"}`. Each proposal is then the one turn of a fresh session on the `decision_maker` model, so the two arms of a round stay independent samples; without `harness` each proposal is one direct model request at temperature 0.7 with `max_output_tokens` as its reply limit. On a harness the sampling and reply limit are the harness's own options instead, so set them to match, for example `{name = "native", config = {temperature = 0.7, max_output_tokens = 32768}}`. The model calls are accounted by the Host either way.
 

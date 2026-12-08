@@ -55,7 +55,8 @@ _DEFAULTS = {'rounds': 3, 'unlock': 'adaptive', 'patience': 1, 'unlock_round': 2
              'trials': 1, 'remeasure_incumbent': False, 'min_gain': 0.0, 'max_evaluations': 0,
              'rule_trial_rounds': 1, 'rule_min_gain': 0.0,
              'history_rows': 8, 'history_chars': 512, 'max_candidate_chars': 2048, 'proposer_guidelines': '',
-             'overview_fields': [], 'overview_chars': 600, 'evidence_per_problem': False, 'harness': None}
+             'overview_fields': [], 'overview_chars': 600, 'evidence_per_problem': False, 'harness': None,
+             'rule_feedback': True, 'rule_history': False, 'rule_guidelines': ''}
 _ARMS = ('control', 'challenger')  # Control wins a tie between improving arms.
 _MAX_HISTORY_ROWS = 200
 _MAX_ROUNDS = 100
@@ -93,7 +94,7 @@ def _development(record, include=()):
 
 class PromptSearchController:
     mode = 'prompt_search'
-    _version = 9
+    _version = 10
     _empty_start = True  # The instruction runtime answers a problem with no instruction.
     _proposer = PromptProposer
     _candidate_keys = ('instruction',)
@@ -118,7 +119,8 @@ class PromptSearchController:
                                        history_rows=self.config['history_rows'],
                                        history_chars=self.config['history_chars'],
                                        max_text=self.config['max_candidate_chars'],
-                                       guidelines=self.config['proposer_guidelines'], harness=harness)
+                                       guidelines=self.config['proposer_guidelines'],
+                                       rule_guidelines=self.config['rule_guidelines'], harness=harness)
         self.phase = 'baseline'
         self.pending_call_id = None
         self.registered_id = None  # Candidate ID of the registered, not yet evaluated, candidate.
@@ -181,12 +183,14 @@ class PromptSearchController:
         chars = config.get('max_candidate_chars', _DEFAULTS['max_candidate_chars'])
         if type(chars) is not int or not 16 <= chars <= 2048:
             raise ValueError('max_candidate_chars must be an integer from 16 to 2048')
-        guidelines = config.get('proposer_guidelines', '')
-        if not isinstance(guidelines, str) or len(guidelines) > 4000:
-            raise ValueError('proposer_guidelines must be text of at most 4000 characters')
-        guidelines.encode('utf-8')
-        if type(config.get('evidence_per_problem', False)) is not bool:
-            raise ValueError('evidence_per_problem must be true or false')
+        for key in ('proposer_guidelines', 'rule_guidelines'):
+            guidelines = config.get(key, '')
+            if not isinstance(guidelines, str) or len(guidelines) > 4000:
+                raise ValueError(f'{key} must be text of at most 4000 characters')
+            guidelines.encode('utf-8')
+        for key in ('evidence_per_problem', 'rule_feedback', 'rule_history'):
+            if type(config.get(key, _DEFAULTS[key])) is not bool:
+                raise ValueError(f'{key} must be true or false')
         if config.get('harness') is not None:
             from rsicomposer.harnesses.agent import validate_spec
             validate_spec(config['harness'])
@@ -246,6 +250,23 @@ class PromptSearchController:
         return [{key: row[key] for key in (*self._candidate_keys, 'score', 'count', 'simulated', 'evaluations',
                                            'outcomes') if key in row} for row in rows[-self.config['history_rows']:]]
 
+    def _rule_history(self):
+        """Every rewritten rule that has been judged, in order, with what decided it."""
+        rows = []
+        for current in self.rounds:
+            candidate, trial = current.get('candidate_rule'), current.get('rule_trial')
+            if candidate is None or current.get('rule_adopted') is None:
+                continue
+            if trial is not None:
+                if 'median_gain' not in trial:
+                    continue  # A trial is judged in its last round only.
+                row = {'gains': trial['gains'], 'median_gain': trial['median_gain']}
+            else:
+                row = {arm + '_score': current[arm].get('score') for arm in _ARMS}
+            rows.append({'rule': candidate, 'compared_with': current['rule_before'], **row,
+                         'adopted': current['rule_adopted']})
+        return rows
+
     def _unlock(self, number):
         mode = self.config['unlock']
         if mode == 'fixed':
@@ -276,7 +297,11 @@ class PromptSearchController:
             unlocked, reason = self._unlock(number)
             candidate = None
             if unlocked:
-                candidate = _text(self.proposer.mutation_rule(rule, incumbent, deepcopy(history), **evidence))
+                # A rule request carries the Lab feedback only with rule_feedback, and its rule history with rule_history.
+                inputs = dict(evidence) if self.config['rule_feedback'] else {}
+                if self.config['rule_history']:
+                    inputs['rule_history'] = self._rule_history()
+                candidate = _text(self.proposer.mutation_rule(rule, incumbent, deepcopy(history), **inputs))
             if length > 1 and candidate is not None and candidate != rule:
                 self.rule_trial = {'rule': candidate, 'rounds': 0, 'gains': []}
         control = self._proposal_fields(self.proposer.solver(rule, incumbent, deepcopy(history), **evidence))
@@ -610,7 +635,7 @@ class InferenceSearchController(PromptSearchController):
     """Compare full solver candidates using the same two-arm search and selection."""
 
     mode = 'inference_search'
-    _version = 10
+    _version = 11
     _empty_start = False
     _proposer = InferenceProposer
     _candidate_keys = ('instruction', 'inference_settings')

@@ -6,10 +6,25 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 from rsicomposer.api import GenerationResponse
 
+from verification import test_drsi_bare_start as bare
 from verification.test_drsi_bare_start import PROBLEMS, WRITTEN, run
+
+RULE = 'Rewrite the incumbent so each step states what it checks.'
+
+
+def rule_reply(request):
+    """Like bare_start's model, but a rule request gets a rewritten rule."""
+    system, _ = content(request) if request.role != 'actor' else ('', '')
+    if system.startswith('DRSI rule proposal'):
+        return GenerationResponse(json.dumps({'rule': RULE}), request.model, simulated=True)
+    return original(request)
+
+
+original = bare.reply
 
 GUIDELINES = 'Write strategies that help on unseen problems; never refer to a specific problem.'
 FULL = {'trials': 2, 'overview_fields': ['input', 'status', 'predicted'], 'evidence_fields': ['output', 'status'],
@@ -65,12 +80,33 @@ class FullContextTest(unittest.TestCase):
             self.assertEqual(content(request), content(plain))
         self.assertEqual(report['solver_instruction'], direct['solver_instruction'])
 
+    def test_rule_requests_can_leave_out_the_feedback_and_carry_the_judged_rules(self):
+        with patch.object(bare, 'reply', rule_reply):
+            report, requests = run(self.directory(), rounds=2, unlock='always', rule_feedback=False,
+                                   rule_history=True, rule_guidelines='A rule is a rewriting strategy.', **FULL)
+        rules = [json.loads(content(request)[1]) for request in proposals(requests)
+                 if content(request)[0].startswith('DRSI rule proposal')]
+        self.assertEqual(len(rules), 2)
+        self.assertTrue(all('incumbent_overview' not in sent and 'incumbent_evidence' not in sent for sent in rules))
+        self.assertEqual(rules[0]['rule_history'], [])
+        judged, = rules[1]['rule_history']
+        self.assertEqual((judged['rule'], judged['adopted']), (RULE, report['rounds'][0]['rule_adopted']))
+        self.assertEqual(set(judged), {'rule', 'compared_with', 'control_score', 'challenger_score', 'adopted'})
+        solver = json.loads(next(content(r)[1] for r in proposals(requests)
+                                 if content(r)[0].startswith('DRSI solver proposal')))
+        self.assertIn('incumbent_overview', solver)
+        rule_system = content(next(r for r in proposals(requests) if content(r)[0].startswith('DRSI rule proposal')))[0]
+        self.assertIn(GUIDELINES + '\nA rule is a rewriting strategy.', rule_system)
+        solver_system = content(next(r for r in proposals(requests) if content(r)[0].startswith('DRSI solver proposal')))[0]
+        self.assertNotIn('A rule is a rewriting strategy.', solver_system)
+
     def test_options_are_validated(self):
         from rsicomposer.algorithms.drsi.search import PromptSearchController
         base = {'mode': 'prompt_search'}
         for options in ({'history_rows': 0}, {'max_candidate_chars': 10}, {'proposer_guidelines': 'x' * 4001},
                         {'evidence_per_problem': 1}, {'overview_fields': ['status', 'status']},
-                        {'harness': {'name': 'native', 'trust': ['root']}}):
+                        {'harness': {'name': 'native', 'trust': ['root']}}, {'rule_feedback': 'no'},
+                        {'rule_history': 1}):
             with self.subTest(options=options), self.assertRaises(ValueError):
                 PromptSearchController.validate_config({**base, **options})
 
