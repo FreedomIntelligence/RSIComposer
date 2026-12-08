@@ -177,7 +177,7 @@ split selects one by name instead of importing a class:
 | --- | --- | --- | --- |
 | `strict_numeric` | `StrictNumericVerifier` | A final `####` number or numeric box | GSM8K |
 | `marked_numeric` | `MarkedNumericVerifier` | The last marked number (`####`, box, or "the answer is") | GSM8K (GEPA, STaR) |
-| `competition_integer` | `CompetitionIntegerVerifier` | A terminal boxed integer up to `maximum` (999 or 99999) | AIME, AIMO3 Reference |
+| `competition_integer` | `CompetitionIntegerVerifier` | A terminal boxed integer up to `maximum` (999, 99999 or 99999999) | AIME, AIMO3 Reference, BeyondAIME |
 | `math_verify` | `MathVerifyVerifier` | LaTeX or symbolic expressions; needs `.[math]` | MATH, MATH-500 |
 
 Methods that score math answers in their own Labs (ReST^EM, STaR, TTRL,

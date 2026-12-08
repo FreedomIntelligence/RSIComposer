@@ -151,8 +151,8 @@ class CompetitionIntegerVerifier(AnswerVerifier):
     """Compare a terminal boxed integer with a separately parsed gold label."""
 
     def __init__(self, maximum=99999):
-        if type(maximum) is not int or maximum not in (999, 99999):
-            raise ValueError('maximum must be 999 or 99999')
+        if type(maximum) is not int or maximum not in (999, 99999, 99999999):
+            raise ValueError('maximum must be 999, 99999 or 99999999')
         self.maximum = maximum
         self.name = f'competition-integer-0-{maximum}-v1'
         self.answer_format = f'Put the final integer from 0 through {maximum} in one terminal \\boxed{{...}}.'
