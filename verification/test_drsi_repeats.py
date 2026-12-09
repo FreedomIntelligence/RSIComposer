@@ -1,4 +1,5 @@
-"""DRSI prompt search against a noisy evaluation: repeated answers, a re-measured incumbent and a minimum gain.
+"""DRSI prompt search against a noisy evaluation: repeated answers, a re-measured incumbent, a minimum gain,
+a larger evaluation of each new incumbent and a confirming evaluation of a candidate that beats it.
 
     PYTHONPATH=src python -m unittest verification.test_drsi_repeats
 """
@@ -34,14 +35,14 @@ def write_manifest(directory):
     return path
 
 
-def lucky_seed():
+def lucky_seed(proposal=STEADY):
     """The seed answers each question correctly the first time it is asked and never again;
-    the steady instruction always solves the first two questions. Every proposal is the steady instruction."""
+    the steady instruction always solves the first two questions. Every proposal is `proposal`."""
     asked = Counter()
 
     def reply(request):
         if request.role != 'actor':
-            return GenerationResponse(json.dumps({'instruction': STEADY}), request.model, simulated=True)
+            return GenerationResponse(json.dumps({'instruction': proposal}), request.model, simulated=True)
         question, answer = next(pair for pair in PROBLEMS if pair[0] in request.prompt)
         steady = STEADY in request.prompt or STEADY in (request.system or '')
         asked[steady, question] += 1
@@ -50,7 +51,7 @@ def lucky_seed():
     return reply
 
 
-def run(root, mode='prompt_search', **controller):
+def run(root, mode='prompt_search', proposal=STEADY, **controller):
     model = {'backend_id': 'fixture', 'model_id': 'fixture-model', 'revision': 'v1'}
     config = root / 'launch.json'
     config.write_text(json.dumps({
@@ -63,7 +64,7 @@ def run(root, mode='prompt_search', **controller):
     }), encoding='utf-8')
     argv = ['rsicomposer', 'run', '--config', str(config), '--no-monitor']
     with (patch.object(sys, 'argv', argv), redirect_stdout(StringIO()) as output,
-          patch.object(MockModelBackend, 'generate', side_effect=lucky_seed()) as transport):
+          patch.object(MockModelBackend, 'generate', side_effect=lucky_seed(proposal)) as transport):
         main()
     result = json.loads(output.getvalue())
     receipts = [event['operation_result'] for event in result['events'] if event.get('operation_result')]
@@ -147,12 +148,71 @@ class RepeatedMeasurementTest(unittest.TestCase):
         self.assertEqual(evaluations[1]['scores'], [1.0, 1.0, 0.0])
         self.assertEqual(report['solver_instruction'], STEADY)
 
+    def test_a_confirming_evaluation_stops_a_lucky_candidate(self):
+        # The steady instruction starts; the seed, proposed in round one, is right on its first answers only.
+        options = {'initial_instruction': STEADY, 'proposal': SEED, 'rounds': 1}
+        report, evaluations, _ = run(self.directory(), **options)
+        self.assertEqual((report['rounds'][0]['winner'], report['solver_instruction']), ('control', SEED))
+        report, evaluations, _ = run(self.directory(), confirm_trials=2, **options)
+        control, challenger = report['rounds'][0]['control'], report['rounds'][0]['challenger']
+        # 3/3 beats 2/3, so it gets two more answers per question: 0/6, and 3 of 9 answers do not beat 2/3.
+        self.assertEqual((control['screen_score'], control['confirmed'], control['trials']), (1.0, True, 3))
+        self.assertAlmostEqual(control['score'], 1 / 3)
+        # The challenger repeats it and reuses the confirmed measurement without another evaluation.
+        self.assertEqual((challenger['status'], challenger.get('confirmed')), ('reused', None))
+        self.assertEqual((report['rounds'][0]['winner'], report['solver_instruction']), ('incumbent', STEADY))
+        self.assertEqual([(data['request'].get('trials', 1), data['count']) for data in evaluations],
+                         [(1, 3), (1, 3), (2, 6)])
+
+    def test_a_candidate_that_does_not_beat_the_incumbent_is_not_confirmed(self):
+        report, evaluations, _ = run(self.directory(), confirm_trials=2, rounds=1)
+        self.assertEqual((report['rounds'][0]['control']['score'], report['rounds'][0]['control'].get('confirmed')),
+                         (2 / 3, None))
+        self.assertEqual((report['rounds'][0]['winner'], len(evaluations)), ('incumbent', 2))
+
+    def test_each_new_incumbent_is_evaluated_once_with_more_answers(self):
+        report, evaluations, _ = run(self.directory(), incumbent_trials=2, confirm_trials=2, rounds=2)
+        first, second = report['rounds']
+        # The seed: 3/3, then 0/6 in its entry evaluation, pools to 3 of 9 answers.
+        self.assertEqual((first['incumbent_before']['trials'], first['incumbent_before']['evaluations']), (3, 2))
+        self.assertAlmostEqual(first['incumbent_before']['score'], 1 / 3)
+        # The steady instruction beats it at 2/3, is confirmed at 4/6, replaces it, and gets its own entry evaluation.
+        self.assertEqual((first['winner'], first['control']['confirmed'], first['control']['score']),
+                         ('control', True, 2 / 3))
+        self.assertEqual((second['incumbent_before']['trials'], second['incumbent_before']['evaluations']), (5, 3))
+        self.assertAlmostEqual(second['incumbent_before']['score'], 2 / 3)
+        self.assertEqual(second['winner'], 'incumbent')
+        self.assertEqual([data['request'].get('trials', 1) for data in evaluations], [1, 2, 1, 2, 2])
+        self.assertEqual((report['solver_instruction'], report['development']['trials']), (STEADY, 5))
+
+    def test_evidence_is_read_from_the_entry_evaluation_with_its_own_answers_per_problem(self):
+        report, _, prompts = run(self.directory(), incumbent_trials=2, rounds=1, evidence_fields=['item', 'status'],
+                                 evidence_items=2, evidence_per_problem=True, overview_fields=['status'])
+        first = report['rounds'][0]
+        # The seed's latest evaluation is its entry evaluation: two answers per question, all wrong.
+        self.assertEqual(first['evidence']['call_id'], first['incumbent_before']['call_id'])
+        self.assertEqual(first['evidence']['indices'], [0, 2])  # One answer of each of the first two questions.
+        self.assertEqual(prompts[0]['incumbent_evidence'], [{'score': 0, 'item': 'dev-0', 'status': 'incorrect'},
+                                                            {'score': 0, 'item': 'dev-1', 'status': 'incorrect'}])
+        self.assertEqual([len(problem['attempts']) for problem in prompts[0]['incumbent_overview']], [2, 2, 2])
+
+    def test_an_evaluation_limit_reserves_the_entry_and_confirming_evaluations(self):
+        # The seed and its entry evaluation leave 4 of 6, enough for one round of two confirmed candidates. Round one
+        # uses 2 (the steady instruction and its confirmation); a second round would need its entry evaluation and 4.
+        report, evaluations, _ = run(self.directory(), rounds=10, incumbent_trials=2, confirm_trials=2,
+                                     max_evaluations=6)
+        self.assertEqual((len(report['rounds']), report['evaluation_budget']), (1, {'used': 4, 'limit': 6}))
+        self.assertEqual(report['solver_instruction'], STEADY)
+
     def test_options_are_validated_before_the_run(self):
         for options, message in (({'trials': 0}, 'trials must be an integer from 1 to 16'),
                                  ({'min_gain': -0.1}, 'min_gain must be a finite number'),
                                  ({'max_evaluations': -1}, 'max_evaluations must be a nonnegative integer'),
                                  ({'rounds': 101}, 'rounds must be an integer from 0 to 100'),
                                  ({'remeasure_incumbent': 'yes'}, 'remeasure_incumbent must be true or false'),
+                                 ({'confirm_trials': 17}, 'confirm_trials must be an integer from 0 to 16'),
+                                 ({'incumbent_trials': -1}, 'incumbent_trials must be an integer from 0 to 16'),
+                                 ({'mode': 'inference_search', 'confirm_trials': 2}, 'confirm_trials must be 0'),
                                  ({'mode': 'inference_search', 'trials': 2}, 'trials must be 1')):
             with self.subTest(options=options), redirect_stderr(StringIO()) as errors, self.assertRaises(SystemExit):
                 run(self.directory(), **options)

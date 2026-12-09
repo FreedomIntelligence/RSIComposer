@@ -9,6 +9,11 @@ gain. Three options make the comparison hold up when one evaluation is noisy: tr
 asks the Lab for that many answers per item in every evaluation, remeasure_incumbent
 evaluates the incumbent again at the start of each round so a lucky score does not
 stay as the bar, and min_gain is how far a candidate must exceed the incumbent.
+Two more spend answers where a decision depends on them. incumbent_trials evaluates
+each new incumbent once more, with that many answers per item, when it becomes the
+bar. confirm_trials evaluates a candidate once more, with that many answers per item,
+when its first evaluation beats the incumbent; the pooled score is then compared.
+A candidate's score pools all its answers.
 
 A rewritten rule is adopted when its one solver beats the round's other solver and the
 incumbent. With rule_trial_rounds above 1 the rule instead proposes against the current
@@ -53,6 +58,7 @@ _DEFAULTS = {'rounds': 3, 'unlock': 'adaptive', 'patience': 1, 'unlock_round': 2
              'initial_instruction': 'Complete the task as instructed.',
              'outcome_fields': [], 'evidence_fields': [], 'evidence_items': 4, 'evidence_chars': 1200,
              'trials': 1, 'remeasure_incumbent': False, 'min_gain': 0.0, 'max_evaluations': 0,
+             'confirm_trials': 0, 'incumbent_trials': 0,
              'rule_trial_rounds': 1, 'rule_min_gain': 0.0,
              'history_rows': 8, 'history_chars': 512, 'max_candidate_chars': 2048, 'proposer_guidelines': '',
              'overview_fields': [], 'overview_chars': 600, 'evidence_per_problem': False, 'harness': None,
@@ -64,7 +70,7 @@ _MAX_EVIDENCE_ITEMS = 16
 _MAX_TRIALS = 16
 _STATE_FIELDS = ('phase', 'pending_call_id', 'registered_id', 'incumbent', 'mutation_rule', 'stalled_rounds',
                  'evaluations', 'rounds', 'selection', 'item_results', 'evidence', 'remeasured_round',
-                 'rule_trial')
+                 'rule_trial', 'measuring')
 
 
 def _text(proposal):
@@ -88,13 +94,13 @@ def _tally(values):
 def _development(record, include=()):
     if record is None:
         return None
-    keys = ('score', 'accuracy', 'count', 'call_id', 'candidate_id', 'simulated', 'evaluations', *include)
+    keys = ('score', 'accuracy', 'count', 'trials', 'call_id', 'candidate_id', 'simulated', 'evaluations', *include)
     return {key: record[key] for key in keys if key in record}
 
 
 class PromptSearchController:
     mode = 'prompt_search'
-    _version = 10
+    _version = 12
     _empty_start = True  # The instruction runtime answers a problem with no instruction.
     _proposer = PromptProposer
     _candidate_keys = ('instruction',)
@@ -141,6 +147,9 @@ class PromptSearchController:
         # A rewritten rule being compared with the current one over rule_trial_rounds rounds: its text, the
         # rounds it has proposed in and how far its solver exceeded the current rule's in each round that counted.
         self.rule_trial = None
+        # The pending evaluation of an already measured candidate: 'entry' for a new incumbent, 'confirm' for a
+        # candidate whose first evaluation beat the incumbent, None otherwise.
+        self.measuring = None
 
     @classmethod
     def validate_config(cls, config):
@@ -197,6 +206,10 @@ class PromptSearchController:
         limit = config.get('max_evaluations', 0)
         if type(limit) is not int or limit < 0:
             raise ValueError('max_evaluations must be a nonnegative integer; 0 sets no limit')
+        for key in ('confirm_trials', 'incumbent_trials'):
+            value = config.get(key, 0)
+            if type(value) is not int or not 0 <= value <= _MAX_TRIALS:
+                raise ValueError(f'{key} must be an integer from 0 to {_MAX_TRIALS}; 0 turns it off')
         if type(config.get('remeasure_incumbent', False)) is not bool:
             raise ValueError('remeasure_incumbent must be true or false')
         for key in ('min_gain', 'rule_min_gain'):
@@ -233,13 +246,15 @@ class PromptSearchController:
         return {'instruction': _text(proposal)}
 
     def _measurement(self, identity):
-        """A candidate's measurement: its one evaluation, or the mean of all of them with the latest's identifiers."""
+        """A candidate's measurement: its one evaluation, or the mean over the answers of all of them with the
+        latest's identifiers; trials is then the answers per item they pool."""
         rows = [row for row in self.evaluations if self._identity(row) == identity]
         if len(rows) < 2:
             return rows[0] if rows else None
-        score = sum(row['score'] * row['count'] for row in rows) / sum(row['count'] for row in rows)
+        weights = [row['count'] * row['trials'] for row in rows]
+        score = sum(row['score'] * weight for row, weight in zip(rows, weights)) / sum(weights)
         return {**rows[-1], 'score': score, **({'accuracy': score} if 'accuracy' in rows[-1] else {}),
-                'evaluations': len(rows)}
+                'evaluations': len(rows), 'trials': sum(row['trials'] for row in rows)}
 
     def _history(self):
         """The latest measured candidates, one row each, the most recently evaluated last."""
@@ -378,7 +393,7 @@ class PromptSearchController:
         else:
             self._finish_round()
 
-    def _score(self, receipt):
+    def _score(self, receipt, trials=None):
         data = receipt.data
         scores = data.get('scores')
         if (data.get('valid') is not True or data.get('scored') is not True or not isinstance(scores, list)
@@ -392,7 +407,8 @@ class PromptSearchController:
                   'simulated': receipt.simulated}
         if self.metric.name == 'accuracy':
             result['accuracy'] = score
-        trials = self.config['trials']
+        trials = trials or self.config['trials']
+        result['trials'] = trials
         if data.get('trials', 1) != trials:
             raise ValueError(f'Expected {trials} answers per item in {receipt.call_id}')
         # One score per answer: the Lab lists them apart from the per-item scores when it repeats items.
@@ -408,7 +424,7 @@ class PromptSearchController:
             traces = data.get('trace_refs')
             if not isinstance(traces, list) or len(traces) != count or any(ref != traces[0] for ref in traces):
                 raise ValueError('DRSI evidence needs one stored trace for the whole evaluation')
-            self.item_results[receipt.call_id] = {'scores': list(attempts), 'trace': traces[0]}
+            self.item_results[receipt.call_id] = {'scores': list(attempts), 'trace': traces[0], 'trials': trials}
         return result
 
     def _evidence_items(self, number):
@@ -416,13 +432,14 @@ class PromptSearchController:
 
         Answers below its latest evaluation's best answer score are the pool; when all scored the same, all are.
         """
-        scores = self.item_results[self._measurement(self.incumbent)['call_id']]['scores']
+        results = self.item_results[self._measurement(self.incumbent)['call_id']]
+        scores = results['scores']
         best = max(scores)
         pool = sorted((index for index, score in enumerate(scores) if score < best),
                       key=lambda index: (scores[index], index)) or list(range(len(scores)))
         if self.config['evidence_per_problem']:
             # A problem's attempts are adjacent offsets; keep each problem's lowest-scoring one.
-            trials, seen = self.config['trials'], set()
+            trials, seen = results['trials'], set()
             pool = [index for index in pool if not (index // trials in seen or seen.add(index // trials))]
         size = min(self.config['evidence_items'], len(pool))
         start = (number - 1) * size
@@ -451,9 +468,9 @@ class PromptSearchController:
             'feedback': list(self.config['overview_fields']), 'max_chars': self.config['overview_chars']},
             f'Read what the Lab reported for every answer of the incumbent\'s latest evaluation')
 
-    def _overview(self, rows, scores):
+    def _overview(self, rows, scores, trials):
         """Every problem's attempts: fields shared by all of them once, then each attempt's score and the rest."""
-        trials, problems = self.config['trials'], []
+        problems = []
         for start in range(0, len(rows), trials):
             group = [{'score': score, **row} for score, row in zip(scores[start:start + trials], rows[start:start + trials])]
             shared = {name: group[0][name] for name in self.config['overview_fields']
@@ -477,14 +494,17 @@ class PromptSearchController:
             self.phase = 'finished'
         elif self.phase == 'incumbent':
             # Another evaluation of the incumbent: its measurement becomes the mean over all of them.
-            row = self._measurement(self.incumbent)
-            self.registered_id = row['candidate_id']
-            score = self._score(receipt)
-            report_version_evaluation(score['candidate_id'], receipt.call_id)
-            self.evaluations.append({**self._fields(row), **score})
-            self.registered_id = None
+            self._record_again(self._measurement(self.incumbent), receipt)
             self.remeasured_round = len(self.rounds) + 1
             self.phase = 'round'
+        elif self.measuring == 'entry':
+            # The new incumbent's larger evaluation; it also stands for this round's remeasurement.
+            self._record_again(self._measurement(self.incumbent), receipt)
+            self.remeasured_round = len(self.rounds) + 1
+        elif self.measuring == 'confirm':
+            arm = self.rounds[-1][self.phase]
+            self._record_again(arm, receipt)
+            arm.update(_development(self._measurement(self._identity(arm))), confirmed=True)
         elif self.phase == 'evidence':
             rows, indices = receipt.data.get('feedback'), self.evidence['indices']
             if not isinstance(rows, list) or len(rows) != len(indices):
@@ -493,10 +513,11 @@ class PromptSearchController:
             self.evidence['rows'] = [{'score': scores[index], **row} for index, row in zip(indices, rows)]
             self.phase = 'round'
         elif self.phase == 'overview':
-            rows, scores = receipt.data.get('feedback'), self.item_results[self.evidence['call_id']]['scores']
-            if not isinstance(rows, list) or len(rows) != len(scores) or len(rows) % self.config['trials']:
+            results = self.item_results[self.evidence['call_id']]
+            rows, scores = receipt.data.get('feedback'), results['scores']
+            if not isinstance(rows, list) or len(rows) != len(scores) or len(rows) % results['trials']:
                 raise ValueError(f'Expected one feedback row per answer in {call_id}')
-            self.evidence['overview'] = self._overview(rows, scores)
+            self.evidence['overview'] = self._overview(rows, scores, results['trials'])
             self.phase = 'round'
         elif self.registered_id is None:
             key = receipt.data.get('candidate_id')
@@ -521,9 +542,20 @@ class PromptSearchController:
                 report_version_selection(score['candidate_id'], step=0, action='kept')
                 self.phase = 'round'
             else:
-                expected.update(score, status='evaluated')
-                self._advance_arm()
+                # Its first score; decide() confirms it or moves on.
+                expected.update(score, status='evaluated', screen_score=score['score'])
         self.pending_call_id = None
+        self.measuring = None
+
+    def _record_again(self, row, receipt):
+        """Add another evaluation of the measured candidate `row` with the answers per item it asked for."""
+        trials = {'entry': self.config['incumbent_trials'],
+                  'confirm': self.config['confirm_trials']}.get(self.measuring, self.config['trials'])
+        self.registered_id = row['candidate_id']
+        score = self._score(receipt, trials)
+        report_version_evaluation(score['candidate_id'], receipt.call_id)
+        self.evaluations.append({**self._fields(row), **score, **({'entry': True} if self.measuring == 'entry' else {})})
+        self.registered_id = None
 
     def _selected_fields(self, record):
         return {}  # Prompt search reports the selected instruction as solver_instruction.
@@ -555,6 +587,31 @@ class PromptSearchController:
         return self._invoke('evaluate', self._evaluation(self._measurement(self.incumbent)['candidate_id']),
                             'Evaluate the incumbent again before comparing new candidates with it')
 
+    def _evaluate_again(self, candidate_id, purpose, reason):
+        """Evaluate a measured candidate once more with the answers per item that purpose takes."""
+        self.measuring = purpose
+        trials = self.config['incumbent_trials' if purpose == 'entry' else 'confirm_trials']
+        options = self._evaluation(candidate_id)
+        call = OperationCall(f'{self.lab}.evaluate', {**options, 'trials': trials} if trials > 1 else
+                             {key: value for key, value in options.items() if key != 'trials'})
+        self.pending_call_id = call.call_id
+        return Decision.invoke(call, reason=reason)
+
+    def _entry_measured(self):
+        """Whether the incumbent had its incumbent_trials evaluation; always true when that option is off."""
+        return not self.config['incumbent_trials'] or any(
+            row.get('entry') for row in self.evaluations if self._identity(row) == self.incumbent)
+
+    def _needs_confirmation(self, arm):
+        """Whether the arm's first evaluation beat the incumbent and its confirming evaluation is still owed."""
+        if not self.config['confirm_trials'] or 'score' not in arm or arm.get('confirmed'):
+            return False
+        measured = self._measurement(self._identity(arm))
+        if measured['trials'] >= self.config['trials'] + self.config['confirm_trials']:
+            return False  # Confirmed in an earlier round.
+        better = gt if self.metric.direction == 'maximize' else lt
+        return better(arm['score'], self.rounds[-1]['incumbent_before']['score'])
+
     def decide(self, window):
         if self.pending_call_id is not None:
             if self.pending_call_id in window.pending:
@@ -570,6 +627,9 @@ class PromptSearchController:
                 number = len(self.rounds) + 1
                 if number > self.config['rounds'] or not self._affordable(number):
                     self.phase = 'select'
+                elif not self._entry_measured():
+                    return self._evaluate_again(self._measurement(self.incumbent)['candidate_id'], 'entry',
+                                                'Evaluate the new incumbent with more answers before it is the bar')
                 elif self.config['remeasure_incumbent'] and self.remeasured_round != number:
                     return self._remeasure()
                 elif self._reads_feedback() and (self.evidence is None or self.evidence['round'] != number):
@@ -580,11 +640,15 @@ class PromptSearchController:
                     self._start_round()
             elif self.phase in _ARMS:
                 arm = self.rounds[-1][self.phase]
-                if arm['instruction'] is not None:
+                if arm['instruction'] is not None and arm['status'] in ('proposed', 'pending'):
                     cached = self._measurement(self._identity(arm))
                     if cached is None:
                         return self._measure(self._fields(arm), f'round {len(self.rounds)} {self.phase}')
                     arm.update(_development(cached), status='reused')
+                if self._needs_confirmation(arm):
+                    return self._evaluate_again(arm['candidate_id'], 'confirm',
+                                                f'Confirm round {len(self.rounds)} {self.phase}, whose first '
+                                                'evaluation beat the incumbent, with more answers')
                 self._advance_arm()
             elif self.phase == 'select':
                 return self._invoke('select', {'candidate_id': self._measurement(self.incumbent)['candidate_id']},
@@ -610,10 +674,12 @@ class PromptSearchController:
             setattr(self, key, state[key])
 
     def _affordable(self, number):
-        """Whether the evaluations left cover round `number` when both its candidates are new."""
+        """Whether the evaluations left cover round `number` when both its candidates are new and confirmed."""
         limit = self.config['max_evaluations']
-        remeasure = self.config['remeasure_incumbent'] and self.remeasured_round != number
-        return not limit or len(self.evaluations) + remeasure + len(_ARMS) <= limit
+        # The entry evaluation stands for that round's remeasurement, so at most one of them comes first.
+        before = not self._entry_measured() or (self.config['remeasure_incumbent'] and self.remeasured_round != number)
+        arms = len(_ARMS) * (2 if self.config['confirm_trials'] else 1)
+        return not limit or len(self.evaluations) + before + arms <= limit
 
     def _reported_solver(self):
         return {'solver_instruction': self.incumbent}
@@ -637,7 +703,7 @@ class InferenceSearchController(PromptSearchController):
     """Compare full solver candidates using the same two-arm search and selection."""
 
     mode = 'inference_search'
-    _version = 11
+    _version = 13
     _empty_start = False
     _proposer = InferenceProposer
     _candidate_keys = ('instruction', 'inference_settings')
@@ -646,8 +712,9 @@ class InferenceSearchController(PromptSearchController):
     @classmethod
     def validate_config(cls, config):
         super().validate_config(config)
-        if config.get('trials', 1) != 1:
-            raise ValueError('inference_search makes one seeded actor call per item; trials must be 1')
+        for key, off in (('trials', 1), ('confirm_trials', 0), ('incumbent_trials', 0)):
+            if config.get(key, off) != off:
+                raise ValueError(f'inference_search makes one seeded actor call per item; {key} must be {off}')
 
     def _seed(self):
         return {'instruction': self.initial_instruction,
